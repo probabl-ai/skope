@@ -77,7 +77,7 @@ The adapter is a separate binary or library, not part of skope. Skope's API is i
 
 v0: no client identity. localhost-only; physical access = authority. A sub-agent host runs on the same machine.
 
-v1: bearer-token auth in `.skope/lock` for shared environments.
+v1: bearer-token auth in `state/lock` for shared environments.
 
 ## Open questions
 

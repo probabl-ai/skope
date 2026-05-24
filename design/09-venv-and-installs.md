@@ -28,7 +28,7 @@ v0 ships one implementation: `UvVenvManager`. v1+ adds pixi, poetry, conda as se
 
 On daemon startup:
 
-1. If `.skope/config.toml` pins an interpreter, use it.
+1. If `state/config.toml` pins an interpreter, use it.
 2. Else look for `pyproject.toml` + `uv.lock` → use uv.
 3. Else `uv venv .venv && uv sync` to bootstrap.
 
@@ -39,7 +39,7 @@ If detection fails, daemon refuses to start and prints a clear error.
 The kernel is spawned with the interpreter from `uv run --` or directly from `.venv/bin/python`. Skope writes the chosen path to:
 
 ```
-.skope/config.toml
+state/config.toml
 [python]
 interpreter = ".venv/bin/python"
 ```

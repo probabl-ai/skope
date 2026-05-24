@@ -44,7 +44,7 @@ Any client can change the level. Last write wins.
 
 ## Revert is first-class
 
-At L2 and L3 the user can't catch every change in real time. The daemon snapshots files before every mode-B step (under `.skope/snapshots/`). The UI exposes a per-step "revert" button. Snapshots include:
+At L2 and L3 the user can't catch every change in real time. The daemon snapshots files before every mode-B step (under `snapshots/`). The UI exposes a per-step "revert" button. Snapshots include:
 
 - Workspace files touched by the step
 - The notebook entry that initiated the step
@@ -66,7 +66,7 @@ pyproject.toml      # for `uv add` only, via package manager
 .gitignore
 ```
 
-Outside this list, even L3 requires approval. Configurable via `.skope/config.toml`.
+Outside this list, even L3 requires approval. Configurable via `state/config.toml`.
 
 ## Fine-grained overrides
 
@@ -74,6 +74,6 @@ Levels are the coarse knob. The permission tuple model (see `06-permissions.md`)
 
 ## Open questions
 
-1. **Per-session vs per-workspace default level.** (Lean: per-workspace setting in `.skope/config.toml`, override per-session via WS.)
+1. **Per-session vs per-workspace default level.** (Lean: per-workspace setting in `state/config.toml`, override per-session via WS.)
 2. **Auto-promotion**: should the agent suggest moving from L1 to L2 once N runs pass cleanly? (Lean: no auto-promotion v0; explicit user action.)
 3. **L2 commit message**: who writes it — agent (auto-summarize) or user prompt? (Lean: agent auto-summarizes from the plan; user can edit before commit.)

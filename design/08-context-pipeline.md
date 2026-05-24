@@ -35,7 +35,7 @@ Each middleware: `(entries, state) → entries`. No infrastructure, no lifecycle
 Reads discovered skills, prepends `<available_skills>` block at the top of context. Cheap.
 
 ### `truncate_large_outputs`
-For any envelope whose `stdout` or `return.preview` exceeds a threshold (~8KB), replace with a head preview plus `<output_path>handle</output_path>` reference. Full bytes still on disk under `.skope/values/`.
+For any envelope whose `stdout` or `return.preview` exceeds a threshold (~8KB), replace with a head preview plus `<output_path>handle</output_path>` reference. Full bytes still on disk under `values/`.
 
 ### `drop_old_envelopes`
 Keep the last K (default 20) cell envelopes verbatim. Older ones collapse to:

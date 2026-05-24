@@ -20,7 +20,7 @@ Rules are evaluated most-specific first (longer pattern wins). First match decid
 Skope merges rules from three sources:
 
 1. **Built-in defaults** — wired into the binary per autonomy level.
-2. **Project config** — `.skope/config.toml` per-project rules.
+2. **Project config** — `state/config.toml` per-project rules.
 3. **Session state** — rules added via WebSocket during a session (e.g. user clicks "always allow").
 
 Most-specific wins; within equal specificity, session > project > built-in.
@@ -74,7 +74,7 @@ Response (client → server):
 
 ## Persistence
 
-Granted `always` rules persist to `.skope/permissions.json`:
+Granted `always` rules persist to `state/permissions.json`:
 
 ```json
 {

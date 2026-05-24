@@ -4,7 +4,7 @@ A thin VS Code extension. Skope's daemon does the heavy lifting; the extension i
 
 ## What the extension does
 
-1. **Spawns or attaches** to the skope daemon for the open workspace (reads `.skope/lock`).
+1. **Spawns or attaches** to the skope daemon for the open workspace (reads `state/lock`).
 2. **Registers a custom editor** for `.skope` notebook files. Opening one renders skope's embedded SPA inside a VS Code webview.
 3. **Writes `.vscode/settings.json`** on first launch (prompted) to set `python.defaultInterpreterPath` to the workspace venv's interpreter.
 4. **Provides commands** in the palette: "skope: open notebook", "skope: new cell", "skope: codify cell to file".
@@ -13,8 +13,8 @@ A thin VS Code extension. Skope's daemon does the heavy lifting; the extension i
 ## What the extension does *not* do
 
 - No custom language server. VS Code's existing Python extension (Pylance/Pyright) handles hover, completion, type-checking. Skope just makes sure VS Code points at the same venv the kernel runs in.
-- No custom protocol. The webview opens a WebSocket to `localhost:<port>` from `.skope/lock`, same as a browser.
-- No file-format translation. Files are files; cells are stored in `.skope/notebook.jsonl`; user-edited `.py` files are visible in VS Code's normal explorer.
+- No custom protocol. The webview opens a WebSocket via the path in `state/lock`, same as a browser.
+- No file-format translation. Files are files; cells are stored in `notebooks/<session-id>/notebook.jsonl`; user-edited `.py` files are visible in VS Code's normal explorer.
 
 ## Workspace-shared substrate
 
@@ -32,7 +32,7 @@ This is the cleanest possible VS Code integration: cooperate via the filesystem.
 VS Code opens workspace
          │
          ▼
-extension checks .skope/lock
+extension checks state/lock
          │
    ┌─────┴─────┐
    ▼           ▼
@@ -76,4 +76,4 @@ Skope's SPA already talks WebSocket to localhost; webview restrictions don't cha
 1. **Notebook file extension** — `.skope` or `.skope.jsonl`? (Lean: `.skope` as the custom-editor target; the file is JSONL underneath.)
 2. **One workspace, multiple notebooks** — v0 is one notebook. If we add multi-notebook, the VS Code editor opens whichever file the user clicked. Daemon handles routing.
 3. **Webview vs. native panel** — webview is the standard path; native panel would need a Java/Electron rewrite. (Lean: webview always.)
-4. **Settings sync** — do we expose skope's per-workspace settings in VS Code's settings UI? (Lean: no v0; edit `.skope/config.toml` directly.)
+4. **Settings sync** — do we expose skope's per-workspace settings in VS Code's settings UI? (Lean: no v0; edit `state/config.toml` directly.)

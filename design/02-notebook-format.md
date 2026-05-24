@@ -136,14 +136,14 @@ Per-workspace, all paths visible (no hidden `.skope/` directory):
 │   │   └── notebook.jsonl
 │   └── 2026-05-24-160155-quiet-river/
 │       └── notebook.jsonl
+├── skills/                # workspace-local SKILL.md files (optional)
 ├── values/                # handle-backed payloads, shared across sessions
 ├── snapshots/             # per-step file snapshots (for revert)
-├── state/
-│   ├── permissions.json   # persisted permission rules
-│   ├── config.toml        # workspace config
-│   ├── lock               # daemon pid + socket path
-│   └── sock               # UDS for daemon ↔ clients
-└── skope.gitignore        # rules users may copy into .gitignore
+└── state/
+    ├── permissions.json   # persisted permission rules
+    ├── config.toml        # workspace config
+    ├── lock               # daemon pid + socket path
+    └── sock               # UDS for daemon ↔ clients
 ```
 
 `notebooks/` is meant to be committed when the user wants. `values/`, `snapshots/`, and `state/` are runtime state and should be ignored by git. A starter `.gitignore` rule:

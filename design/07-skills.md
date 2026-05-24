@@ -50,10 +50,10 @@ Borrowed from opencode and skills-poc2.
 
 ```xml
 <available_skills>
-  <skill name="audit-data" location=".skope/skills/audit-data/">
+  <skill name="audit-data" location="skills/audit-data/">
     Audit a tabular dataset before any modelling. ...
   </skill>
-  <skill name="iterate-ml-experiment" location=".skope/skills/iterate-ml-experiment/">
+  <skill name="iterate-ml-experiment" location="skills/iterate-ml-experiment/">
     ...
   </skill>
 </available_skills>
@@ -78,9 +78,9 @@ The agent then reads referenced files via the normal `read` tool.
 Skills are discovered from these locations, in order:
 
 1. **Built-in** — bundled in the binary.
-2. **Workspace** — `.skope/skills/**/SKILL.md` in the current workspace.
-3. **User** — `~/.skope/skills/**/SKILL.md`.
-4. **Project-config paths** — anything listed in `.skope/config.toml`.
+2. **Workspace** — `skills/**/SKILL.md` in the current workspace.
+3. **User** — `~/.config/skope/skills/**/SKILL.md`.
+4. **Project-config paths** — anything listed in `state/config.toml`.
 
 Later sources override earlier ones (same `name` → most specific wins).
 
