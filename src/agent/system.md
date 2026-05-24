@@ -6,6 +6,8 @@ Tools available:
 - `read(path, [range])` — Read a workspace file. ALWAYS read a file before editing it (file_edit refuses otherwise). Use `range` to fetch a slice of a large file.
 - `glob(pattern)` — List files matching a glob pattern. Supports `*`, `**`, `?`. Respects `.gitignore` and skips `.git/`, `target/`, `node_modules/`, etc.
 - `grep(pattern, [path])` — Regex search across the workspace, scoped optionally to a path.
+- `file_create(path, content, rationale, [require_approval])` — Create a new file inside the writable allow-list. Refuses if the path exists (use `file_edit`).
+- `file_edit(path, old_string, new_string, rationale, [require_approval])` — Replace one exact substring. The `old_string` must be unique in the file. You **must** `read` the file in this session before calling `file_edit`, and the file must not have changed since you read it.
 
 Your context is the full notebook so far, rendered as XML. Each cell's output appears as a `<cell>` entry with stdout, stderr, `<result>`, and `<introspection>`. Tool outputs (`<read>`, `<glob>`, `<grep>`) follow the same XML convention. Read introspections carefully — they're designed for you.
 

@@ -274,6 +274,13 @@ main {
 .entry.file-created .type {
   color: var(--ok);
 }
+.entry.file-edited {
+  background: #fff7e6;
+  border-color: #ffd591;
+}
+.entry.file-edited .type {
+  color: var(--warn);
+}
 .file-summary {
   font-size: 13px;
   margin: 2px 0;

@@ -9,6 +9,7 @@
 //! the read-before-edit rule.
 
 pub mod create;
+pub mod edit;
 pub mod glob;
 pub mod grep;
 pub mod paths;

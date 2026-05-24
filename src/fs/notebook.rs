@@ -63,6 +63,7 @@ impl EntryKind {
             EntryKind::Glob { .. } => "glob",
             EntryKind::Grep { .. } => "grep",
             EntryKind::FileCreated { .. } => "file_created",
+            EntryKind::FileEdited { .. } => "file_edited",
         }
     }
 }
@@ -207,6 +208,16 @@ pub enum EntryKind {
     FileCreated {
         path: String,
         bytes_written: u64,
+        snapshot_step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// Output of `file_edit`: existing file modified via SimpleReplacer.
+    /// `snapshot_step` carries the pre-edit bytes for revert.
+    FileEdited {
+        path: String,
+        bytes_before: u64,
+        bytes_after: u64,
         snapshot_step: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,

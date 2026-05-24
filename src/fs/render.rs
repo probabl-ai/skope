@@ -356,6 +356,29 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             out.push_str("</file_created>\n");
         }
+        EntryKind::FileEdited {
+            path,
+            bytes_before,
+            bytes_after,
+            snapshot_step,
+            rationale,
+        } => {
+            let _ = writeln!(
+                out,
+                "<file_edited id=\"{}\" path=\"{}\" bytes_before=\"{}\" bytes_after=\"{}\" snapshot=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(path),
+                bytes_before,
+                bytes_after,
+                escape_attr(snapshot_step)
+            );
+            if let Some(r) = rationale {
+                out.push_str("  <rationale>");
+                out.push_str(&escape_text(r));
+                out.push_str("</rationale>\n");
+            }
+            out.push_str("</file_edited>\n");
+        }
     }
 }
 

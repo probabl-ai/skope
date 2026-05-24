@@ -12,7 +12,7 @@ use ulid::Ulid;
 use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
-use crate::files::{create, glob, grep, read};
+use crate::files::{create, edit, glob, grep, read};
 use crate::fs::notebook::{CellStatus, Entry, EntryKind};
 use crate::fs::render::{render_entry, render_glob, render_grep, render_read};
 use crate::permissions::PermissionRequest;
@@ -105,6 +105,36 @@ pub fn registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "file_edit".into(),
+            description: "Replace an exact substring in an existing workspace file. The `old_string` MUST appear exactly once (whitespace/indentation included); ambiguous matches error so you can provide more context. ALWAYS `read` the file first — file_edit refuses to modify files that are not in the read-cache or that have changed since you read them. Pre-edit snapshot is taken for revert. Set require_approval=true for risky edits.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative path to edit."
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact substring to find. Must be unique in the file."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement string. Must differ from old_string."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Short one-line reason for this edit."
+                    },
+                    "require_approval": {
+                        "type": "boolean",
+                        "description": "If true, force a user prompt before applying."
+                    }
+                },
+                "required": ["path", "old_string", "new_string", "rationale"]
+            }),
+        },
+        ToolSpec {
             name: "grep".into(),
             description: "Regex search across the workspace. Returns file paths, line numbers, and matched lines. Capped at 200 matches. Use to find symbols, imports, or strings before reading whole files.".into(),
             input_schema: serde_json::json!({
@@ -159,6 +189,7 @@ pub async fn dispatch(
         "glob" => run_glob_tool(state, input).await,
         "grep" => run_grep_tool(state, input).await,
         "file_create" => run_create_tool(state, input).await,
+        "file_edit" => run_edit_tool(state, input).await,
         other => Err(anyhow!("unknown tool: {other}")),
     }
 }
@@ -533,6 +564,97 @@ async fn run_create_tool(state: &SessionHandle, input: serde_json::Value) -> Res
             content: format!("<denied>file_create blocked: {reason}</denied>"),
             is_error: true,
             doom_key: format!("file_create::{}", parsed.path),
+            entry_id: None,
+        }),
+    }
+}
+
+// --- file_edit ----------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct EditInput {
+    path: String,
+    old_string: String,
+    new_string: String,
+    rationale: String,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+async fn run_edit_tool(state: &SessionHandle, input: serde_json::Value) -> Result<ToolOutcome> {
+    let parsed: EditInput = serde_json::from_value(input)
+        .context("file_edit requires path, old_string, new_string, rationale")?;
+    let doom = format!("file_edit::{}::{}", parsed.path, parsed.old_string);
+
+    let req = PermissionRequest {
+        tool: "file_edit".into(),
+        scope: parsed.path.clone(),
+        rationale: Some(parsed.rationale.clone()),
+        require_approval: parsed.require_approval,
+    };
+
+    let state_for_action = state.clone();
+    let path = parsed.path.clone();
+    let old_string = parsed.old_string.clone();
+    let new_string = parsed.new_string.clone();
+    let rationale = parsed.rationale.clone();
+    let action = move || async move {
+        let root = state_for_action.workspace().root().to_path_buf();
+        let session = state_for_action.session_id().clone();
+        let snapshots = state_for_action.snapshots().clone();
+        let cache = state_for_action.read_cache().clone();
+        let result = match edit::execute(
+            &root,
+            &session,
+            &snapshots,
+            &cache,
+            &path,
+            &old_string,
+            &new_string,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
+                    content: format!("<error>file_edit failed: {e}</error>"),
+                    is_error: true,
+                    doom_key: doom.clone(),
+                    entry_id: None,
+                });
+            }
+        };
+        let entry = state_for_action
+            .append(EntryKind::FileEdited {
+                path: result.path_relative.clone(),
+                bytes_before: result.bytes_before,
+                bytes_after: result.bytes_after,
+                snapshot_step: result.snapshot_step.clone(),
+                rationale: Some(rationale.clone()),
+            })
+            .await
+            .ok();
+        if let Some(e) = entry.as_ref() {
+            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+        }
+        let xml = format!(
+            "<file_edited path=\"{}\" bytes_before=\"{}\" bytes_after=\"{}\" snapshot=\"{}\"/>",
+            xml_escape(&result.path_relative),
+            result.bytes_before,
+            result.bytes_after,
+            xml_escape(&result.snapshot_step),
+        );
+        Ok(ToolOutcome {
+            content: xml,
+            is_error: false,
+            doom_key: doom.clone(),
+            entry_id: entry.map(|e| e.id),
+        })
+    };
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { reason } => Ok(ToolOutcome {
+            content: format!("<denied>file_edit blocked: {reason}</denied>"),
+            is_error: true,
+            doom_key: format!("file_edit::{}", parsed.path),
             entry_id: None,
         }),
     }

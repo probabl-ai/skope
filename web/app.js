@@ -393,6 +393,32 @@ const renderFileCreated = (entry) => {
   return li;
 };
 
+const renderFileEdited = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-edited";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("edit", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const path = document.createElement("strong");
+  path.textContent = entry.path;
+  summary.appendChild(path);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  const delta = entry.bytes_after - entry.bytes_before;
+  const sign = delta >= 0 ? "+" : "";
+  meta.textContent = ` · ${sign}${delta} bytes (${entry.bytes_before} → ${entry.bytes_after})`;
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  if (entry.rationale) {
+    const r = document.createElement("div");
+    r.className = "perm-rationale";
+    r.textContent = entry.rationale;
+    li.appendChild(r);
+  }
+  return li;
+};
+
 const renderGrep = (entry) => {
   const li = document.createElement("li");
   li.className = "entry file-grep";
@@ -703,6 +729,12 @@ const renderEntry = (entry) => {
     }
     case "file_created": {
       entriesEl.appendChild(renderFileCreated(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "file_edited": {
+      entriesEl.appendChild(renderFileEdited(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

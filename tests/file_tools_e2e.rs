@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use skope::files::create;
+use skope::files::edit;
 use skope::files::glob;
 use skope::files::grep;
 use skope::files::read;
+use skope::files::read_cache::ReadRecord;
 use skope::files::ReadCache;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::bootstrap;
@@ -120,4 +122,64 @@ fn file_create_rejects_outside_allow_list() {
     let snap = Snapshots::for_session(&ws, &session);
     let err = create::execute(&root, &session, &snap, "data/secret.csv", "x").unwrap_err();
     assert!(format!("{err:#}").contains("allow-list"));
+}
+
+#[test]
+fn file_edit_read_then_edit_round_trip() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+    let cache = Arc::new(ReadCache::new());
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let p = root.join("src/foo.py");
+    std::fs::write(&p, "x = 1\ny = 2\n").unwrap();
+
+    // Read first.
+    let _ = read::execute(&root, &cache, "src/foo.py", None).unwrap();
+
+    let r = edit::execute(
+        &root,
+        &session,
+        &snap,
+        &cache,
+        "src/foo.py",
+        "y = 2",
+        "y = 999",
+    )
+    .unwrap();
+    let after = std::fs::read_to_string(&p).unwrap();
+    assert_eq!(after, "x = 1\ny = 999\n");
+    assert_eq!(r.path_relative, "src/foo.py");
+    // Snapshot pre-state preserved.
+    let prev = snap
+        .read_payload(&r.snapshot_step, "src/foo.py")
+        .unwrap()
+        .unwrap();
+    assert_eq!(prev.as_slice(), b"x = 1\ny = 2\n");
+}
+
+#[test]
+fn file_edit_without_read_is_rejected() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+    let cache = Arc::new(ReadCache::new());
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/foo.py"), "a\n").unwrap();
+
+    let err = edit::execute(&root, &session, &snap, &cache, "src/foo.py", "a", "b").unwrap_err();
+    assert!(format!("{err:#}").contains("must `read`"));
+    // ReadRecord helper not used; ensure import resolves.
+    let _ = ReadRecord {
+        mtime: std::time::SystemTime::now(),
+        size: 0,
+    };
 }
