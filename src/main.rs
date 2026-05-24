@@ -50,10 +50,10 @@ struct DaemonArgs {
     #[arg(long)]
     python: Option<PathBuf>,
 
-    /// LLM model id. Defaults to claude-opus-4.7. The Anthropic API key
+    /// LLM model id. Defaults to claude-opus-4-7. The Anthropic API key
     /// is read from ANTHROPIC_API_KEY; if absent, the agent is disabled
     /// and only manual cell_run remains available.
-    #[arg(long, default_value = "claude-opus-4.7")]
+    #[arg(long, default_value = "claude-opus-4-7")]
     model: String,
 
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
