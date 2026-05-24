@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>skope</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header>
+      <strong>skope</strong>
+      <span id="session">—</span>
+      <span id="status" class="status disconnected">disconnected</span>
+      <span id="count">0 entries</span>
+    </header>
+
+    <main>
+      <ul id="entries"></ul>
+    </main>
+
+    <footer>
+      <form id="composer">
+        <input id="text" type="text" placeholder="append a user_intent…" autocomplete="off" />
+        <button type="submit">send</button>
+      </form>
+    </footer>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

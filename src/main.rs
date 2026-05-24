@@ -36,6 +36,11 @@ struct DaemonArgs {
     #[arg(long)]
     session: Option<String>,
 
+    /// Bind address for the local HTTP/WebSocket server. Defaults to
+    /// `127.0.0.1:0` (OS picks a free port).
+    #[arg(long, default_value = "127.0.0.1:0")]
+    http: std::net::SocketAddr,
+
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
     #[arg(long)]
     debug: bool,
@@ -93,13 +98,14 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         .context("build tokio runtime")?;
 
     let server_paths = paths.clone();
+    let tcp_bind = args.http;
     let result = runtime.block_on(async move {
         let shutdown = async {
             if let Err(e) = tokio::signal::ctrl_c().await {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
-        server::run(server_paths, session, sock, shutdown).await
+        server::run(server_paths, session, sock, tcp_bind, shutdown).await
     });
 
     // Always try to remove the lock — even if the server errored — so the

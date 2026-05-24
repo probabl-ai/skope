@@ -61,8 +61,10 @@ actually diverge from this one.
 
 ## Frontend (`web/`)
 
-- Svelte 5 + Vite + CodeMirror 6.
-- Build output is embedded via `include_bytes!`; no Node at runtime.
+- v0: hand-written `index.html` + `app.js` + `style.css`, embedded into the
+  Rust binary via `include_bytes!`. No Node, no bundler, no framework yet.
+- A richer Svelte 5 + Vite + CodeMirror 6 frontend is planned (see
+  `design/13`); promote to that only when the v0 surface is no longer enough.
 - Keep components small; session state lives in the daemon and is mirrored
   through WS events.
 

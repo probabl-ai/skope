@@ -1,53 +1,62 @@
-//! UDS WebSocket server with structured tracing and a per-session broadcast.
+//! UDS + TCP WebSocket daemon.
 //!
-//! A single tokio task accepts UDS connections; each client gets its own
-//! task that:
-//! 1. Optionally replays the notebook from disk on `subscribe`.
-//! 2. Subscribes to the broadcast channel for future entries.
-//! 3. Handles `append` / `ping` / `status` ops inline.
+//! Two listeners share the same per-client handler:
+//! - `UnixListener` at `state/sock` (CLI clients, integration tests).
+//! - `TcpListener` on `127.0.0.1:<port>` (web UI in the browser).
 //!
-//! Append flow: write to JSONL via `NotebookWriter` (single owner behind a
-//! Mutex), then publish on the broadcast channel. Order is preserved because
-//! writes happen while holding the lock.
+//! The handler is generic over `AsyncRead + AsyncWrite + Unpin`, so the
+//! transport (UDS vs. TCP) is invisible to the protocol logic. The TCP
+//! listener additionally serves a tiny HTTP surface for the embedded SPA;
+//! see `tcp.rs`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use futures_util::{SinkExt, StreamExt};
-use tokio::net::{UnixListener, UnixStream};
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::UnixListener;
 use tokio::sync::{broadcast, Mutex};
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, error, info, info_span, warn, Instrument};
 
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter};
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::transport::proto::{Event, Op};
+use crate::transport::tcp;
 
 /// Shared daemon state. Cloned cheaply into each client task.
 #[derive(Clone)]
-struct Shared {
-    session: SessionId,
-    notebook_path: PathBuf,
-    writer: Arc<Mutex<NotebookWriter>>,
-    broadcast: broadcast::Sender<Entry>,
-    started_at: Instant,
-    next_client_id: Arc<std::sync::atomic::AtomicU64>,
+pub(crate) struct Shared {
+    pub(crate) session: SessionId,
+    pub(crate) notebook_path: PathBuf,
+    pub(crate) writer: Arc<Mutex<NotebookWriter>>,
+    pub(crate) broadcast: broadcast::Sender<Entry>,
+    pub(crate) started_at: Instant,
+    pub(crate) next_client_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Shared {
+    pub(crate) fn next_client_id(&self) -> u64 {
+        self.next_client_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn client_count(&self) -> usize {
         self.broadcast.receiver_count()
     }
 }
 
-/// Run the daemon until `shutdown` resolves. Returns when the listener has
-/// been closed and remaining in-flight clients have ended.
+/// Run the daemon until `shutdown` resolves. The TCP listener uses the OS
+/// to pick a free port (`tcp_port = 0` means "auto"); the chosen port is
+/// logged and returned via the lock file (caller's responsibility).
 pub async fn run<F>(
     workspace: WorkspacePaths,
     session: SessionId,
     sock: PathBuf,
+    tcp_bind: std::net::SocketAddr,
     shutdown: F,
 ) -> Result<()>
 where
@@ -65,12 +74,16 @@ where
         started_at: Instant::now(),
         next_client_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
-    let _ = workspace; // currently unused beyond opening the writer; will be
-                       // referenced again when snapshots/values land.
+    let _ = workspace;
 
-    let listener =
-        UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
-    info!(sock = %sock.display(), session = %session, "daemon listening");
+    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
+    let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
+        .await
+        .with_context(|| format!("bind TCP {tcp_bind}"))?;
+    let tcp_addr = tcp_listener.local_addr().context("read TCP local addr")?;
+
+    info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");
+    info!(addr = %tcp_addr, "daemon listening (HTTP/WS) — open http://{tcp_addr}/");
 
     tokio::pin!(shutdown);
     loop {
@@ -79,52 +92,61 @@ where
                 info!("shutdown signal received");
                 break;
             }
-            accepted = listener.accept() => {
+            accepted = uds.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
-                        let id = shared
-                            .next_client_id
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let id = shared.next_client_id();
                         let s = shared.clone();
-                        let span = info_span!("client", id = id);
-                        tokio::spawn(
-                            async move {
-                                if let Err(e) = handle_client(s, stream).await {
-                                    warn!(error = %e, "client task ended with error");
+                        let span = info_span!("client", id = id, transport = "uds");
+                        tokio::spawn(async move {
+                            match tokio_tungstenite::accept_async(stream).await {
+                                Ok(ws) => {
+                                    if let Err(e) = handle_client(s, ws).await {
+                                        warn!(error = %e, "client task ended with error");
+                                    }
                                 }
+                                Err(e) => warn!(error = %e, "ws handshake failed"),
                             }
-                            .instrument(span),
-                        );
+                        }.instrument(span));
                     }
-                    Err(e) => {
-                        error!(error = %e, "accept failed");
+                    Err(e) => error!(error = %e, "uds accept failed"),
+                }
+            }
+            accepted = tcp_listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        let id = shared.next_client_id();
+                        let s = shared.clone();
+                        let span = info_span!("client", id = id, transport = "tcp", peer = %peer);
+                        tokio::spawn(async move {
+                            if let Err(e) = tcp::handle_connection(s, stream).await {
+                                warn!(error = %e, "tcp task ended with error");
+                            }
+                        }.instrument(span));
                     }
+                    Err(e) => error!(error = %e, "tcp accept failed"),
                 }
             }
         }
     }
 
-    drop(listener);
+    drop(uds);
+    drop(tcp_listener);
     let _ = std::fs::remove_file(&sock);
     Ok(())
 }
 
-async fn handle_client(shared: Shared, stream: UnixStream) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(stream)
-        .await
-        .context("ws handshake")?;
+/// Generic client handler. Called after the WebSocket handshake completes,
+/// regardless of underlying transport.
+pub(crate) async fn handle_client<S>(shared: Shared, ws: WebSocketStream<S>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     info!("connected");
-
     let (mut writer, mut reader) = ws.split();
-    // Hold a placeholder receiver until the client subscribes, then swap it
-    // for a real one. Keeping `Option` lets us tell "not subscribed yet"
-    // apart in `select!` below by using a dummy unreachable branch.
     let mut sub: Option<broadcast::Receiver<Entry>> = None;
 
     loop {
-        // Helper future that resolves only when a real subscription exists.
-        // When `sub` is None we replace it with a never-ready future to keep
-        // the `select!` arm well-formed.
         let next_broadcast = async {
             match sub.as_mut() {
                 Some(rx) => Some(rx.recv().await),
@@ -145,10 +167,7 @@ async fn handle_client(shared: Shared, stream: UnixStream) -> Result<()> {
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         warn!(skipped, "client lagged on broadcast");
                     }
-                    Some(Err(broadcast::error::RecvError::Closed)) | None => {
-                        // Channel closed; daemon is shutting down.
-                        break;
-                    }
+                    Some(Err(broadcast::error::RecvError::Closed)) | None => break,
                 }
             }
             ws_msg = reader.next() => {
@@ -173,15 +192,15 @@ async fn handle_client(shared: Shared, stream: UnixStream) -> Result<()> {
 
 /// Handle a single inbound WS message. Returns `Ok(false)` to signal the
 /// client should disconnect (close frame).
-async fn handle_ws_message(
+async fn handle_ws_message<S>(
     shared: &Shared,
-    writer: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<UnixStream>,
-        Message,
-    >,
+    writer: &mut SplitSink<WebSocketStream<S>, Message>,
     sub: &mut Option<broadcast::Receiver<Entry>>,
     msg: Message,
-) -> Result<bool> {
+) -> Result<bool>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     match msg {
         Message::Text(text) => {
             let op: Op = match serde_json::from_str(&text) {
@@ -216,8 +235,6 @@ async fn handle_ws_message(
                         warn!(error = %e, "read notebook for replay failed; treating as empty");
                         Vec::new()
                     });
-                    // Subscribe BEFORE sending replay so we don't drop
-                    // entries appended during the catch-up window.
                     *sub = Some(shared.broadcast.subscribe());
 
                     let mut start_idx = 0;
@@ -302,13 +319,13 @@ async fn handle_ws_message(
     Ok(true)
 }
 
-async fn send_event(
-    writer: &mut futures_util::stream::SplitSink<
-        tokio_tungstenite::WebSocketStream<UnixStream>,
-        Message,
-    >,
+async fn send_event<S>(
+    writer: &mut SplitSink<WebSocketStream<S>, Message>,
     event: &Event,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let text = serde_json::to_string(event).context("serialize event")?;
     writer.send(Message::Text(text)).await.context("ws send")?;
     Ok(())

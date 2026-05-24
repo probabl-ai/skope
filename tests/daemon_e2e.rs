@@ -67,9 +67,15 @@ async fn daemon_handles_full_protocol() {
     let server_session = session.clone();
     let server_sock = sock.clone();
     let server = tokio::spawn(async move {
-        server::run(server_paths, server_session, server_sock, async {
-            let _ = rx.await;
-        })
+        server::run(
+            server_paths,
+            server_session,
+            server_sock,
+            "127.0.0.1:0".parse().unwrap(),
+            async {
+                let _ = rx.await;
+            },
+        )
         .await
         .unwrap();
     });

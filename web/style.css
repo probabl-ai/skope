@@ -1,0 +1,140 @@
+:root {
+  --fg: #111;
+  --bg: #fafafa;
+  --muted: #777;
+  --line: #e3e3e3;
+  --accent: #1463ff;
+  --ok: #1f9d55;
+  --warn: #c97c00;
+  --err: #c0392b;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+
+header strong { font-weight: 600; }
+
+#session { color: var(--muted); }
+
+.status {
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.status.connected { color: var(--ok); }
+.status.disconnected { color: var(--err); }
+.status.connecting { color: var(--warn); }
+
+#count { color: var(--muted); margin-left: auto; }
+
+main {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+}
+
+#entries {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.entry {
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 8px 10px;
+}
+
+.entry header {
+  border: 0;
+  background: transparent;
+  padding: 0 0 4px 0;
+  gap: 8px;
+}
+
+.entry .type {
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.entry .ts {
+  color: var(--muted);
+}
+
+.entry .id {
+  color: var(--muted);
+  margin-left: auto;
+  font-size: 11px;
+}
+
+.entry pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: inherit;
+  color: var(--fg);
+}
+
+footer {
+  border-top: 1px solid var(--line);
+  background: #fff;
+  padding: 8px 14px;
+}
+
+#composer {
+  display: flex;
+  gap: 8px;
+}
+
+#text {
+  flex: 1;
+  padding: 6px 8px;
+  font: inherit;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+
+#text:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+button {
+  padding: 6px 12px;
+  font: inherit;
+  cursor: pointer;
+  border: 1px solid var(--accent);
+  background: var(--accent);
+  color: #fff;
+  border-radius: 3px;
+}
+
+button:hover { filter: brightness(0.95); }
