@@ -55,6 +55,29 @@ header strong { font-weight: 600; }
 
 #count { color: var(--muted); margin-left: auto; }
 
+.autonomy-toggle {
+  display: inline-flex;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+button.autonomy {
+  background: #fff;
+  color: var(--fg);
+  border: none;
+  border-right: 1px solid var(--line);
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+button.autonomy:last-child { border-right: none; }
+button.autonomy.active     { background: var(--agent); color: #fff; }
+button.autonomy:hover:not(.active) { background: #f4f4f4; }
+
 main {
   flex: 1;
   overflow-y: auto;
@@ -175,6 +198,69 @@ main {
   border-color: #ffd591;
   color: #b54900;
 }
+
+.entry.permission {
+  background: #fff7e6;
+  border-color: #ffd591;
+}
+.entry.permission.decided-allow_once,
+.entry.permission.decided-allow_session,
+.entry.permission.decided-allow_always {
+  background: #f1f8f3;
+  border-color: #c4e7d0;
+}
+.entry.permission.decided-deny {
+  background: #fbecec;
+  border-color: #f1c5c1;
+}
+.entry.permission .type { color: var(--warn); }
+
+.perm-summary {
+  font-size: 13px;
+  margin: 2px 0;
+}
+.perm-scope { color: var(--muted); }
+.perm-rationale {
+  margin: 4px 0;
+  font-style: italic;
+  color: var(--muted);
+}
+.perm-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  align-items: center;
+}
+.perm-btn {
+  background: #fff;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.perm-btn:hover:not(:disabled) { background: #f4f4f4; }
+.perm-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+.perm-btn.danger { color: var(--err); border-color: var(--err); }
+.perm-btn.danger:hover:not(:disabled) { background: #fbecec; }
+
+.perm-result {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.perm-result.perm-allow_once,
+.perm-result.perm-allow_session,
+.perm-result.perm-allow_always { color: var(--ok); }
+.perm-result.perm-deny { color: var(--err); }
+
+.entry.autonomy-changed .type { color: var(--agent); }
 
 footer {
   border-top: 1px solid var(--line);

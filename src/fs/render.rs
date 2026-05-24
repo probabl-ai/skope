@@ -9,7 +9,8 @@
 use std::fmt::Write;
 
 use crate::fs::notebook::{
-    ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PlanStep, ResultValue,
+    ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PermissionDecisionKind,
+    PlanStep, ResultValue,
 };
 
 /// Render one entry as an XML block (with a trailing newline).
@@ -221,6 +222,54 @@ fn write_entry(out: &mut String, entry: &Entry) {
             header.push_str("/>\n");
             out.push_str(&header);
         }
+        EntryKind::PermissionRequest {
+            request_id,
+            tool,
+            scope,
+            rationale,
+        } => {
+            let _ = writeln!(
+                out,
+                "<permission_request id=\"{}\" request_id=\"{}\" tool=\"{}\" scope=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(request_id),
+                escape_attr(tool),
+                escape_attr(scope)
+            );
+            if let Some(r) = rationale {
+                out.push_str("  <rationale>");
+                out.push_str(&escape_text(r));
+                out.push_str("</rationale>\n");
+            }
+            out.push_str("</permission_request>\n");
+        }
+        EntryKind::PermissionDecision {
+            request_id,
+            tool,
+            scope,
+            decision,
+            actor,
+        } => {
+            let _ = writeln!(
+                out,
+                "<permission_decision id=\"{}\" request_id=\"{}\" tool=\"{}\" scope=\"{}\" decision=\"{}\" actor=\"{}\"/>",
+                escape_attr(&entry.id),
+                escape_attr(request_id),
+                escape_attr(tool),
+                escape_attr(scope),
+                permission_decision_label(*decision),
+                escape_attr(actor)
+            );
+        }
+        EntryKind::AutonomyChanged { from, to } => {
+            let _ = writeln!(
+                out,
+                "<autonomy_changed id=\"{}\" from=\"{}\" to=\"{}\"/>",
+                escape_attr(&entry.id),
+                escape_attr(from),
+                escape_attr(to)
+            );
+        }
     }
 }
 
@@ -371,6 +420,15 @@ fn approval_label(d: ApprovalDecision) -> &'static str {
         ApprovalDecision::AllowAlways => "allow_always",
         ApprovalDecision::Deny => "deny",
         ApprovalDecision::DenyAlways => "deny_always",
+    }
+}
+
+fn permission_decision_label(d: PermissionDecisionKind) -> &'static str {
+    match d {
+        PermissionDecisionKind::AllowOnce => "allow_once",
+        PermissionDecisionKind::AllowSession => "allow_session",
+        PermissionDecisionKind::AllowAlways => "allow_always",
+        PermissionDecisionKind::Deny => "deny",
     }
 }
 

@@ -24,6 +24,7 @@ use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::kernel::{find_python, PythonPath};
+use skope::permissions::Autonomy;
 use skope::transport::proto::Op;
 
 #[allow(dead_code)] // each integration test only uses a subset of fields.
@@ -68,6 +69,7 @@ impl Daemon {
                 tcp_addr,
                 python,
                 None, // no provider in tests
+                Autonomy::default(),
                 async {
                     let _ = rx.await;
                 },

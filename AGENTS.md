@@ -38,7 +38,8 @@ actually diverge from this one.
   outside the CLI front-end.
 - Async runtime is **tokio**; do not introduce a second executor.
 - Keep modules layered: `transport` (WS) → `core` (session/agent) →
-  `kernel` (sandbox/exec) → `fs` (notebook/snapshots). No upward calls.
+  `kernel` (sandbox/exec) → `fs` (notebook/snapshots). `permissions` is
+  a leaf used by `core` to gate tool calls. No upward calls.
 - Public items get doc comments; internal helpers only when non-obvious.
 - Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test` before pushing.

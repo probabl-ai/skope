@@ -10,8 +10,9 @@ use tracing::{debug, error, info_span, warn, Instrument};
 use ulid::Ulid;
 
 use crate::core::session::SessionHandle;
-use crate::fs::notebook::Entry;
+use crate::fs::notebook::{Entry, PermissionDecisionKind};
 use crate::kernel::proto::KernelCommand;
+use crate::permissions::{Autonomy, Decision};
 use crate::transport::proto::{Event, Op};
 
 /// Result of dispatching a single op.
@@ -74,6 +75,9 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             language,
             code,
         } => {
+            // The user explicitly typed and ran this cell, so we treat it
+            // as inherently approved by their click. We still respect the
+            // cell-in-flight flag for serialization with agent cells.
             if !state.try_acquire_cell() {
                 return OpOutcome::Send(vec![Event::Error {
                     message: "a cell is already running".into(),
@@ -133,6 +137,45 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             state.cancel_agent().await;
             OpOutcome::Send(Vec::new())
         }
+        Op::ApprovePermission {
+            request_id,
+            decision,
+        } => {
+            debug!(request_id = %request_id, ?decision, "approve_permission");
+            let decision = match decision {
+                PermissionDecisionKind::AllowOnce => Decision::AllowOnce,
+                PermissionDecisionKind::AllowSession => Decision::AllowSession,
+                PermissionDecisionKind::AllowAlways => Decision::AllowAlways,
+                PermissionDecisionKind::Deny => Decision::Deny,
+            };
+            let delivered = state.prompter().resolve(&request_id, decision);
+            if !delivered {
+                debug!(
+                    request_id = %request_id,
+                    "approve_permission: no pending request (already resolved?)"
+                );
+            }
+            OpOutcome::Send(Vec::new())
+        }
+        Op::SetAutonomy { level } => {
+            let parsed = match Autonomy::parse(&level) {
+                Some(l) => l,
+                None => {
+                    return OpOutcome::Send(vec![Event::Error {
+                        message: format!("invalid autonomy level: {level}"),
+                        op: Some("set_autonomy".into()),
+                    }]);
+                }
+            };
+            if let Err(e) = state.set_autonomy(parsed).await {
+                error!(error = %e, "set_autonomy failed");
+                return OpOutcome::Send(vec![Event::Error {
+                    message: format!("set_autonomy failed: {e}"),
+                    op: Some("set_autonomy".into()),
+                }]);
+            }
+            OpOutcome::Send(Vec::new())
+        }
     }
 }
 
@@ -180,8 +223,11 @@ mod tests {
     use super::*;
     use crate::fs::notebook::EntryKind;
     use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::fs::state::bootstrap;
     use crate::kernel::{find_python, KernelHandle};
+    use crate::permissions::{Gate, PermissionStore};
     use std::env;
+    use std::sync::Arc;
     use ulid::Ulid;
 
     /// Build a SessionHandle with a real kernel. Returns `None` if python
@@ -193,9 +239,12 @@ mod tests {
         p.push(format!("skope-ops-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
         let ws = WorkspacePaths::new(p);
+        bootstrap(&ws).unwrap();
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
-        Some(SessionHandle::new(ws, session, kernel, None).unwrap())
+        let store = Arc::new(PermissionStore::load(&ws).unwrap());
+        let gate = Gate::new(store, Autonomy::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

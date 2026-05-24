@@ -12,6 +12,10 @@
       <span id="session">—</span>
       <span id="status" class="status disconnected">disconnected</span>
       <span id="count">0 entries</span>
+      <span class="autonomy-toggle" role="tablist" aria-label="autonomy level">
+        <button type="button" class="autonomy active" data-level="L2" aria-selected="true" title="Default: prompt on dangerous actions">L2</button>
+        <button type="button" class="autonomy" data-level="L3" aria-selected="false" title="Yolo: no prompts inside the allow-list">L3</button>
+      </span>
       <button type="button" id="debug-toggle" class="header-btn" title="Show provider request/response debug">debug</button>
     </header>
 

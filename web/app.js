@@ -10,6 +10,7 @@ const runBtn = document.getElementById("run");
 const cancelBtn = document.getElementById("cancel");
 const composer = document.getElementById("composer");
 const modeButtons = document.querySelectorAll("button.mode");
+const autonomyButtons = document.querySelectorAll("button.autonomy");
 const hintEl = document.getElementById("hint");
 const debugToggleBtn = document.getElementById("debug-toggle");
 const debugDrawer = document.getElementById("debug-drawer");
@@ -24,6 +25,7 @@ let activeCellId = null;
 let agentRunning = false;
 let activeAgentText = null; // The DOM <pre> we're appending tokens into.
 let mode = "ask"; // "ask" or "code"
+let autonomy = "L2";
 
 // Debug-drawer state. Pair key = `${turn}:${attempt}`. Each pair holds the
 // pending request and (when it arrives) the response.
@@ -74,6 +76,25 @@ const setMode = (next) => {
 
 for (const btn of modeButtons) {
   btn.addEventListener("click", () => setMode(btn.dataset.mode));
+}
+
+// --- autonomy toggle ----------------------------------------------------
+
+const setAutonomy = (level, { send: sendOp = false } = {}) => {
+  autonomy = level;
+  for (const btn of autonomyButtons) {
+    const active = btn.dataset.level === level;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  if (sendOp) send({ op: "set_autonomy", level });
+};
+
+for (const btn of autonomyButtons) {
+  btn.addEventListener("click", () => {
+    if (autonomy === btn.dataset.level) return;
+    setAutonomy(btn.dataset.level, { send: true });
+  });
 }
 
 // --- ws / wire ---------------------------------------------------------
@@ -179,6 +200,128 @@ const renderAgentTurn = (entry) => {
   const info = document.createElement("div");
   info.className = "turn-info";
   info.textContent = bits.join(" · ");
+  li.appendChild(info);
+  return li;
+};
+
+// Map of request_id -> pending card element so PermissionResolved can
+// transition it without rebuilding from scratch.
+const pendingPermissionCards = new Map();
+
+const renderPermissionRequest = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry permission pending";
+  li.id = entryCardId(entry.id);
+  li.dataset.requestId = entry.request_id;
+  li.appendChild(makeHeader("approval", entry.ts, entry.id));
+
+  const summary = document.createElement("div");
+  summary.className = "perm-summary";
+  const tool = document.createElement("strong");
+  tool.textContent = entry.tool;
+  const sep = document.createTextNode("  ·  ");
+  const scope = document.createElement("span");
+  scope.className = "perm-scope";
+  scope.textContent = entry.scope;
+  summary.append(tool, sep, scope);
+  li.appendChild(summary);
+
+  if (entry.rationale) {
+    const r = document.createElement("div");
+    r.className = "perm-rationale";
+    r.textContent = entry.rationale;
+    li.appendChild(r);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "perm-actions";
+  actions.dataset.role = "perm-actions";
+  const decisions = [
+    ["deny", "Deny", "danger"],
+    ["allow_once", "Allow once", ""],
+    ["allow_session", "Allow session", ""],
+    ["allow_always", "Allow always", ""],
+  ];
+  for (const [decision, label, cls] of decisions) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `perm-btn ${cls}`.trim();
+    b.textContent = label;
+    b.addEventListener("click", () => {
+      // Disable all buttons immediately so the user can't double-click.
+      for (const child of actions.querySelectorAll("button")) child.disabled = true;
+      send({
+        op: "approve_permission",
+        request_id: entry.request_id,
+        decision,
+      });
+    });
+    actions.appendChild(b);
+  }
+  li.appendChild(actions);
+
+  pendingPermissionCards.set(entry.request_id, li);
+  return li;
+};
+
+const renderPermissionDecision = (entry) => {
+  // Try to attach the decision to the existing pending card; otherwise
+  // render a small standalone card (e.g. for actor=auto on hard deny).
+  const existing = document.querySelector(
+    `.entry.permission[data-request-id="${entry.request_id}"]`
+  );
+  if (existing) {
+    existing.classList.remove("pending");
+    existing.classList.add(`decided-${entry.decision}`);
+    const actions = existing.querySelector('[data-role="perm-actions"]');
+    if (actions) {
+      actions.replaceChildren();
+      const result = document.createElement("span");
+      result.className = `perm-result perm-${entry.decision}`;
+      result.textContent = labelForDecision(entry.decision, entry.actor);
+      actions.appendChild(result);
+    }
+    pendingPermissionCards.delete(entry.request_id);
+    return null;
+  }
+  // Fallback: minimal informational card.
+  const li = document.createElement("li");
+  li.className = `entry permission decided-${entry.decision}`;
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("approval", entry.ts, entry.id));
+  const body = document.createElement("div");
+  body.className = "perm-summary";
+  body.textContent = `${entry.tool} · ${entry.scope} · ${labelForDecision(
+    entry.decision,
+    entry.actor
+  )}`;
+  li.appendChild(body);
+  return li;
+};
+
+const labelForDecision = (decision, actor) => {
+  switch (decision) {
+    case "allow_once":
+      return "allowed";
+    case "allow_session":
+      return "allowed (session)";
+    case "allow_always":
+      return "allowed (always)";
+    case "deny":
+      return actor === "auto" ? "auto-denied" : "denied";
+    default:
+      return decision;
+  }
+};
+
+const renderAutonomyChanged = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry autonomy-changed";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("autonomy", entry.ts, entry.id));
+  const info = document.createElement("div");
+  info.className = "turn-info";
+  info.textContent = `${entry.from} → ${entry.to}`;
   li.appendChild(info);
   return li;
 };
@@ -451,6 +594,27 @@ const renderEntry = (entry) => {
       scrollIfAtBottom();
       return;
     }
+    case "permission_request": {
+      entriesEl.appendChild(renderPermissionRequest(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "permission_decision": {
+      const card = renderPermissionDecision(entry);
+      if (card) {
+        entriesEl.appendChild(card);
+        setCount(count + 1);
+      }
+      scrollIfAtBottom();
+      return;
+    }
+    case "autonomy_changed": {
+      entriesEl.appendChild(renderAutonomyChanged(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
     case "error": {
       entriesEl.appendChild(renderError(entry));
       setCount(count + 1);
@@ -612,6 +776,17 @@ const handleEvent = (ev) => {
       break;
     case "agent_provider_response":
       handleDebugResponse(ev);
+      break;
+    case "permission_pending":
+      // The PermissionRequest notebook entry also arrives; rendering
+      // happens there. We use this live signal only to update header
+      // status if we wanted; today it's a no-op.
+      break;
+    case "permission_resolved":
+      // Same: the PermissionDecision entry updates the card.
+      break;
+    case "autonomy_changed":
+      setAutonomy(ev.level);
       break;
     case "subscribed":
       break;

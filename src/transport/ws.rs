@@ -83,6 +83,20 @@ where
                         };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::PermissionPending {
+                        request_id, tool, scope, rationale,
+                    }) => {
+                        let ev = Event::PermissionPending { request_id, tool, scope, rationale };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::PermissionResolved { request_id, decision }) => {
+                        let ev = Event::PermissionResolved { request_id, decision };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::AutonomyChanged { level }) => {
+                        let ev = Event::AutonomyChanged { level };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
                     }

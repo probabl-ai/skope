@@ -56,6 +56,9 @@ impl EntryKind {
             EntryKind::ToolCall { .. } => "tool_call",
             EntryKind::Error { .. } => "error",
             EntryKind::AgentTurn { .. } => "agent_turn",
+            EntryKind::PermissionRequest { .. } => "permission_request",
+            EntryKind::PermissionDecision { .. } => "permission_decision",
+            EntryKind::AutonomyChanged { .. } => "autonomy_changed",
         }
     }
 }
@@ -137,6 +140,45 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<u32>,
     },
+    /// Recorded when the gate emits `NeedsPrompt`: a tool wants to do
+    /// something that requires user approval. The `request_id` is the
+    /// key clients use in `Op::ApprovePermission`.
+    PermissionRequest {
+        request_id: String,
+        tool: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// The user's response to a `PermissionRequest`. Appended after every
+    /// resolved request — including auto-denies on timeout/cancellation.
+    PermissionDecision {
+        request_id: String,
+        tool: String,
+        scope: String,
+        decision: PermissionDecisionKind,
+        /// "user" for a client click, "auto" when the gate resolves itself
+        /// (timeout, cancellation, persisted rule short-circuit).
+        actor: String,
+    },
+    /// Result of `Op::SetAutonomy`. Persisted so the notebook records
+    /// every level change.
+    AutonomyChanged {
+        from: String,
+        to: String,
+    },
+}
+
+/// Wire form of the user's decision on a permission prompt. Mirrors
+/// `permissions::Decision` but lives in the notebook layer so the schema
+/// stays self-contained.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionDecisionKind {
+    AllowOnce,
+    AllowSession,
+    AllowAlways,
+    Deny,
 }
 
 /// One step in a proposed plan.

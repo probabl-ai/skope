@@ -18,10 +18,12 @@ use tracing::{error, info, info_span, warn, Instrument};
 use crate::agent::Provider;
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::{KernelHandle, PythonPath};
+use crate::permissions::{Autonomy, Gate, PermissionStore};
 use crate::transport::{tcp, ws};
 
-pub use session::{LiveEvent, SessionHandle};
+pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run<F>(
     workspace: WorkspacePaths,
     session: SessionId,
@@ -29,6 +31,7 @@ pub async fn run<F>(
     tcp_bind: SocketAddr,
     python: PythonPath,
     provider: Option<std::sync::Arc<dyn Provider>>,
+    autonomy: Autonomy,
     shutdown: F,
 ) -> Result<()>
 where
@@ -43,7 +46,17 @@ where
         info!("agent disabled (no provider)");
     }
 
-    let state = SessionHandle::new(workspace, session.clone(), kernel.clone(), provider)?;
+    let store = std::sync::Arc::new(PermissionStore::load(&workspace).context("load permissions")?);
+    let gate = Gate::new(store, autonomy);
+    info!(level = %autonomy, "autonomy initialized");
+
+    let state = SessionHandle::new(
+        workspace.clone(),
+        session.clone(),
+        kernel.clone(),
+        provider,
+        gate,
+    )?;
 
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)

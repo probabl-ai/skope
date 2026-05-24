@@ -12,6 +12,7 @@ use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::kernel::{find_python, PythonPath};
+use skope::permissions::Autonomy;
 
 /// skope — LLM-native sandboxed notebook with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -55,6 +56,12 @@ struct DaemonArgs {
     /// and only manual cell_run remains available.
     #[arg(long, default_value = "claude-opus-4-7")]
     model: String,
+
+    /// Initial autonomy level: `L2` (default, prompt on dangerous) or
+    /// `L3` (yolo, auto inside the allow-list). Toggleable at runtime
+    /// via the UI.
+    #[arg(long, default_value = "L2")]
+    autonomy: String,
 
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
     #[arg(long)]
@@ -129,6 +136,9 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         }
     };
 
+    let autonomy = Autonomy::parse(&args.autonomy)
+        .with_context(|| format!("invalid --autonomy `{}` (expected L2 or L3)", args.autonomy))?;
+
     let server_paths = paths.clone();
     let tcp_bind = args.http;
     let result = runtime.block_on(async move {
@@ -144,6 +154,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
             tcp_bind,
             python,
             provider,
+            autonomy,
             shutdown,
         )
         .await

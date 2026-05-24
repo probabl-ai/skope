@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::notebook::{Entry, EntryKind};
+use crate::fs::notebook::{Entry, EntryKind, PermissionDecisionKind};
 
 impl Op {
     /// Stable wire-name for the variant.
@@ -20,6 +20,8 @@ impl Op {
             Op::CellCancel { .. } => "cell_cancel",
             Op::AgentRun { .. } => "agent_run",
             Op::AgentCancel => "agent_cancel",
+            Op::ApprovePermission { .. } => "approve_permission",
+            Op::SetAutonomy { .. } => "set_autonomy",
         }
     }
 }
@@ -62,6 +64,13 @@ pub enum Op {
     AgentRun { prompt: String },
     /// Cancel the in-flight agent run.
     AgentCancel,
+    /// Respond to a pending permission prompt. First response wins.
+    ApprovePermission {
+        request_id: String,
+        decision: PermissionDecisionKind,
+    },
+    /// Change the session autonomy level (`"L2"` or `"L3"`).
+    SetAutonomy { level: String },
 }
 
 fn default_language() -> String {
@@ -83,6 +92,9 @@ impl Event {
             Event::AgentToken { .. } => "agent_token",
             Event::AgentProviderRequest { .. } => "agent_provider_request",
             Event::AgentProviderResponse { .. } => "agent_provider_response",
+            Event::PermissionPending { .. } => "permission_pending",
+            Event::PermissionResolved { .. } => "permission_resolved",
+            Event::AutonomyChanged { .. } => "autonomy_changed",
         }
     }
 }
@@ -157,6 +169,27 @@ pub enum Event {
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    /// A tool wants to do something requiring approval. The UI should
+    /// surface a card with the request and post `Op::ApprovePermission`
+    /// when the user decides. Not persisted (the `permission_request`
+    /// notebook entry is the durable record).
+    PermissionPending {
+        request_id: String,
+        tool: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// A pending permission was resolved (by any client). UIs use this to
+    /// drop their pending card.
+    PermissionResolved {
+        request_id: String,
+        decision: PermissionDecisionKind,
+    },
+    /// Broadcast after `Op::SetAutonomy` updates the session level.
+    AutonomyChanged {
+        level: String,
     },
 }
 
