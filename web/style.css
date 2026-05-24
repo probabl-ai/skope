@@ -4,6 +4,9 @@
   --muted: #777;
   --line: #e3e3e3;
   --accent: #1463ff;
+  --accent-soft: #e8f0ff;
+  --agent: #6f3df5;
+  --agent-soft: #f1ebff;
   --ok: #1f9d55;
   --warn: #c97c00;
   --err: #c0392b;
@@ -36,7 +39,6 @@ header {
 }
 
 header strong { font-weight: 600; }
-
 #session { color: var(--muted); }
 
 .status {
@@ -82,20 +84,9 @@ main {
   gap: 8px;
 }
 
-.entry .type {
-  font-weight: 600;
-  color: var(--accent);
-}
-
-.entry .ts {
-  color: var(--muted);
-}
-
-.entry .id {
-  color: var(--muted);
-  margin-left: auto;
-  font-size: 11px;
-}
+.entry .type { font-weight: 600; color: var(--accent); }
+.entry .ts   { color: var(--muted); }
+.entry .id   { color: var(--muted); margin-left: auto; font-size: 11px; }
 
 .entry pre {
   margin: 0;
@@ -103,6 +94,16 @@ main {
   word-break: break-word;
   font: inherit;
   color: var(--fg);
+}
+
+.user .type    { color: var(--accent); }
+.agent .type   { color: var(--agent); }
+.agent          { background: var(--agent-soft); border-color: #d9cffa; }
+.user           { background: var(--accent-soft); border-color: #cfdcff; }
+
+.user pre, .agent pre {
+  white-space: pre-wrap;
+  font: 13px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
 .cell .status-badge {
@@ -126,9 +127,7 @@ main {
   overflow-x: auto;
 }
 
-.cell .panel {
-  margin-top: 6px;
-}
+.cell .panel { margin-top: 6px; }
 .cell .panel h4 {
   margin: 0 0 2px;
   font-size: 11px;
@@ -148,13 +147,23 @@ main {
   font-size: 11px;
   margin-bottom: 2px;
 }
-.cell details {
-  margin-top: 6px;
-}
+.cell details { margin-top: 6px; }
 .cell details summary {
   cursor: pointer;
   font-size: 11px;
   color: var(--muted);
+}
+
+.turn-info {
+  color: var(--muted);
+  font-size: 11px;
+  font-style: italic;
+}
+
+.doom-loop {
+  background: #fff7e6;
+  border-color: #ffd591;
+  color: #b54900;
 }
 
 footer {
@@ -169,7 +178,36 @@ footer {
   gap: 6px;
 }
 
-#code {
+.mode-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mode-toggle {
+  display: flex;
+  gap: 0;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+button.mode {
+  background: #fff;
+  color: var(--fg);
+  border: none;
+  border-right: 1px solid var(--line);
+  padding: 4px 10px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+}
+button.mode:last-child { border-right: none; }
+button.mode.active     { background: var(--accent); color: #fff; }
+button.mode:hover:not(.active) { background: #f4f4f4; }
+
+#input {
   width: 100%;
   font: inherit;
   border: 1px solid var(--line);
@@ -178,7 +216,7 @@ footer {
   resize: vertical;
 }
 
-#code:focus {
+#input:focus {
   outline: none;
   border-color: var(--accent);
 }
@@ -198,13 +236,8 @@ button {
   color: #fff;
   border-radius: 3px;
 }
-
-button:hover { filter: brightness(0.95); }
-
-button:disabled {
-  cursor: not-allowed;
-  opacity: 0.5;
-}
+button:hover  { filter: brightness(0.95); }
+button:disabled { cursor: not-allowed; opacity: 0.5; }
 
 button#cancel {
   background: #fff;

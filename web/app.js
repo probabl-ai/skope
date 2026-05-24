@@ -1,18 +1,47 @@
-// skope viewer/composer: connects to /ws, runs Python cells, renders
-// live + persisted notebook entries.
+// skope viewer/composer: connects to /ws, runs cells, talks to the agent,
+// renders live + persisted notebook entries.
 
 const statusEl = document.getElementById("status");
 const sessionEl = document.getElementById("session");
 const countEl = document.getElementById("count");
 const entriesEl = document.getElementById("entries");
-const codeInput = document.getElementById("code");
+const input = document.getElementById("input");
 const runBtn = document.getElementById("run");
 const cancelBtn = document.getElementById("cancel");
 const composer = document.getElementById("composer");
+const modeButtons = document.querySelectorAll("button.mode");
+const hintEl = document.getElementById("hint");
 
 let socket = null;
 let count = 0;
 let activeCellId = null;
+let agentRunning = false;
+let activeAgentText = null; // The DOM <pre> we're appending tokens into.
+let mode = "ask"; // "ask" or "code"
+
+// --- mode toggle --------------------------------------------------------
+
+const setMode = (next) => {
+  mode = next;
+  for (const btn of modeButtons) {
+    const active = btn.dataset.mode === mode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  if (mode === "ask") {
+    input.placeholder = "Ask the agent…  ⌘/Ctrl+Enter to send";
+    hintEl.textContent = "agent · ⌘/Ctrl+Enter";
+  } else {
+    input.placeholder = "Python code…  ⌘/Ctrl+Enter to run";
+    hintEl.textContent = "code · ⌘/Ctrl+Enter";
+  }
+};
+
+for (const btn of modeButtons) {
+  btn.addEventListener("click", () => setMode(btn.dataset.mode));
+}
+
+// --- ws / wire ---------------------------------------------------------
 
 const wsUrl = () => {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -29,15 +58,11 @@ const setCount = (n) => {
   countEl.textContent = `${n} entr${n === 1 ? "y" : "ies"}`;
 };
 
-const setRunning = (cellId) => {
-  activeCellId = cellId;
-  if (cellId) {
-    runBtn.disabled = true;
-    cancelBtn.disabled = false;
-  } else {
-    runBtn.disabled = false;
-    cancelBtn.disabled = true;
-  }
+const setRunning = ({ cell, agent }) => {
+  if (cell !== undefined) activeCellId = cell;
+  if (agent !== undefined) agentRunning = agent;
+  runBtn.disabled = !!activeCellId || agentRunning;
+  cancelBtn.disabled = !activeCellId && !agentRunning;
 };
 
 const send = (op) => {
@@ -46,10 +71,7 @@ const send = (op) => {
   }
 };
 
-const newUlid = () => {
-  // Quick non-cryptographic id; the server will accept any client-supplied
-  // string. Crockford base32 over 10 random + 6 time bytes is overkill —
-  // use a random hex prefix instead.
+const newClientCellId = () => {
   const r = crypto.getRandomValues(new Uint8Array(10));
   return (
     Date.now().toString(36).toUpperCase() +
@@ -60,35 +82,108 @@ const newUlid = () => {
 
 const scrollIfAtBottom = () => {
   const main = document.querySelector("main");
-  const atBottom =
-    main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+  const atBottom = main.scrollHeight - main.scrollTop - main.clientHeight < 80;
   if (atBottom) main.scrollTop = main.scrollHeight;
 };
 
 // --- entry rendering ----------------------------------------------------
 
-const renderGeneric = (entry) => {
+const cellCardId = (cellId) => `cell-${cellId}`;
+const entryCardId = (id) => `entry-${id}`;
+
+const makeHeader = (label, ts, id, klass = "type") => {
+  const h = document.createElement("header");
+  const t = document.createElement("span");
+  t.className = klass;
+  t.textContent = label;
+  const tsEl = document.createElement("span");
+  tsEl.className = "ts";
+  tsEl.textContent = ts || "";
+  const idEl = document.createElement("span");
+  idEl.className = "id";
+  idEl.textContent = id || "";
+  h.append(t, tsEl, idEl);
+  return h;
+};
+
+const renderUserIntent = (entry) => {
   const li = document.createElement("li");
-  li.className = "entry";
-  const header = document.createElement("header");
-  const type = document.createElement("span");
-  type.className = "type";
-  type.textContent = entry.type;
-  const ts = document.createElement("span");
-  ts.className = "ts";
-  ts.textContent = entry.ts;
-  const id = document.createElement("span");
-  id.className = "id";
-  id.textContent = entry.id;
-  header.append(type, ts, id);
+  li.className = "entry user";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("user", entry.ts, entry.id));
   const body = document.createElement("pre");
-  const { id: _i, ts: _t, type: _ty, ...rest } = entry;
-  body.textContent = JSON.stringify(rest, null, 2);
-  li.append(header, body);
+  body.textContent = entry.text;
+  li.appendChild(body);
   return li;
 };
 
-const cellCardId = (cellId) => `cell-${cellId}`;
+const renderAgentText = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry agent";
+  li.id = entryCardId(entry.id);
+  li.dataset.role = "agent_text";
+  li.appendChild(makeHeader("agent", entry.ts, entry.id));
+  const body = document.createElement("pre");
+  body.textContent = entry.text;
+  li.appendChild(body);
+  return li;
+};
+
+const renderAgentTurn = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("agent_turn", entry.ts, entry.id));
+  const bits = [];
+  bits.push(`${entry.model}`);
+  if (entry.duration_ms != null) bits.push(`${entry.duration_ms}ms`);
+  if (entry.input_tokens != null) bits.push(`in ${entry.input_tokens}`);
+  if (entry.output_tokens != null) bits.push(`out ${entry.output_tokens}`);
+  if (entry.tool_calls != null) bits.push(`tools ${entry.tool_calls}`);
+  if (entry.stop_reason) bits.push(`stop: ${entry.stop_reason}`);
+  const info = document.createElement("div");
+  info.className = "turn-info";
+  info.textContent = bits.join(" · ");
+  li.appendChild(info);
+  return li;
+};
+
+const renderDoomLoop = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry doom-loop";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("doom_loop", entry.ts, entry.id));
+  const info = document.createElement("div");
+  info.className = "turn-info";
+  info.textContent = `${entry.repeats}× ${entry.tool}`;
+  li.appendChild(info);
+  return li;
+};
+
+const renderError = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry";
+  li.style.borderColor = "var(--err)";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("error", entry.ts, entry.id));
+  const pre = document.createElement("pre");
+  pre.style.color = "var(--err)";
+  pre.textContent = entry.message;
+  li.appendChild(pre);
+  return li;
+};
+
+const renderGeneric = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader(entry.type, entry.ts, entry.id));
+  const body = document.createElement("pre");
+  const { id: _i, ts: _t, type: _ty, ...rest } = entry;
+  body.textContent = JSON.stringify(rest, null, 2);
+  li.appendChild(body);
+  return li;
+};
 
 const renderCellStarted = (entry) => {
   const existing = document.getElementById(cellCardId(entry.cell_id));
@@ -140,7 +235,7 @@ const renderCellStarted = (entry) => {
   return li;
 };
 
-const appendLive = (cellId, kind, chunk) => {
+const appendLiveCell = (cellId, kind, chunk) => {
   const card = document.getElementById(cellCardId(cellId));
   if (!card) return;
   const panel = card.querySelector(`[data-role="${kind}"]`);
@@ -150,29 +245,48 @@ const appendLive = (cellId, kind, chunk) => {
   scrollIfAtBottom();
 };
 
+const appendAgentToken = (delta) => {
+  if (!activeAgentText) {
+    // Open a placeholder card and stream into it. When the persisted
+    // agent_text arrives, we replace this card.
+    const li = document.createElement("li");
+    li.className = "entry agent";
+    li.id = "agent-streaming";
+    li.appendChild(makeHeader("agent", "", "streaming"));
+    const body = document.createElement("pre");
+    li.appendChild(body);
+    entriesEl.appendChild(li);
+    activeAgentText = body;
+  }
+  activeAgentText.textContent += delta;
+  scrollIfAtBottom();
+};
+
+const closeAgentStream = () => {
+  const placeholder = document.getElementById("agent-streaming");
+  if (placeholder) placeholder.remove();
+  activeAgentText = null;
+};
+
 const finalizeCell = (entry) => {
   const env = entry.envelope;
-  const card =
-    document.getElementById(cellCardId(entry.cell_id)) ||
-    renderCellStarted({
-      ...entry,
-      type: "cell_started",
+  let card = document.getElementById(cellCardId(entry.cell_id));
+  if (!card) {
+    card = renderCellStarted({
+      ts: entry.ts,
+      cell_id: entry.cell_id,
       code: entry.code,
     });
-  if (!document.getElementById(cellCardId(entry.cell_id))) {
     entriesEl.appendChild(card);
   }
 
   const badge = card.querySelector('[data-role="badge"]');
   if (badge) {
     badge.className = `status-badge ${env.status}`;
-    const label = env.duration_ms != null
-      ? `${env.status} · ${env.duration_ms}ms`
-      : env.status;
+    const label = env.duration_ms != null ? `${env.status} · ${env.duration_ms}ms` : env.status;
     badge.textContent = label;
   }
 
-  // stdout / stderr: replace whatever we streamed with the canonical text.
   for (const role of ["stdout", "stderr"]) {
     const panel = card.querySelector(`[data-role="${role}"]`);
     const text = env[role] || "";
@@ -182,7 +296,6 @@ const finalizeCell = (entry) => {
     }
   }
 
-  // Result + introspection.
   const resultPanel = card.querySelector('[data-role="result"]');
   resultPanel.replaceChildren();
   if (env.result || env.introspection) {
@@ -200,8 +313,7 @@ const finalizeCell = (entry) => {
       if (env.result.preview != null) {
         const pre = document.createElement("pre");
         pre.textContent =
-          env.result.preview +
-          (env.result.preview_truncated ? "\n… (truncated)" : "");
+          env.result.preview + (env.result.preview_truncated ? "\n… (truncated)" : "");
         resultPanel.appendChild(pre);
       }
     }
@@ -216,30 +328,65 @@ const finalizeCell = (entry) => {
     }
   }
 
-  if (activeCellId === entry.cell_id) {
-    setRunning(null);
-  }
+  if (activeCellId === entry.cell_id) setRunning({ cell: null });
 };
 
 const renderEntry = (entry) => {
-  if (entry.type === "cell_started") {
-    const card = renderCellStarted(entry);
-    if (!card.isConnected) entriesEl.appendChild(card);
-    setCount(count + 1);
-    scrollIfAtBottom();
-    return;
+  switch (entry.type) {
+    case "cell_started": {
+      const card = renderCellStarted(entry);
+      if (!card.isConnected) entriesEl.appendChild(card);
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "cell_exec": {
+      const exists = !!document.getElementById(cellCardId(entry.cell_id));
+      finalizeCell(entry);
+      if (!exists) setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "user_intent": {
+      entriesEl.appendChild(renderUserIntent(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "agent_text": {
+      // Replace the streaming placeholder, if any.
+      closeAgentStream();
+      entriesEl.appendChild(renderAgentText(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "agent_turn": {
+      entriesEl.appendChild(renderAgentTurn(entry));
+      setCount(count + 1);
+      setRunning({ agent: false });
+      scrollIfAtBottom();
+      return;
+    }
+    case "doom_loop": {
+      entriesEl.appendChild(renderDoomLoop(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "error": {
+      entriesEl.appendChild(renderError(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    default: {
+      entriesEl.appendChild(renderGeneric(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
   }
-  if (entry.type === "cell_exec") {
-    const exists = !!document.getElementById(cellCardId(entry.cell_id));
-    finalizeCell(entry);
-    if (!exists) setCount(count + 1);
-    scrollIfAtBottom();
-    return;
-  }
-  const li = renderGeneric(entry);
-  entriesEl.appendChild(li);
-  setCount(count + 1);
-  scrollIfAtBottom();
 };
 
 // --- event dispatch -----------------------------------------------------
@@ -253,16 +400,20 @@ const handleEvent = (ev) => {
       renderEntry(ev.entry);
       break;
     case "cell_stdout":
-      appendLive(ev.cell_id, "stdout", ev.chunk);
+      appendLiveCell(ev.cell_id, "stdout", ev.chunk);
       break;
     case "cell_stderr":
-      appendLive(ev.cell_id, "stderr", ev.chunk);
+      appendLiveCell(ev.cell_id, "stderr", ev.chunk);
+      break;
+    case "agent_token":
+      appendAgentToken(ev.delta);
       break;
     case "subscribed":
       break;
     case "error":
       console.warn("server error:", ev);
-      if (ev.op === "cell_run") setRunning(null);
+      if (ev.op === "cell_run") setRunning({ cell: null });
+      if (ev.op === "agent_run") setRunning({ agent: false });
       break;
     default:
       break;
@@ -288,7 +439,8 @@ const connect = () => {
   };
   socket.onclose = () => {
     setStatus("disconnected");
-    setRunning(null);
+    setRunning({ cell: null, agent: false });
+    closeAgentStream();
     setTimeout(connect, 1500);
   };
 };
@@ -296,17 +448,17 @@ const connect = () => {
 // --- composer -----------------------------------------------------------
 
 const submit = () => {
-  const code = codeInput.value;
-  if (!code.trim()) return;
-  const cellId = newUlid();
-  setRunning(cellId);
-  send({
-    op: "cell_run",
-    cell_id: cellId,
-    language: "python",
-    code,
-  });
-  codeInput.value = "";
+  const text = input.value;
+  if (!text.trim()) return;
+  if (mode === "code") {
+    const cellId = newClientCellId();
+    setRunning({ cell: cellId });
+    send({ op: "cell_run", cell_id: cellId, language: "python", code: text });
+  } else {
+    setRunning({ agent: true });
+    send({ op: "agent_run", prompt: text });
+  }
+  input.value = "";
 };
 
 composer.addEventListener("submit", (e) => {
@@ -314,7 +466,7 @@ composer.addEventListener("submit", (e) => {
   submit();
 });
 
-codeInput.addEventListener("keydown", (e) => {
+input.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
     e.preventDefault();
     submit();
@@ -322,8 +474,9 @@ codeInput.addEventListener("keydown", (e) => {
 });
 
 cancelBtn.addEventListener("click", () => {
-  if (!activeCellId) return;
-  send({ op: "cell_cancel", cell_id: activeCellId });
+  if (activeCellId) send({ op: "cell_cancel", cell_id: activeCellId });
+  if (agentRunning) send({ op: "agent_cancel" });
 });
 
+setMode("ask");
 connect();

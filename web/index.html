@@ -20,17 +20,23 @@
 
     <footer>
       <form id="composer">
+        <div class="mode-row">
+          <div class="mode-toggle" role="tablist">
+            <button type="button" class="mode active" data-mode="ask" aria-selected="true">ask</button>
+            <button type="button" class="mode" data-mode="code" aria-selected="false">code</button>
+          </div>
+          <span class="hint" id="hint">⌘/Ctrl+Enter to send</span>
+        </div>
         <textarea
-          id="code"
+          id="input"
           rows="6"
-          placeholder="Python code…  ⌘/Ctrl+Enter to run"
+          placeholder="Ask the agent…  ⌘/Ctrl+Enter to send"
           autocomplete="off"
           spellcheck="false"
         ></textarea>
         <div class="composer-row">
-          <button type="submit" id="run">run</button>
+          <button type="submit" id="run">send</button>
           <button type="button" id="cancel" disabled>cancel</button>
-          <span id="hint" class="hint">⌘/Ctrl+Enter</span>
         </div>
       </form>
     </footer>
