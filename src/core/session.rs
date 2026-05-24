@@ -16,6 +16,7 @@ use anyhow::Result;
 use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
 
+use crate::agent::Provider;
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter};
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::KernelHandle;
@@ -32,6 +33,7 @@ pub struct SessionHandle {
 pub enum LiveEvent {
     CellStdout { cell_id: String, chunk: String },
     CellStderr { cell_id: String, chunk: String },
+    AgentToken { delta: String },
 }
 
 struct Inner {
@@ -41,7 +43,10 @@ struct Inner {
     broadcast: broadcast::Sender<Entry>,
     live: broadcast::Sender<LiveEvent>,
     kernel: KernelHandle,
+    provider: Option<Arc<dyn Provider>>,
     cell_in_flight: AtomicBool,
+    agent_in_flight: AtomicBool,
+    agent_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     started_at: Instant,
     next_client_id: AtomicU64,
 }
@@ -51,6 +56,7 @@ impl SessionHandle {
         workspace: WorkspacePaths,
         session: SessionId,
         kernel: KernelHandle,
+        provider: Option<Arc<dyn Provider>>,
     ) -> Result<Self> {
         let notebook_path = workspace.notebook_file(&session);
         let writer = NotebookWriter::for_session(&workspace, &session)?;
@@ -64,15 +70,45 @@ impl SessionHandle {
                 broadcast: tx,
                 live: live_tx,
                 kernel,
+                provider,
                 cell_in_flight: AtomicBool::new(false),
+                agent_in_flight: AtomicBool::new(false),
+                agent_cancel: Mutex::new(None),
                 started_at: Instant::now(),
                 next_client_id: AtomicU64::new(0),
             }),
         })
     }
 
+    /// Reserve the agent slot for one run. Returns the cancellation token
+    /// the run should respect, or `None` if another run is in flight.
+    pub async fn try_acquire_agent(&self) -> Option<Arc<tokio::sync::Notify>> {
+        if self.inner.agent_in_flight.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let notify = Arc::new(tokio::sync::Notify::new());
+        *self.inner.agent_cancel.lock().await = Some(notify.clone());
+        Some(notify)
+    }
+
+    pub async fn release_agent(&self) {
+        self.inner.agent_in_flight.store(false, Ordering::SeqCst);
+        *self.inner.agent_cancel.lock().await = None;
+    }
+
+    /// Signal cancellation to the active agent run, if any.
+    pub async fn cancel_agent(&self) {
+        if let Some(n) = self.inner.agent_cancel.lock().await.as_ref() {
+            n.notify_waiters();
+        }
+    }
+
     pub fn kernel(&self) -> &KernelHandle {
         &self.inner.kernel
+    }
+
+    pub fn provider(&self) -> Option<&Arc<dyn Provider>> {
+        self.inner.provider.as_ref()
     }
 
     pub fn subscribe_live(&self) -> broadcast::Receiver<LiveEvent> {
@@ -145,7 +181,16 @@ impl SessionHandle {
     /// 3. Forward stdout/stderr as live events and accumulate them.
     /// 4. Capture `return` / `error` envelopes.
     /// 5. On `done`, append a `cell_exec` (or `cell_aborted`) entry.
-    pub async fn cell_run(&self, cell_id: String, language: String, code: String) -> Result<()> {
+    ///
+    /// Returns the assembled envelope so callers (e.g. the agent) can use it
+    /// directly without re-reading the notebook. Returns `None` if the
+    /// kernel died mid-cell (a `cell_aborted` entry is appended).
+    pub async fn cell_run(
+        &self,
+        cell_id: String,
+        language: String,
+        code: String,
+    ) -> Result<Option<crate::fs::notebook::CellEnvelope>> {
         use crate::fs::notebook::{CellEnvelope, CellStatus, ResultValue};
         use crate::kernel::proto::{CellStatusWire, KernelCommand, KernelEnvelope};
         use tokio::sync::broadcast::error::RecvError;
@@ -188,7 +233,7 @@ impl SessionHandle {
                         reason: "kernel channel closed".into(),
                     })
                     .await?;
-                    return Ok(());
+                    return Ok(None);
                 }
             };
             // Ignore envelopes for other cells (paranoia; we serialize).
@@ -265,10 +310,10 @@ impl SessionHandle {
                         cell_id,
                         language,
                         code,
-                        envelope: Box::new(envelope),
+                        envelope: Box::new(envelope.clone()),
                     })
                     .await?;
-                    return Ok(());
+                    return Ok(Some(envelope));
                 }
                 _ => {}
             }

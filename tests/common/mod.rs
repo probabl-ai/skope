@@ -67,6 +67,7 @@ impl Daemon {
                 server_sock,
                 tcp_addr,
                 python,
+                None, // no provider in tests
                 async {
                     let _ = rx.await;
                 },

@@ -192,6 +192,35 @@ fn write_entry(out: &mut String, entry: &Entry) {
             out.push('\n');
             out.push_str("</error>\n");
         }
+        EntryKind::AgentTurn {
+            model,
+            input_tokens,
+            output_tokens,
+            duration_ms,
+            stop_reason,
+            tool_calls,
+        } => {
+            let mut header = format!(
+                "<agent_turn id=\"{}\" model=\"{}\" duration_ms=\"{}\"",
+                escape_attr(&entry.id),
+                escape_attr(model),
+                duration_ms,
+            );
+            if let Some(t) = input_tokens {
+                let _ = write!(header, " input_tokens=\"{t}\"");
+            }
+            if let Some(t) = output_tokens {
+                let _ = write!(header, " output_tokens=\"{t}\"");
+            }
+            if let Some(s) = stop_reason {
+                let _ = write!(header, " stop_reason=\"{}\"", escape_attr(s));
+            }
+            if let Some(n) = tool_calls {
+                let _ = write!(header, " tool_calls=\"{n}\"");
+            }
+            header.push_str("/>\n");
+            out.push_str(&header);
+        }
     }
 }
 

@@ -92,6 +92,8 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
                 }
                 .instrument(span),
             );
+            // Result envelope is discarded for the user-driven path; the
+            // agent path calls cell_run directly and uses the envelope.
             OpOutcome::Send(Vec::new())
         }
         Op::CellCancel { cell_id } => {
@@ -101,6 +103,34 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             if let Err(e) = state.kernel().interrupt() {
                 warn!(error = %e, "kernel interrupt failed");
             }
+            OpOutcome::Send(Vec::new())
+        }
+        Op::AgentRun { prompt } => {
+            let Some(provider) = state.provider().cloned() else {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "agent disabled: no provider configured".into(),
+                    op: Some("agent_run".into()),
+                }]);
+            };
+            let Some(cancel) = state.try_acquire_agent().await else {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "an agent run is already in flight".into(),
+                    op: Some("agent_run".into()),
+                }]);
+            };
+            let s = state.clone();
+            let cfg = crate::agent::AgentConfig::new(provider);
+            tokio::spawn(async move {
+                if let Err(e) = crate::agent::run_agent(s.clone(), cfg, prompt, cancel).await {
+                    error!(error = %e, "agent run failed");
+                }
+                s.release_agent().await;
+            });
+            OpOutcome::Send(Vec::new())
+        }
+        Op::AgentCancel => {
+            debug!("agent_cancel");
+            state.cancel_agent().await;
             OpOutcome::Send(Vec::new())
         }
     }
@@ -165,7 +195,7 @@ mod tests {
         let ws = WorkspacePaths::new(p);
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
-        Some(SessionHandle::new(ws, session, kernel).unwrap())
+        Some(SessionHandle::new(ws, session, kernel, None).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

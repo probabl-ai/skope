@@ -5,6 +5,9 @@ use clap::{Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+use std::sync::Arc;
+
+use skope::agent::{AnthropicProvider, Provider};
 use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
@@ -46,6 +49,12 @@ struct DaemonArgs {
     /// `python`) discovered on PATH.
     #[arg(long)]
     python: Option<PathBuf>,
+
+    /// LLM model id. Defaults to claude-opus-4.7. The Anthropic API key
+    /// is read from ANTHROPIC_API_KEY; if absent, the agent is disabled
+    /// and only manual cell_run remains available.
+    #[arg(long, default_value = "claude-opus-4.7")]
+    model: String,
 
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
     #[arg(long)]
@@ -109,6 +118,17 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     };
     info!(python = %python.as_path().display(), "python interpreter");
 
+    let provider: Option<Arc<dyn Provider>> = match std::env::var("ANTHROPIC_API_KEY") {
+        Ok(key) if !key.is_empty() => {
+            info!(model = %args.model, "agent enabled");
+            Some(Arc::new(AnthropicProvider::new(key, args.model.clone())))
+        }
+        _ => {
+            info!("agent disabled (ANTHROPIC_API_KEY not set)");
+            None
+        }
+    };
+
     let server_paths = paths.clone();
     let tcp_bind = args.http;
     let result = runtime.block_on(async move {
@@ -117,7 +137,16 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
-        core::run(server_paths, session, sock, tcp_bind, python, shutdown).await
+        core::run(
+            server_paths,
+            session,
+            sock,
+            tcp_bind,
+            python,
+            provider,
+            shutdown,
+        )
+        .await
     });
 
     // Always try to remove the lock — even if the server errored — so the

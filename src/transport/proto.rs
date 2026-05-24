@@ -18,6 +18,8 @@ impl Op {
             Op::Status => "status",
             Op::CellRun { .. } => "cell_run",
             Op::CellCancel { .. } => "cell_cancel",
+            Op::AgentRun { .. } => "agent_run",
+            Op::AgentCancel => "agent_cancel",
         }
     }
 }
@@ -55,6 +57,11 @@ pub enum Op {
     },
     /// Cancel a running cell. Sends SIGINT to the kernel.
     CellCancel { cell_id: String },
+    /// Ask the agent to handle a user prompt. The agent may call tools
+    /// (cell_run) in a loop until it stops.
+    AgentRun { prompt: String },
+    /// Cancel the in-flight agent run.
+    AgentCancel,
 }
 
 fn default_language() -> String {
@@ -73,6 +80,7 @@ impl Event {
             Event::Error { .. } => "error",
             Event::CellStdout { .. } => "cell_stdout",
             Event::CellStderr { .. } => "cell_stderr",
+            Event::AgentToken { .. } => "agent_token",
         }
     }
 }
@@ -117,6 +125,11 @@ pub enum Event {
     CellStderr {
         cell_id: String,
         chunk: String,
+    },
+    /// Live token delta from the agent. Not persisted; the on-disk
+    /// `agent_text` entry carries the joined text.
+    AgentToken {
+        delta: String,
     },
 }
 

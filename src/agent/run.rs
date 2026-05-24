@@ -1,0 +1,334 @@
+//! Agent run driver.
+//!
+//! One `run_agent` invocation:
+//! 1. Append the user's prompt as a `user_intent` entry.
+//! 2. Loop: build the message list from the notebook, stream a provider
+//!    turn (with exponential-backoff retries on transient errors), emit
+//!    `LiveEvent::AgentToken` for deltas, accumulate text. If the turn
+//!    ends with text, append `agent_text`; if it ends with a tool_use,
+//!    dispatch the tool, observe the doom-loop detector, loop again. If
+//!    the loop hits the iteration cap, stop with an `error` entry.
+//! 3. On success or failure, append an `agent_turn` telemetry entry.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use tokio::sync::mpsc;
+use tracing::{debug, info_span, warn, Instrument};
+
+use crate::agent::context::{build_messages, SYSTEM_PROMPT};
+use crate::agent::doom::{DoomCheck, DoomLoopDetector};
+use crate::agent::provider::{Message, Provider, ProviderError, ProviderEvent};
+use crate::agent::tools::{dispatch as dispatch_tool, registry};
+use crate::core::session::LiveEvent;
+use crate::core::SessionHandle;
+use crate::fs::notebook::EntryKind;
+
+const MAX_ITERATIONS: u32 = 16;
+const MAX_BACKOFF_ATTEMPTS: u32 = 4;
+const INITIAL_BACKOFF_MS: u64 = 500;
+
+#[derive(Clone)]
+pub struct AgentConfig {
+    pub provider: Arc<dyn Provider>,
+    pub max_iterations: u32,
+}
+
+impl AgentConfig {
+    pub fn new(provider: Arc<dyn Provider>) -> Self {
+        Self {
+            provider,
+            max_iterations: MAX_ITERATIONS,
+        }
+    }
+}
+
+/// Run one agent turn end to end. Cancellation: drop the `cancel` token by
+/// triggering it via `Notify` from another task; the loop checks it between
+/// iterations and on provider events.
+pub async fn run_agent(
+    state: SessionHandle,
+    cfg: AgentConfig,
+    prompt: String,
+    cancel: Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    let span = info_span!("agent_run", model = %cfg.provider.model());
+    run_agent_inner(state, cfg, prompt, cancel)
+        .instrument(span)
+        .await
+}
+
+async fn run_agent_inner(
+    state: SessionHandle,
+    cfg: AgentConfig,
+    prompt: String,
+    cancel: Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    let started_at = std::time::Instant::now();
+    state
+        .append(EntryKind::UserIntent {
+            text: prompt.clone(),
+        })
+        .await?;
+
+    let tools = registry();
+    let mut doom = DoomLoopDetector::new();
+    let mut iterations: u32 = 0;
+    let mut tool_calls: u32 = 0;
+    let mut total_input: u32 = 0;
+    let mut total_output: u32 = 0;
+    let mut last_stop_reason: Option<String> = None;
+    let mut cancelled = false;
+
+    'outer: loop {
+        if iterations >= cfg.max_iterations {
+            state
+                .append(EntryKind::Error {
+                    message: format!("agent stopped: hit max iterations ({})", cfg.max_iterations),
+                    source: Some("agent".into()),
+                })
+                .await?;
+            break;
+        }
+        iterations += 1;
+
+        let entries = state.read_all();
+        let messages = build_messages(&entries);
+
+        // Stream one provider turn (with retry on transient errors).
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
+        let provider = cfg.provider.clone();
+        let tools_cloned = tools.clone();
+        let messages_for_call = messages.clone();
+        let cancel_call = cancel.clone();
+
+        let call_task = tokio::spawn(async move {
+            stream_with_retry(
+                provider,
+                SYSTEM_PROMPT,
+                messages_for_call,
+                tools_cloned,
+                tx,
+                cancel_call,
+            )
+            .await
+        });
+
+        let mut text_buf = String::new();
+        let mut tool_use: Option<(String, String, serde_json::Value)> = None;
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.notified() => {
+                    drop(rx);
+                    cancelled = true;
+                    break 'outer;
+                }
+                ev = rx.recv() => {
+                    let Some(ev) = ev else { break; };
+                    match ev {
+                        ProviderEvent::TextDelta { delta } => {
+                            text_buf.push_str(&delta);
+                            state.emit_live(LiveEvent::AgentToken { delta });
+                        }
+                        ProviderEvent::ToolUse { id, name, input } => {
+                            tool_use = Some((id, name, input));
+                        }
+                        ProviderEvent::Done {
+                            stop_reason,
+                            input_tokens,
+                            output_tokens,
+                        } => {
+                            if let Some(t) = input_tokens { total_input = total_input.saturating_add(t); }
+                            if let Some(t) = output_tokens { total_output = total_output.saturating_add(t); }
+                            last_stop_reason = Some(stop_reason);
+                        }
+                    }
+                }
+            }
+        }
+
+        let call_result = call_task.await;
+        match call_result {
+            Ok(Ok(())) => {}
+            Ok(Err(ProviderError::Cancelled)) => {
+                cancelled = true;
+                break;
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "provider call failed");
+                state
+                    .append(EntryKind::Error {
+                        message: format!("provider error: {e}"),
+                        source: Some("agent".into()),
+                    })
+                    .await?;
+                break;
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, "provider task panicked");
+                state
+                    .append(EntryKind::Error {
+                        message: format!("provider task crashed: {join_err}"),
+                        source: Some("agent".into()),
+                    })
+                    .await?;
+                break;
+            }
+        }
+
+        // Persist any text the assistant produced.
+        if !text_buf.trim().is_empty() {
+            state
+                .append(EntryKind::AgentText {
+                    text: text_buf.clone(),
+                })
+                .await?;
+        }
+
+        // If there was a tool call, dispatch it and loop. Otherwise the
+        // turn is final.
+        let Some((tool_id, tool_name, tool_input)) = tool_use else {
+            break;
+        };
+
+        tool_calls = tool_calls.saturating_add(1);
+
+        // Doom-loop check first (cheap; before running anything).
+        let provisional_key = match tool_name.as_str() {
+            "cell_run" => {
+                let code = tool_input
+                    .get("code")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+                format!("cell_run::{}", code.trim())
+            }
+            other => format!("{other}::{tool_input}"),
+        };
+        match doom.observe(&provisional_key) {
+            DoomCheck::Continue => {}
+            DoomCheck::Tripped { repeats } => {
+                state
+                    .append(EntryKind::DoomLoop {
+                        tool: tool_name.clone(),
+                        repeats,
+                    })
+                    .await?;
+                // Inject an instructive tool_result via a synthetic entry
+                // so the model has feedback in its next turn. We add it as
+                // a user_intent rather than a real tool_result because we
+                // didn't actually call the tool. Simplest path.
+                state
+                    .append(EntryKind::UserIntent {
+                        text: format!(
+                            "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
+                        ),
+                    })
+                    .await?;
+                let _ = tool_id; // tool was *not* executed
+                continue;
+            }
+        }
+
+        // Dispatch the tool. Outcome is rendered XML; the model will see it
+        // via the next iteration's build_messages (which re-reads from disk).
+        debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
+        let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(error = %e, "tool dispatch failed");
+                state
+                    .append(EntryKind::Error {
+                        message: format!("tool {tool_name} failed: {e}"),
+                        source: Some("agent".into()),
+                    })
+                    .await?;
+                continue;
+            }
+        };
+        let _ = outcome; // The cell_exec entry has already been appended.
+    }
+
+    // Telemetry entry.
+    let duration_ms = started_at.elapsed().as_millis() as u64;
+    state
+        .append(EntryKind::AgentTurn {
+            model: cfg.provider.model().to_string(),
+            input_tokens: (total_input > 0).then_some(total_input),
+            output_tokens: (total_output > 0).then_some(total_output),
+            duration_ms,
+            stop_reason: if cancelled {
+                Some("cancelled".into())
+            } else {
+                last_stop_reason
+            },
+            tool_calls: (tool_calls > 0).then_some(tool_calls),
+        })
+        .await?;
+
+    Ok(())
+}
+
+/// Stream a single provider turn with exponential-backoff retries on
+/// transient errors. Permanent errors and cancellation propagate.
+async fn stream_with_retry(
+    provider: Arc<dyn Provider>,
+    system: &'static str,
+    messages: Vec<Message>,
+    tools: Vec<crate::agent::provider::ToolSpec>,
+    out: mpsc::Sender<ProviderEvent>,
+    cancel: Arc<tokio::sync::Notify>,
+) -> Result<(), ProviderError> {
+    let mut attempt: u32 = 0;
+    loop {
+        attempt += 1;
+
+        let (forward_tx, mut forward_rx) = mpsc::channel::<ProviderEvent>(64);
+        let stream_messages = messages.clone();
+        let stream_tools = tools.clone();
+        let cancel_inner = cancel.clone();
+        let provider_inner = provider.clone();
+        let mut stream_task = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel_inner.notified() => Err(ProviderError::Cancelled),
+                r = provider_inner.stream(system, stream_messages, stream_tools, forward_tx) => r,
+            }
+        });
+
+        // Forward events while the stream task runs; loop terminates when
+        // the task does and we hand back its Result. Transient errors with
+        // remaining attempts trigger a retry by continuing the outer loop.
+        let outcome: Result<(), ProviderError> = loop {
+            tokio::select! {
+                biased;
+                joined = &mut stream_task => {
+                    break match joined {
+                        Ok(r) => r,
+                        Err(join_err) => Err(ProviderError::Permanent(format!("task: {join_err}"))),
+                    };
+                }
+                ev = forward_rx.recv() => {
+                    if let Some(ev) = ev {
+                        if out.send(ev).await.is_err() {
+                            return Err(ProviderError::Cancelled);
+                        }
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            Ok(()) => return Ok(()),
+            Err(e) if e.is_transient() && attempt < MAX_BACKOFF_ATTEMPTS => {
+                let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
+                warn!(attempt, ?delay, error = %e, "transient provider error; backing off");
+                tokio::time::sleep(delay).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}

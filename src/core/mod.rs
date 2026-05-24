@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use tokio::net::UnixListener;
 use tracing::{error, info, info_span, warn, Instrument};
 
+use crate::agent::Provider;
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::{KernelHandle, PythonPath};
 use crate::transport::{tcp, ws};
@@ -27,6 +28,7 @@ pub async fn run<F>(
     sock: PathBuf,
     tcp_bind: SocketAddr,
     python: PythonPath,
+    provider: Option<std::sync::Arc<dyn Provider>>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -35,8 +37,13 @@ where
     info!(python = %python.as_path().display(), "starting python kernel");
     let kernel = KernelHandle::start(python).await.context("start kernel")?;
     info!(pid = kernel.pid(), "python kernel ready");
+    if let Some(p) = provider.as_ref() {
+        info!(model = p.model(), "agent provider configured");
+    } else {
+        info!("agent disabled (no provider)");
+    }
 
-    let state = SessionHandle::new(workspace, session.clone(), kernel.clone())?;
+    let state = SessionHandle::new(workspace, session.clone(), kernel.clone(), provider)?;
 
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)

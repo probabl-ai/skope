@@ -55,6 +55,7 @@ impl EntryKind {
             EntryKind::DoomLoop { .. } => "doom_loop",
             EntryKind::ToolCall { .. } => "tool_call",
             EntryKind::Error { .. } => "error",
+            EntryKind::AgentTurn { .. } => "agent_turn",
         }
     }
 }
@@ -123,6 +124,18 @@ pub enum EntryKind {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
+    },
+    AgentTurn {
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u32>,
+        duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<u32>,
     },
 }
 

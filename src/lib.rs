@@ -4,6 +4,7 @@
 //! can reuse the same modules. The crate also ships a `skope` binary
 //! (see `src/main.rs`).
 
+pub mod agent;
 pub mod core;
 pub mod fs;
 pub mod kernel;

@@ -61,6 +61,10 @@ where
                         let ev = Event::CellStderr { cell_id, chunk };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::AgentToken { delta }) => {
+                        let ev = Event::AgentToken { delta };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
                     }
