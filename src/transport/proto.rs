@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::fs::notebook::{Entry, EntryKind};
 
+impl Op {
+    /// Stable wire-name for the variant.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Op::Hello { .. } => "hello",
+            Op::Subscribe { .. } => "subscribe",
+            Op::Append { .. } => "append",
+            Op::Ping => "ping",
+            Op::Status => "status",
+        }
+    }
+}
+
 /// Client → server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -29,6 +42,20 @@ pub enum Op {
     Ping,
     /// Request server status.
     Status,
+}
+
+impl Event {
+    /// Stable wire-name for the variant.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::Welcome { .. } => "welcome",
+            Event::NotebookEntry { .. } => "notebook_entry",
+            Event::Subscribed { .. } => "subscribed",
+            Event::Pong => "pong",
+            Event::Status { .. } => "status",
+            Event::Error { .. } => "error",
+        }
+    }
 }
 
 /// Server → client.

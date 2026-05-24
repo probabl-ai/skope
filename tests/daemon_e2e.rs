@@ -12,11 +12,11 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use ulid::Ulid;
 
+use skope::core;
 use skope::fs::notebook::{read_all, EntryKind};
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::transport::proto::{Event, Op};
-use skope::transport::server;
 
 fn tmp_workspace() -> WorkspacePaths {
     let mut p: PathBuf = env::temp_dir();
@@ -67,7 +67,7 @@ async fn daemon_handles_full_protocol() {
     let server_session = session.clone();
     let server_sock = sock.clone();
     let server = tokio::spawn(async move {
-        server::run(
+        core::run(
             server_paths,
             server_session,
             server_sock,

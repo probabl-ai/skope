@@ -37,6 +37,28 @@ impl Entry {
     }
 }
 
+impl EntryKind {
+    /// Stable wire-name for the variant, matching the JSON discriminator.
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            EntryKind::UserIntent { .. } => "user_intent",
+            EntryKind::PlanProposed { .. } => "plan_proposed",
+            EntryKind::PlanApproved { .. } => "plan_approved",
+            EntryKind::AgentText { .. } => "agent_text",
+            EntryKind::AgentReasoning { .. } => "agent_reasoning",
+            EntryKind::CellStarted { .. } => "cell_started",
+            EntryKind::CellExec { .. } => "cell_exec",
+            EntryKind::CellAborted { .. } => "cell_aborted",
+            EntryKind::FileAuthored { .. } => "file_authored",
+            EntryKind::SkillLoaded { .. } => "skill_loaded",
+            EntryKind::Approval { .. } => "approval",
+            EntryKind::DoomLoop { .. } => "doom_loop",
+            EntryKind::ToolCall { .. } => "tool_call",
+            EntryKind::Error { .. } => "error",
+        }
+    }
+}
+
 /// Variant-specific payload. The `type` discriminator on the wire matches the
 /// table in `design/02-notebook-format.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

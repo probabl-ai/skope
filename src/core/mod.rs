@@ -1,0 +1,89 @@
+//! Per-session daemon core: session state, op dispatcher, accept loop.
+//!
+//! `run` binds both a UDS at `state/sock` and a TCP listener (HTTP+WS) on
+//! 127.0.0.1, then accepts connections until the supplied `shutdown` future
+//! resolves. Each accepted connection is handed off to `transport::ws` (UDS
+//! WebSocket) or `transport::tcp` (HTTP routing + WS upgrade).
+
+pub mod ops;
+pub mod session;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use tokio::net::UnixListener;
+use tracing::{error, info, info_span, warn, Instrument};
+
+use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::transport::{tcp, ws};
+
+pub use session::SessionHandle;
+
+pub async fn run<F>(
+    workspace: WorkspacePaths,
+    session: SessionId,
+    sock: PathBuf,
+    tcp_bind: SocketAddr,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let state = SessionHandle::new(workspace, session.clone())?;
+
+    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
+    let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
+        .await
+        .with_context(|| format!("bind TCP {tcp_bind}"))?;
+    let tcp_addr = tcp_listener.local_addr().context("read TCP local addr")?;
+
+    info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");
+    info!(addr = %tcp_addr, "daemon listening (HTTP/WS) — open http://{tcp_addr}/");
+
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("shutdown signal received");
+                break;
+            }
+            accepted = uds.accept() => match accepted {
+                Ok((stream, _addr)) => {
+                    let id = state.next_client_id();
+                    let s = state.clone();
+                    let span = info_span!("client", id = id, transport = "uds");
+                    tokio::spawn(async move {
+                        match tokio_tungstenite::accept_async(stream).await {
+                            Ok(socket) => {
+                                if let Err(e) = ws::drive(s, socket).await {
+                                    warn!(error = %e, "client task ended with error");
+                                }
+                            }
+                            Err(e) => warn!(error = %e, "ws handshake failed"),
+                        }
+                    }.instrument(span));
+                }
+                Err(e) => error!(error = %e, "uds accept failed"),
+            },
+            accepted = tcp_listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let id = state.next_client_id();
+                    let s = state.clone();
+                    let span = info_span!("client", id = id, transport = "tcp", peer = %peer);
+                    tokio::spawn(async move {
+                        if let Err(e) = tcp::handle_connection(s, stream).await {
+                            warn!(error = %e, "tcp task ended with error");
+                        }
+                    }.instrument(span));
+                }
+                Err(e) => error!(error = %e, "tcp accept failed"),
+            },
+        }
+    }
+
+    drop(uds);
+    drop(tcp_listener);
+    let _ = std::fs::remove_file(&sock);
+    Ok(())
+}

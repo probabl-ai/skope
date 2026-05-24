@@ -5,9 +5,9 @@ use clap::{Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
-use skope::transport::server;
 
 /// skope — LLM-native sandboxed notebook with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -105,7 +105,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
-        server::run(server_paths, session, sock, tcp_bind, shutdown).await
+        core::run(server_paths, session, sock, tcp_bind, shutdown).await
     });
 
     // Always try to remove the lock — even if the server errored — so the

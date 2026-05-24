@@ -1,13 +1,7 @@
 //! HTTP/WS handler for localhost TCP connections.
 //!
-//! Hand-rolled because the requirements are tiny:
-//! - `GET /` → embedded `index.html`.
-//! - `GET /app.js` and `GET /style.css` → embedded static assets.
-//! - `GET /ws` with the WebSocket upgrade headers → switch protocols and
-//!   hand the underlying stream to the shared `handle_client` handler.
-//!
-//! Anything else returns 404. Anything not-GET returns 405. We trust
-//! localhost-only connections (the listener binds 127.0.0.1).
+//! Tiny hand-rolled HTTP/1.1 server: serves a fixed table of static assets
+//! and upgrades `/ws` to a WebSocket handed to `transport::ws::drive`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha1::{Digest, Sha1};
@@ -17,41 +11,42 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
 
-use crate::transport::server::{handle_client, Shared};
+use crate::core::SessionHandle;
+use crate::transport::ws;
 
 const INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../../web/app.js");
 const STYLE_CSS: &[u8] = include_bytes!("../../web/style.css");
 
+const STATIC_FILES: &[(&str, &[u8], &str)] = &[
+    ("/", INDEX_HTML, "text/html; charset=utf-8"),
+    ("/index.html", INDEX_HTML, "text/html; charset=utf-8"),
+    ("/app.js", APP_JS, "application/javascript; charset=utf-8"),
+    ("/style.css", STYLE_CSS, "text/css; charset=utf-8"),
+];
+
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-pub(crate) async fn handle_connection(shared: Shared, mut stream: TcpStream) -> Result<()> {
+pub(crate) async fn handle_connection(state: SessionHandle, mut stream: TcpStream) -> Result<()> {
     let req = read_request_head(&mut stream).await?;
     debug!(method = %req.method, target = %req.target, "http request");
 
     if req.method != "GET" {
-        write_simple(
+        return write_simple(
             &mut stream,
             405,
             "Method Not Allowed",
             b"only GET supported",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
-
-    match req.target.as_str() {
-        "/" | "/index.html" => {
-            write_static(&mut stream, INDEX_HTML, "text/html; charset=utf-8").await?;
-            Ok(())
-        }
-        "/app.js" => {
-            write_static(&mut stream, APP_JS, "application/javascript; charset=utf-8").await
-        }
-        "/style.css" => write_static(&mut stream, STYLE_CSS, "text/css; charset=utf-8").await,
-        "/ws" => upgrade_websocket(shared, stream, req).await,
-        _ => write_simple(&mut stream, 404, "Not Found", b"not found").await,
+    if req.target == "/ws" {
+        return upgrade_websocket(state, stream, req).await;
     }
+    if let Some((_, body, ct)) = STATIC_FILES.iter().find(|(p, _, _)| *p == req.target) {
+        return write_static(&mut stream, body, ct).await;
+    }
+    write_simple(&mut stream, 404, "Not Found", b"not found").await
 }
 
 #[derive(Debug)]
@@ -70,8 +65,6 @@ impl Request {
     }
 }
 
-/// Read until `\r\n\r\n`, parse as an HTTP/1.1 request head. Bounded so a
-/// malformed peer can't OOM us.
 async fn read_request_head(stream: &mut TcpStream) -> Result<Request> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
@@ -156,7 +149,11 @@ async fn write_simple(
     Ok(())
 }
 
-async fn upgrade_websocket(shared: Shared, mut stream: TcpStream, req: Request) -> Result<()> {
+async fn upgrade_websocket(
+    state: SessionHandle,
+    mut stream: TcpStream,
+    req: Request,
+) -> Result<()> {
     let key = match req.header("Sec-WebSocket-Key") {
         Some(k) => k.to_string(),
         None => {
@@ -180,64 +177,42 @@ async fn upgrade_websocket(shared: Shared, mut stream: TcpStream, req: Request) 
         .await
         .context("write ws upgrade response")?;
 
-    let ws =
+    let socket =
         WebSocketStream::from_raw_socket(stream, Role::Server, Some(WebSocketConfig::default()))
             .await;
-    handle_client(shared, ws).await
+    ws::drive(state, socket).await
 }
 
 fn ws_accept_key(key: &str) -> String {
     let mut h = Sha1::new();
     h.update(key.as_bytes());
     h.update(WS_GUID.as_bytes());
-    let digest = h.finalize();
-    use base64_encode as b64;
-    b64::encode(&digest)
+    base64_encode(&h.finalize())
 }
 
 /// Minimal base64 encoder. We avoid pulling in a crate for one call site.
-mod base64_encode {
+fn base64_encode(input: &[u8]) -> String {
     const ALPH: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    pub fn encode(input: &[u8]) -> String {
-        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-        let chunks = input.chunks(3);
-        for chunk in chunks {
-            let b0 = chunk[0] as u32;
-            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
-            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(ALPH[((n >> 18) & 63) as usize] as char);
-            out.push(ALPH[((n >> 12) & 63) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(ALPH[((n >> 6) & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-            if chunk.len() > 2 {
-                out.push(ALPH[(n & 63) as usize] as char);
-            } else {
-                out.push('=');
-            }
-        }
-        out
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPH[((n >> 18) & 63) as usize] as char);
+        out.push(ALPH[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPH[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPH[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::encode;
-
-        #[test]
-        fn known_vectors() {
-            assert_eq!(encode(b""), "");
-            assert_eq!(encode(b"f"), "Zg==");
-            assert_eq!(encode(b"fo"), "Zm8=");
-            assert_eq!(encode(b"foo"), "Zm9v");
-            assert_eq!(encode(b"foob"), "Zm9vYg==");
-            assert_eq!(encode(b"fooba"), "Zm9vYmE=");
-            assert_eq!(encode(b"foobar"), "Zm9vYmFy");
-        }
-    }
+    out
 }
 
 #[cfg(test)]
@@ -255,6 +230,17 @@ mod tests {
             req.header("sec-websocket-key"),
             Some("dGhlIHNhbXBsZSBub25jZQ==")
         );
+    }
+
+    #[test]
+    fn base64_known_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
     #[test]
