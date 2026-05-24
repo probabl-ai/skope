@@ -27,7 +27,10 @@ async fn http_get(addr: SocketAddr, target: &str) -> (u16, Vec<u8>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_serves_http_and_websocket() {
-    let daemon = Daemon::spawn().await;
+    let Some(daemon) = Daemon::spawn().await else {
+        eprintln!("skip: python interpreter not available");
+        return;
+    };
     let addr = daemon.tcp_addr;
 
     let (status, body) = http_get(addr, "/").await;

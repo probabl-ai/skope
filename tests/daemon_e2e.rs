@@ -8,7 +8,10 @@ use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_handles_full_protocol() {
-    let daemon = Daemon::spawn().await;
+    let Some(daemon) = Daemon::spawn().await else {
+        eprintln!("skip: python interpreter not available");
+        return;
+    };
 
     // Client A: hello, subscribe, append, ping.
     let mut a = daemon.ws_uds().await;

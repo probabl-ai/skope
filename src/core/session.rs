@@ -1,12 +1,14 @@
 //! Shared in-memory state for the running session.
 //!
 //! `SessionHandle` is the single object the WS loop, ops dispatcher, and
-//! (eventually) the kernel use to interact with notebook state. It owns the
-//! JSONL writer behind a mutex and the broadcast channel that fans entries
-//! out to subscribers.
+//! kernel driver use to interact with notebook state. It owns:
+//! - the JSONL writer (behind a mutex)
+//! - the broadcast channel that fans appended entries out to subscribers
+//! - the broadcast channel for live (non-persisted) cell stdout/stderr
+//! - the Python kernel handle (eagerly spawned on session creation)
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,12 +18,20 @@ use tracing::warn;
 
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter};
 use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::kernel::KernelHandle;
 
 const BROADCAST_CAPACITY: usize = 1024;
+const LIVE_CAPACITY: usize = 1024;
 
 #[derive(Clone)]
 pub struct SessionHandle {
     inner: Arc<Inner>,
+}
+
+#[derive(Debug, Clone)]
+pub enum LiveEvent {
+    CellStdout { cell_id: String, chunk: String },
+    CellStderr { cell_id: String, chunk: String },
 }
 
 struct Inner {
@@ -29,25 +39,58 @@ struct Inner {
     notebook_path: PathBuf,
     writer: Mutex<NotebookWriter>,
     broadcast: broadcast::Sender<Entry>,
+    live: broadcast::Sender<LiveEvent>,
+    kernel: KernelHandle,
+    cell_in_flight: AtomicBool,
     started_at: Instant,
     next_client_id: AtomicU64,
 }
 
 impl SessionHandle {
-    pub fn new(workspace: WorkspacePaths, session: SessionId) -> Result<Self> {
+    pub fn new(
+        workspace: WorkspacePaths,
+        session: SessionId,
+        kernel: KernelHandle,
+    ) -> Result<Self> {
         let notebook_path = workspace.notebook_file(&session);
         let writer = NotebookWriter::for_session(&workspace, &session)?;
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
+        let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
                 notebook_path,
                 writer: Mutex::new(writer),
                 broadcast: tx,
+                live: live_tx,
+                kernel,
+                cell_in_flight: AtomicBool::new(false),
                 started_at: Instant::now(),
                 next_client_id: AtomicU64::new(0),
             }),
         })
+    }
+
+    pub fn kernel(&self) -> &KernelHandle {
+        &self.inner.kernel
+    }
+
+    pub fn subscribe_live(&self) -> broadcast::Receiver<LiveEvent> {
+        self.inner.live.subscribe()
+    }
+
+    /// Reserve the kernel for one cell. Returns `false` if another cell is
+    /// already running.
+    pub fn try_acquire_cell(&self) -> bool {
+        !self.inner.cell_in_flight.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn release_cell(&self) {
+        self.inner.cell_in_flight.store(false, Ordering::SeqCst);
+    }
+
+    pub fn emit_live(&self, ev: LiveEvent) {
+        let _ = self.inner.live.send(ev);
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -94,5 +137,141 @@ impl SessionHandle {
     /// caller is expected to read them via `read_all` for replay.
     pub fn subscribe(&self) -> broadcast::Receiver<Entry> {
         self.inner.broadcast.subscribe()
+    }
+
+    /// Drive one cell end to end:
+    /// 1. Mark in-flight; append `cell_started`.
+    /// 2. Subscribe to the kernel; send `Run`.
+    /// 3. Forward stdout/stderr as live events and accumulate them.
+    /// 4. Capture `return` / `error` envelopes.
+    /// 5. On `done`, append a `cell_exec` (or `cell_aborted`) entry.
+    pub async fn cell_run(&self, cell_id: String, language: String, code: String) -> Result<()> {
+        use crate::fs::notebook::{CellEnvelope, CellStatus, ResultValue};
+        use crate::kernel::proto::{CellStatusWire, KernelCommand, KernelEnvelope};
+        use tokio::sync::broadcast::error::RecvError;
+
+        // Append the cell_started entry up front. The kernel will also emit
+        // its own `Started` envelope, but the notebook truth is the entry.
+        self.append(EntryKind::CellStarted {
+            cell_id: cell_id.clone(),
+            language: language.clone(),
+            code: code.clone(),
+        })
+        .await?;
+
+        let mut sub = self.inner.kernel.subscribe();
+        self.inner
+            .kernel
+            .send(KernelCommand::Run {
+                cell_id: cell_id.clone(),
+                code: code.clone(),
+            })
+            .await?;
+
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut result: Option<ResultValue> = None;
+        let mut introspection: Option<serde_json::Value> = None;
+        let mut error_text: Option<String> = None;
+
+        loop {
+            let ev = match sub.recv().await {
+                Ok(ev) => ev,
+                Err(RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "session lagged on kernel envelopes");
+                    continue;
+                }
+                Err(RecvError::Closed) => {
+                    // Kernel died mid-cell.
+                    self.append(EntryKind::CellAborted {
+                        cell_id: cell_id.clone(),
+                        reason: "kernel channel closed".into(),
+                    })
+                    .await?;
+                    return Ok(());
+                }
+            };
+            // Ignore envelopes for other cells (paranoia; we serialize).
+            match &ev {
+                KernelEnvelope::Stdout { cell_id: cid, .. }
+                | KernelEnvelope::Stderr { cell_id: cid, .. }
+                | KernelEnvelope::Started { cell_id: cid, .. }
+                | KernelEnvelope::Return { cell_id: cid, .. }
+                | KernelEnvelope::Error { cell_id: cid, .. }
+                | KernelEnvelope::Done { cell_id: cid, .. }
+                    if cid != &cell_id =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+            match ev {
+                KernelEnvelope::Stdout { data, .. } => {
+                    stdout.push_str(&data);
+                    self.emit_live(LiveEvent::CellStdout {
+                        cell_id: cell_id.clone(),
+                        chunk: data,
+                    });
+                }
+                KernelEnvelope::Stderr { data, .. } => {
+                    stderr.push_str(&data);
+                    self.emit_live(LiveEvent::CellStderr {
+                        cell_id: cell_id.clone(),
+                        chunk: data,
+                    });
+                }
+                KernelEnvelope::Return {
+                    result: payload,
+                    introspection: intro,
+                    ..
+                } => {
+                    result = Some(ResultValue {
+                        ty: payload.ty,
+                        title: payload.title,
+                        preview: payload.preview,
+                        preview_truncated: payload.preview_truncated,
+                        bytes_estimate: payload.bytes_estimate,
+                        handle: None,
+                    });
+                    introspection = intro;
+                }
+                KernelEnvelope::Error { data, .. } => {
+                    error_text = Some(data);
+                }
+                KernelEnvelope::Done {
+                    status,
+                    duration_ms,
+                    ..
+                } => {
+                    let status = match status {
+                        CellStatusWire::Ok => CellStatus::Ok,
+                        CellStatusWire::Error => CellStatus::Error,
+                        CellStatusWire::Aborted => CellStatus::Aborted,
+                    };
+                    let final_stderr = match (error_text, stderr.is_empty()) {
+                        (Some(t), true) => t,
+                        (Some(t), false) => format!("{stderr}\n{t}"),
+                        (None, _) => stderr,
+                    };
+                    let envelope = CellEnvelope {
+                        status,
+                        stdout,
+                        stderr: final_stderr,
+                        duration_ms: Some(duration_ms),
+                        result,
+                        introspection,
+                    };
+                    self.append(EntryKind::CellExec {
+                        cell_id,
+                        language,
+                        code,
+                        envelope: Box::new(envelope),
+                    })
+                    .await?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
     }
 }

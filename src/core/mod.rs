@@ -16,21 +16,27 @@ use tokio::net::UnixListener;
 use tracing::{error, info, info_span, warn, Instrument};
 
 use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::kernel::{KernelHandle, PythonPath};
 use crate::transport::{tcp, ws};
 
-pub use session::SessionHandle;
+pub use session::{LiveEvent, SessionHandle};
 
 pub async fn run<F>(
     workspace: WorkspacePaths,
     session: SessionId,
     sock: PathBuf,
     tcp_bind: SocketAddr,
+    python: PythonPath,
     shutdown: F,
 ) -> Result<()>
 where
     F: std::future::Future<Output = ()>,
 {
-    let state = SessionHandle::new(workspace, session.clone())?;
+    info!(python = %python.as_path().display(), "starting python kernel");
+    let kernel = KernelHandle::start(python).await.context("start kernel")?;
+    info!(pid = kernel.pid(), "python kernel ready");
+
+    let state = SessionHandle::new(workspace, session.clone(), kernel.clone())?;
 
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
@@ -85,5 +91,8 @@ where
     drop(uds);
     drop(tcp_listener);
     let _ = std::fs::remove_file(&sock);
+    if let Err(e) = kernel.shutdown().await {
+        warn!(error = %e, "kernel shutdown failed");
+    }
     Ok(())
 }

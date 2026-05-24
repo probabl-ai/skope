@@ -16,6 +16,8 @@ impl Op {
             Op::Append { .. } => "append",
             Op::Ping => "ping",
             Op::Status => "status",
+            Op::CellRun { .. } => "cell_run",
+            Op::CellCancel { .. } => "cell_cancel",
         }
     }
 }
@@ -35,13 +37,28 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
     },
-    /// Append a developer-supplied entry. Useful while there is no kernel
-    /// or agent; will be removed once those land.
+    /// Append a developer-supplied entry. Dev/debug escape hatch while the
+    /// agent is not yet emitting entries on the user's behalf.
     Append { entry: Box<EntryKind> },
     /// Liveness probe.
     Ping,
     /// Request server status.
     Status,
+    /// Run a Python cell on the session's kernel. `cell_id` is optional;
+    /// the server assigns a ULID if omitted.
+    CellRun {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell_id: Option<String>,
+        #[serde(default = "default_language")]
+        language: String,
+        code: String,
+    },
+    /// Cancel a running cell. Sends SIGINT to the kernel.
+    CellCancel { cell_id: String },
+}
+
+fn default_language() -> String {
+    "python".into()
 }
 
 impl Event {
@@ -54,6 +71,8 @@ impl Event {
             Event::Pong => "pong",
             Event::Status { .. } => "status",
             Event::Error { .. } => "error",
+            Event::CellStdout { .. } => "cell_stdout",
+            Event::CellStderr { .. } => "cell_stderr",
         }
     }
 }
@@ -87,6 +106,17 @@ pub enum Event {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         op: Option<String>,
+    },
+    /// Live stdout chunk from a running cell. Not persisted; the on-disk
+    /// envelope on `cell_exec` carries the fully-joined stdout.
+    CellStdout {
+        cell_id: String,
+        chunk: String,
+    },
+    /// Live stderr chunk. Same persistence semantics as `CellStdout`.
+    CellStderr {
+        cell_id: String,
+        chunk: String,
     },
 }
 

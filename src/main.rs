@@ -8,6 +8,7 @@ use tracing_subscriber::EnvFilter;
 use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
+use skope::kernel::{find_python, PythonPath};
 
 /// skope — LLM-native sandboxed notebook with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -40,6 +41,11 @@ struct DaemonArgs {
     /// `127.0.0.1:0` (OS picks a free port).
     #[arg(long, default_value = "127.0.0.1:0")]
     http: std::net::SocketAddr,
+
+    /// Explicit path to a Python interpreter. Defaults to `python3` (or
+    /// `python`) discovered on PATH.
+    #[arg(long)]
+    python: Option<PathBuf>,
 
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
     #[arg(long)]
@@ -97,6 +103,12 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         .build()
         .context("build tokio runtime")?;
 
+    let python = match args.python {
+        Some(p) => PythonPath(p),
+        None => find_python().context("locate python interpreter")?,
+    };
+    info!(python = %python.as_path().display(), "python interpreter");
+
     let server_paths = paths.clone();
     let tcp_bind = args.http;
     let result = runtime.block_on(async move {
@@ -105,7 +117,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
-        core::run(server_paths, session, sock, tcp_bind, shutdown).await
+        core::run(server_paths, session, sock, tcp_bind, python, shutdown).await
     });
 
     // Always try to remove the lock — even if the server errored — so the

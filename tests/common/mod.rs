@@ -23,6 +23,7 @@ use ulid::Ulid;
 use skope::core;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
+use skope::kernel::{find_python, PythonPath};
 use skope::transport::proto::Op;
 
 #[allow(dead_code)] // each integration test only uses a subset of fields.
@@ -37,7 +38,15 @@ pub struct Daemon {
 
 #[allow(dead_code)] // each integration test only uses a subset of methods.
 impl Daemon {
-    pub async fn spawn() -> Self {
+    /// Spawn a daemon for the existing integration tests (no kernel needed
+    /// in protocol-only tests). Returns `None` if python3/python isn't
+    /// available — callers should skip in that case.
+    pub async fn spawn() -> Option<Self> {
+        let python = find_python().ok()?;
+        Some(Self::spawn_with_python(python).await)
+    }
+
+    pub async fn spawn_with_python(python: PythonPath) -> Self {
         let paths = tmp_workspace();
         bootstrap(&paths).unwrap();
         let session = SessionId::new_now().unwrap();
@@ -52,14 +61,21 @@ impl Daemon {
         let server_session = session.clone();
         let server_sock = sock.clone();
         let join = tokio::spawn(async move {
-            core::run(server_paths, server_session, server_sock, tcp_addr, async {
-                let _ = rx.await;
-            })
+            core::run(
+                server_paths,
+                server_session,
+                server_sock,
+                tcp_addr,
+                python,
+                async {
+                    let _ = rx.await;
+                },
+            )
             .await
             .unwrap();
         });
-        // Wait briefly for the listeners to bind.
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        // Wait briefly for the listeners to bind + kernel to come up.
+        tokio::time::sleep(Duration::from_millis(200)).await;
 
         Self {
             paths,

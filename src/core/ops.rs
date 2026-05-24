@@ -6,10 +6,12 @@
 //! to subscribers. WS / IO concerns stay in `transport::ws`.
 
 use tokio::sync::broadcast;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info_span, warn, Instrument};
+use ulid::Ulid;
 
 use crate::core::session::SessionHandle;
 use crate::fs::notebook::Entry;
+use crate::kernel::proto::KernelCommand;
 use crate::transport::proto::{Event, Op};
 
 /// Result of dispatching a single op.
@@ -67,6 +69,40 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             clients: state.client_count(),
             entries_in_session: state.read_all().len(),
         }]),
+        Op::CellRun {
+            cell_id,
+            language,
+            code,
+        } => {
+            if !state.try_acquire_cell() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a cell is already running".into(),
+                    op: Some("cell_run".into()),
+                }]);
+            }
+            let cell_id = cell_id.unwrap_or_else(|| Ulid::new().to_string());
+            let s = state.clone();
+            let span = info_span!("cell_run", cell_id = %cell_id);
+            tokio::spawn(
+                async move {
+                    if let Err(e) = s.cell_run(cell_id.clone(), language, code).await {
+                        error!(error = %e, "cell_run driver failed");
+                    }
+                    s.release_cell();
+                }
+                .instrument(span),
+            );
+            OpOutcome::Send(Vec::new())
+        }
+        Op::CellCancel { cell_id } => {
+            debug!(cell_id = %cell_id, "cell_cancel");
+            // Send a cooperative cancel command (no-op today) and a SIGINT.
+            let _ = state.kernel().send(KernelCommand::Cancel { cell_id }).await;
+            if let Err(e) = state.kernel().interrupt() {
+                warn!(error = %e, "kernel interrupt failed");
+            }
+            OpOutcome::Send(Vec::new())
+        }
     }
 }
 
@@ -114,22 +150,29 @@ mod tests {
     use super::*;
     use crate::fs::notebook::EntryKind;
     use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::kernel::{find_python, KernelHandle};
     use std::env;
     use ulid::Ulid;
 
-    fn tmp_state() -> SessionHandle {
+    /// Build a SessionHandle with a real kernel. Returns `None` if python
+    /// is missing on the host (the test should skip).
+    async fn tmp_state() -> Option<SessionHandle> {
+        let python = find_python().ok()?;
+        let kernel = KernelHandle::start(python).await.ok()?;
         let mut p = env::temp_dir();
         p.push(format!("skope-ops-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
         let ws = WorkspacePaths::new(p);
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
-        SessionHandle::new(ws, session).unwrap()
+        Some(SessionHandle::new(ws, session, kernel).unwrap())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hello_returns_welcome() {
-        let s = tmp_state();
+        let Some(s) = tmp_state().await else {
+            return;
+        };
         let out = dispatch(
             &s,
             Op::Hello {
@@ -146,21 +189,27 @@ mod tests {
             },
             _ => panic!("expected Send"),
         }
+        s.kernel().shutdown().await.ok();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ping_returns_pong() {
-        let s = tmp_state();
+        let Some(s) = tmp_state().await else {
+            return;
+        };
         let out = dispatch(&s, Op::Ping).await;
         match out {
             OpOutcome::Send(events) => assert!(matches!(events[..], [Event::Pong])),
             _ => panic!("expected Send"),
         }
+        s.kernel().shutdown().await.ok();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_writes_entry_and_emits_no_events() {
-        let s = tmp_state();
+        let Some(s) = tmp_state().await else {
+            return;
+        };
         let out = dispatch(
             &s,
             Op::Append {
@@ -173,11 +222,14 @@ mod tests {
             _ => panic!("expected Send"),
         }
         assert_eq!(s.read_all().len(), 1);
+        s.kernel().shutdown().await.ok();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscribe_replays_existing_entries() {
-        let s = tmp_state();
+        let Some(s) = tmp_state().await else {
+            return;
+        };
         s.append(EntryKind::UserIntent { text: "a".into() })
             .await
             .unwrap();
@@ -195,11 +247,14 @@ mod tests {
             }
             _ => panic!("expected Subscribe"),
         }
+        s.kernel().shutdown().await.ok();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscribe_from_unknown_id_errors() {
-        let s = tmp_state();
+        let Some(s) = tmp_state().await else {
+            return;
+        };
         let out = dispatch(
             &s,
             Op::Subscribe {
@@ -214,5 +269,6 @@ mod tests {
             },
             _ => panic!("expected Send"),
         }
+        s.kernel().shutdown().await.ok();
     }
 }

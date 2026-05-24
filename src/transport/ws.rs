@@ -13,6 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 use crate::core::ops::{dispatch, OpOutcome};
+use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
 use crate::fs::notebook::Entry;
 use crate::transport::proto::{Event, Op};
@@ -24,6 +25,7 @@ where
     info!("connected");
     let (mut writer, mut reader) = ws.split();
     let mut sub: Option<broadcast::Receiver<Entry>> = None;
+    let mut live = state.subscribe_live();
 
     loop {
         let next_broadcast = async {
@@ -47,6 +49,22 @@ where
                         warn!(skipped, "client lagged on broadcast");
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) | None => break,
+                }
+            }
+            live_msg = live.recv() => {
+                match live_msg {
+                    Ok(LiveEvent::CellStdout { cell_id, chunk }) => {
+                        let ev = Event::CellStdout { cell_id, chunk };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::CellStderr { cell_id, chunk }) => {
+                        let ev = Event::CellStderr { cell_id, chunk };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(skipped, "client lagged on live events");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
             ws_msg = reader.next() => {
