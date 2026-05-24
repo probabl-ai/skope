@@ -20,8 +20,18 @@
 
     <footer>
       <form id="composer">
-        <input id="text" type="text" placeholder="append a user_intent…" autocomplete="off" />
-        <button type="submit">send</button>
+        <textarea
+          id="code"
+          rows="6"
+          placeholder="Python code…  ⌘/Ctrl+Enter to run"
+          autocomplete="off"
+          spellcheck="false"
+        ></textarea>
+        <div class="composer-row">
+          <button type="submit" id="run">run</button>
+          <button type="button" id="cancel" disabled>cancel</button>
+          <span id="hint" class="hint">⌘/Ctrl+Enter</span>
+        </div>
       </form>
     </footer>
 

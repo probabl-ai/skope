@@ -7,6 +7,8 @@
   --ok: #1f9d55;
   --warn: #c97c00;
   --err: #c0392b;
+  --aborted: #8a4dff;
+  --code-bg: #f3f4f6;
 }
 
 * { box-sizing: border-box; }
@@ -103,6 +105,58 @@ main {
   color: var(--fg);
 }
 
+.cell .status-badge {
+  text-transform: uppercase;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid currentColor;
+  letter-spacing: 0.04em;
+}
+.cell .status-badge.ok      { color: var(--ok); }
+.cell .status-badge.error   { color: var(--err); }
+.cell .status-badge.aborted { color: var(--aborted); }
+.cell .status-badge.running { color: var(--warn); }
+
+.cell .code {
+  background: var(--code-bg);
+  border-radius: 3px;
+  padding: 6px 8px;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.cell .panel {
+  margin-top: 6px;
+}
+.cell .panel h4 {
+  margin: 0 0 2px;
+  font-size: 11px;
+  text-transform: uppercase;
+  color: var(--muted);
+  letter-spacing: 0.05em;
+  font-weight: 600;
+}
+.cell .panel pre {
+  background: var(--code-bg);
+  padding: 4px 8px;
+  border-radius: 3px;
+}
+.cell .panel.stderr pre { color: var(--err); }
+.cell .panel.result .title {
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 2px;
+}
+.cell details {
+  margin-top: 6px;
+}
+.cell details summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 footer {
   border-top: 1px solid var(--line);
   background: #fff;
@@ -111,20 +165,28 @@ footer {
 
 #composer {
   display: flex;
-  gap: 8px;
+  flex-direction: column;
+  gap: 6px;
 }
 
-#text {
-  flex: 1;
-  padding: 6px 8px;
+#code {
+  width: 100%;
   font: inherit;
   border: 1px solid var(--line);
   border-radius: 3px;
+  padding: 6px 8px;
+  resize: vertical;
 }
 
-#text:focus {
+#code:focus {
   outline: none;
   border-color: var(--accent);
+}
+
+.composer-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
 }
 
 button {
@@ -138,3 +200,20 @@ button {
 }
 
 button:hover { filter: brightness(0.95); }
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+button#cancel {
+  background: #fff;
+  color: var(--err);
+  border-color: var(--err);
+}
+
+.hint {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+}
