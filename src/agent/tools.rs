@@ -12,7 +12,7 @@ use ulid::Ulid;
 use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
-use crate::files::{create, edit, glob, grep, read};
+use crate::files::{create, delete, edit, glob, grep, movefile, read};
 use crate::fs::notebook::{CellStatus, Entry, EntryKind};
 use crate::fs::render::{render_entry, render_glob, render_grep, render_read};
 use crate::permissions::PermissionRequest;
@@ -105,6 +105,54 @@ pub fn registry() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "file_delete".into(),
+            description: "Delete a file in the workspace. Dangerous at L2 (always prompts). The file must be in the writable allow-list and must have been `read` first (so the snapshot stores its pre-state for revert). Set require_approval=true on top to force a prompt at L3 too.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative path to delete."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Short one-line reason for removing this file."
+                    },
+                    "require_approval": {
+                        "type": "boolean",
+                        "description": "If true, force a user prompt even at L3."
+                    }
+                },
+                "required": ["path", "rationale"]
+            }),
+        },
+        ToolSpec {
+            name: "file_move".into(),
+            description: "Move (rename) a file inside the workspace. Both source and destination must be in the writable allow-list; the destination must not exist; the source must have been `read`. Two snapshots are stored (pre-delete on source, pre-create on destination) for revert.".into(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "from": {
+                        "type": "string",
+                        "description": "Workspace-relative source path."
+                    },
+                    "to": {
+                        "type": "string",
+                        "description": "Workspace-relative destination path."
+                    },
+                    "rationale": {
+                        "type": "string",
+                        "description": "Short one-line reason for moving."
+                    },
+                    "require_approval": {
+                        "type": "boolean",
+                        "description": "If true, force a user prompt before applying."
+                    }
+                },
+                "required": ["from", "to", "rationale"]
+            }),
+        },
+        ToolSpec {
             name: "file_edit".into(),
             description: "Replace an exact substring in an existing workspace file. The `old_string` MUST appear exactly once (whitespace/indentation included); ambiguous matches error so you can provide more context. ALWAYS `read` the file first — file_edit refuses to modify files that are not in the read-cache or that have changed since you read them. Pre-edit snapshot is taken for revert. Set require_approval=true for risky edits.".into(),
             input_schema: serde_json::json!({
@@ -190,6 +238,8 @@ pub async fn dispatch(
         "grep" => run_grep_tool(state, input).await,
         "file_create" => run_create_tool(state, input).await,
         "file_edit" => run_edit_tool(state, input).await,
+        "file_delete" => run_delete_tool(state, input).await,
+        "file_move" => run_move_tool(state, input).await,
         other => Err(anyhow!("unknown tool: {other}")),
     }
 }
@@ -655,6 +705,169 @@ async fn run_edit_tool(state: &SessionHandle, input: serde_json::Value) -> Resul
             content: format!("<denied>file_edit blocked: {reason}</denied>"),
             is_error: true,
             doom_key: format!("file_edit::{}", parsed.path),
+            entry_id: None,
+        }),
+    }
+}
+
+// --- file_delete --------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct DeleteInput {
+    path: String,
+    rationale: String,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+async fn run_delete_tool(state: &SessionHandle, input: serde_json::Value) -> Result<ToolOutcome> {
+    let parsed: DeleteInput =
+        serde_json::from_value(input).context("file_delete requires path + rationale")?;
+    let doom = format!("file_delete::{}", parsed.path);
+
+    let req = PermissionRequest {
+        tool: "file_delete".into(),
+        scope: parsed.path.clone(),
+        rationale: Some(parsed.rationale.clone()),
+        require_approval: parsed.require_approval,
+    };
+
+    let state_for_action = state.clone();
+    let path = parsed.path.clone();
+    let rationale = parsed.rationale.clone();
+    let action = move || async move {
+        let root = state_for_action.workspace().root().to_path_buf();
+        let session = state_for_action.session_id().clone();
+        let snapshots = state_for_action.snapshots().clone();
+        let cache = state_for_action.read_cache().clone();
+        let result = match delete::execute(&root, &session, &snapshots, &cache, &path) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
+                    content: format!("<error>file_delete failed: {e}</error>"),
+                    is_error: true,
+                    doom_key: doom.clone(),
+                    entry_id: None,
+                });
+            }
+        };
+        let entry = state_for_action
+            .append(EntryKind::FileDeleted {
+                path: result.path_relative.clone(),
+                bytes_removed: result.bytes_removed,
+                snapshot_step: result.snapshot_step.clone(),
+                rationale: Some(rationale.clone()),
+            })
+            .await
+            .ok();
+        if let Some(e) = entry.as_ref() {
+            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+        }
+        let xml = format!(
+            "<file_deleted path=\"{}\" bytes=\"{}\" snapshot=\"{}\"/>",
+            xml_escape(&result.path_relative),
+            result.bytes_removed,
+            xml_escape(&result.snapshot_step),
+        );
+        Ok(ToolOutcome {
+            content: xml,
+            is_error: false,
+            doom_key: doom.clone(),
+            entry_id: entry.map(|e| e.id),
+        })
+    };
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { reason } => Ok(ToolOutcome {
+            content: format!("<denied>file_delete blocked: {reason}</denied>"),
+            is_error: true,
+            doom_key: format!("file_delete::{}", parsed.path),
+            entry_id: None,
+        }),
+    }
+}
+
+// --- file_move ----------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct MoveInput {
+    from: String,
+    to: String,
+    rationale: String,
+    #[serde(default)]
+    require_approval: bool,
+}
+
+async fn run_move_tool(state: &SessionHandle, input: serde_json::Value) -> Result<ToolOutcome> {
+    let parsed: MoveInput =
+        serde_json::from_value(input).context("file_move requires from, to, rationale")?;
+    let doom = format!("file_move::{}::{}", parsed.from, parsed.to);
+
+    let req = PermissionRequest {
+        tool: "file_move".into(),
+        scope: format!("{} -> {}", parsed.from, parsed.to),
+        rationale: Some(parsed.rationale.clone()),
+        require_approval: parsed.require_approval,
+    };
+
+    let state_for_action = state.clone();
+    let from = parsed.from.clone();
+    let to = parsed.to.clone();
+    let rationale = parsed.rationale.clone();
+    let action = move || async move {
+        let root = state_for_action.workspace().root().to_path_buf();
+        let session = state_for_action.session_id().clone();
+        let snapshots = state_for_action.snapshots().clone();
+        let cache = state_for_action.read_cache().clone();
+        let result = match movefile::execute(&root, &session, &snapshots, &cache, &from, &to) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
+                    content: format!("<error>file_move failed: {e}</error>"),
+                    is_error: true,
+                    doom_key: doom.clone(),
+                    entry_id: None,
+                });
+            }
+        };
+        let entry = state_for_action
+            .append(EntryKind::FileMoved {
+                from: result.from.clone(),
+                to: result.to.clone(),
+                bytes: result.bytes,
+                snapshot_step: result.snapshot_step.clone(),
+                dest_snapshot_step: result.dest_snapshot_step.clone(),
+                rationale: Some(rationale.clone()),
+            })
+            .await
+            .ok();
+        if let Some(e) = entry.as_ref() {
+            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+            snapshots
+                .attach_entry_id(&result.dest_snapshot_step, &e.id)
+                .ok();
+        }
+        let xml = format!(
+            "<file_moved from=\"{}\" to=\"{}\" bytes=\"{}\" snapshot=\"{}\" dest_snapshot=\"{}\"/>",
+            xml_escape(&result.from),
+            xml_escape(&result.to),
+            result.bytes,
+            xml_escape(&result.snapshot_step),
+            xml_escape(&result.dest_snapshot_step),
+        );
+        Ok(ToolOutcome {
+            content: xml,
+            is_error: false,
+            doom_key: doom.clone(),
+            entry_id: entry.map(|e| e.id),
+        })
+    };
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { reason } => Ok(ToolOutcome {
+            content: format!("<denied>file_move blocked: {reason}</denied>"),
+            is_error: true,
+            doom_key: format!("file_move::{}::{}", parsed.from, parsed.to),
             entry_id: None,
         }),
     }

@@ -104,7 +104,9 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             | EntryKind::Glob { .. }
             | EntryKind::Grep { .. }
             | EntryKind::FileCreated { .. }
-            | EntryKind::FileEdited { .. } => {
+            | EntryKind::FileEdited { .. }
+            | EntryKind::FileDeleted { .. }
+            | EntryKind::FileMoved { .. } => {
                 // These tool calls store summary metadata on the notebook
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;

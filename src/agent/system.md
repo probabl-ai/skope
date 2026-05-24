@@ -8,6 +8,8 @@ Tools available:
 - `grep(pattern, [path])` — Regex search across the workspace, scoped optionally to a path.
 - `file_create(path, content, rationale, [require_approval])` — Create a new file inside the writable allow-list. Refuses if the path exists (use `file_edit`).
 - `file_edit(path, old_string, new_string, rationale, [require_approval])` — Replace one exact substring. The `old_string` must be unique in the file. You **must** `read` the file in this session before calling `file_edit`, and the file must not have changed since you read it.
+- `file_delete(path, rationale, [require_approval])` — Remove a file. Always prompts at L2. Pre-state is snapshotted for revert. You must `read` the file first.
+- `file_move(from, to, rationale, [require_approval])` — Move/rename a file. Both source and destination must be in the writable allow-list. Source must be `read` first.
 
 Your context is the full notebook so far, rendered as XML. Each cell's output appears as a `<cell>` entry with stdout, stderr, `<result>`, and `<introspection>`. Tool outputs (`<read>`, `<glob>`, `<grep>`) follow the same XML convention. Read introspections carefully — they're designed for you.
 

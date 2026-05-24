@@ -393,6 +393,56 @@ const renderFileCreated = (entry) => {
   return li;
 };
 
+const renderFileDeleted = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-deleted";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("delete", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const path = document.createElement("strong");
+  path.textContent = entry.path;
+  summary.appendChild(path);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent = ` · ${entry.bytes_removed} bytes`;
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  if (entry.rationale) {
+    const r = document.createElement("div");
+    r.className = "perm-rationale";
+    r.textContent = entry.rationale;
+    li.appendChild(r);
+  }
+  return li;
+};
+
+const renderFileMoved = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-moved";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("move", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const from = document.createElement("strong");
+  from.textContent = entry.from;
+  const arrow = document.createTextNode("  →  ");
+  const to = document.createElement("strong");
+  to.textContent = entry.to;
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent = ` · ${entry.bytes} bytes`;
+  summary.append(from, arrow, to, meta);
+  li.appendChild(summary);
+  if (entry.rationale) {
+    const r = document.createElement("div");
+    r.className = "perm-rationale";
+    r.textContent = entry.rationale;
+    li.appendChild(r);
+  }
+  return li;
+};
+
 const renderFileEdited = (entry) => {
   const li = document.createElement("li");
   li.className = "entry file-edited";
@@ -735,6 +785,18 @@ const renderEntry = (entry) => {
     }
     case "file_edited": {
       entriesEl.appendChild(renderFileEdited(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "file_deleted": {
+      entriesEl.appendChild(renderFileDeleted(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "file_moved": {
+      entriesEl.appendChild(renderFileMoved(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

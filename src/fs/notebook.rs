@@ -64,6 +64,8 @@ impl EntryKind {
             EntryKind::Grep { .. } => "grep",
             EntryKind::FileCreated { .. } => "file_created",
             EntryKind::FileEdited { .. } => "file_edited",
+            EntryKind::FileDeleted { .. } => "file_deleted",
+            EntryKind::FileMoved { .. } => "file_moved",
         }
     }
 }
@@ -219,6 +221,25 @@ pub enum EntryKind {
         bytes_before: u64,
         bytes_after: u64,
         snapshot_step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// Output of `file_delete`. Pre-state stored in the snapshot.
+    FileDeleted {
+        path: String,
+        bytes_removed: u64,
+        snapshot_step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    /// Output of `file_move`. Two snapshots: pre-delete on source,
+    /// pre-create on destination.
+    FileMoved {
+        from: String,
+        to: String,
+        bytes: u64,
+        snapshot_step: String,
+        dest_snapshot_step: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
     },

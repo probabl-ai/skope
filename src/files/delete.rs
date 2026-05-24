@@ -1,0 +1,149 @@
+//! Delete a workspace file with a pre-delete snapshot for revert.
+//!
+//! - Must canonicalize inside the workspace root.
+//! - Must satisfy `is_writable_path` (deleting outside the allow-list is
+//!   not permitted at any level).
+//! - File must exist (deleting non-existent paths is a no-op error to
+//!   match the agent's mental model).
+//! - Must have been read in the current session (read-before-delete) so
+//!   the agent has seen the file it is removing.
+//! - Snapshot full pre-state bytes before unlinking.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+
+use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
+use crate::files::read_cache::ReadCache;
+use crate::fs::session::SessionId;
+use crate::snapshots::Snapshots;
+
+#[derive(Debug, Clone)]
+pub struct DeleteResult {
+    pub path_relative: String,
+    pub bytes_removed: u64,
+    pub snapshot_step: String,
+}
+
+pub fn execute(
+    root: &Path,
+    session: &SessionId,
+    snapshots: &Snapshots,
+    cache: &Arc<ReadCache>,
+    path: &str,
+) -> Result<DeleteResult> {
+    let abs = canonicalize_within(root, Path::new(path))?;
+    let rel = relative_display(root, &abs);
+    if !is_writable_path(&rel, session) {
+        return Err(anyhow!(
+            "{rel} is not in the writable allow-list (see design/05)"
+        ));
+    }
+    if !abs.exists() {
+        return Err(anyhow!("{rel} does not exist"));
+    }
+    let meta = std::fs::metadata(&abs).with_context(|| format!("stat {}", abs.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!("{rel} is not a regular file"));
+    }
+    if !cache.was_read(&abs) {
+        return Err(anyhow!(
+            "you must `read` {rel} before deleting it; the read records the pre-state for revert"
+        ));
+    }
+
+    let bytes =
+        std::fs::read(&abs).with_context(|| format!("read {} for snapshot", abs.display()))?;
+    let bytes_removed = bytes.len() as u64;
+    let step_id = snapshots
+        .record_pre_delete(&rel, &bytes)
+        .context("record pre-delete snapshot")?;
+
+    std::fs::remove_file(&abs).with_context(|| format!("remove {}", abs.display()))?;
+    cache.forget(&abs);
+
+    Ok(DeleteResult {
+        path_relative: rel,
+        bytes_removed,
+        snapshot_step: step_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::read_cache::ReadRecord;
+    use crate::fs::session::WorkspacePaths;
+    use crate::fs::state::bootstrap;
+    use std::env;
+    use std::path::PathBuf;
+    use ulid::Ulid;
+
+    fn tmp_session() -> (PathBuf, SessionId, Snapshots, Arc<ReadCache>) {
+        let mut p = env::temp_dir();
+        p.push(format!("skope-del-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        let ws = WorkspacePaths::new(p.clone());
+        bootstrap(&ws).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+        let snap = Snapshots::for_session(&ws, &session);
+        (p, session, snap, Arc::new(ReadCache::new()))
+    }
+
+    fn record_read(cache: &Arc<ReadCache>, abs: &Path) {
+        let meta = std::fs::metadata(abs).unwrap();
+        cache.record(
+            abs.to_path_buf(),
+            ReadRecord {
+                mtime: meta.modified().unwrap(),
+                size: meta.len(),
+            },
+        );
+    }
+
+    #[test]
+    fn delete_removes_file_and_records_snapshot() {
+        let (root, sid, snap, cache) = tmp_session();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let p = root.join("src/zap.py");
+        std::fs::write(&p, "doomed\n").unwrap();
+        record_read(&cache, &std::fs::canonicalize(&p).unwrap());
+        let r = execute(&root, &sid, &snap, &cache, "src/zap.py").unwrap();
+        assert!(!p.exists());
+        assert_eq!(r.bytes_removed, "doomed\n".len() as u64);
+        let payload = snap
+            .read_payload(&r.snapshot_step, "src/zap.py")
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"doomed\n");
+    }
+
+    #[test]
+    fn delete_without_read_rejected() {
+        let (root, sid, snap, cache) = tmp_session();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/zap.py"), "x\n").unwrap();
+        let err = execute(&root, &sid, &snap, &cache, "src/zap.py").unwrap_err();
+        assert!(format!("{err:#}").contains("must `read`"));
+    }
+
+    #[test]
+    fn delete_outside_allow_list_rejected() {
+        let (root, sid, snap, cache) = tmp_session();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let p = root.join("data/x.csv");
+        std::fs::write(&p, "x").unwrap();
+        record_read(&cache, &std::fs::canonicalize(&p).unwrap());
+        let err = execute(&root, &sid, &snap, &cache, "data/x.csv").unwrap_err();
+        assert!(format!("{err:#}").contains("allow-list"));
+    }
+
+    #[test]
+    fn delete_missing_file_errors() {
+        let (root, sid, snap, cache) = tmp_session();
+        let err = execute(&root, &sid, &snap, &cache, "src/missing.py").unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"));
+    }
+}

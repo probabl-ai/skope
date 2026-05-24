@@ -7,9 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use skope::files::create;
+use skope::files::delete;
 use skope::files::edit;
 use skope::files::glob;
 use skope::files::grep;
+use skope::files::movefile;
 use skope::files::read;
 use skope::files::read_cache::ReadRecord;
 use skope::files::ReadCache;
@@ -182,4 +184,55 @@ fn file_edit_without_read_is_rejected() {
         mtime: std::time::SystemTime::now(),
         size: 0,
     };
+}
+
+#[test]
+fn file_delete_round_trip() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+    let cache = Arc::new(ReadCache::new());
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let p = root.join("src/zap.py");
+    std::fs::write(&p, "bye\n").unwrap();
+    let _ = read::execute(&root, &cache, "src/zap.py", None).unwrap();
+
+    let r = delete::execute(&root, &session, &snap, &cache, "src/zap.py").unwrap();
+    assert!(!p.exists());
+    assert_eq!(r.bytes_removed, 4);
+    let prev = snap
+        .read_payload(&r.snapshot_step, "src/zap.py")
+        .unwrap()
+        .unwrap();
+    assert_eq!(prev, b"bye\n");
+}
+
+#[test]
+fn file_move_round_trip() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+    let cache = Arc::new(ReadCache::new());
+
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.py"), "stuff\n").unwrap();
+    let _ = read::execute(&root, &cache, "src/a.py", None).unwrap();
+
+    let r = movefile::execute(&root, &session, &snap, &cache, "src/a.py", "src/b.py").unwrap();
+    assert!(!root.join("src/a.py").exists());
+    assert!(root.join("src/b.py").exists());
+    assert_eq!(r.bytes, 6);
+    // Source snapshot has the original bytes.
+    let prev = snap
+        .read_payload(&r.snapshot_step, "src/a.py")
+        .unwrap()
+        .unwrap();
+    assert_eq!(prev, b"stuff\n");
 }

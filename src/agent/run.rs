@@ -69,6 +69,15 @@ fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
                 .unwrap_or("");
             format!("file_edit::{path}::{old}")
         }
+        "file_delete" => {
+            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
+            format!("file_delete::{path}")
+        }
+        "file_move" => {
+            let from = input.get("from").and_then(|c| c.as_str()).unwrap_or("");
+            let to = input.get("to").and_then(|c| c.as_str()).unwrap_or("");
+            format!("file_move::{from}::{to}")
+        }
         other => format!("{other}::{input}"),
     }
 }

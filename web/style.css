@@ -281,6 +281,16 @@ main {
 .entry.file-edited .type {
   color: var(--warn);
 }
+.entry.file-deleted {
+  background: #fbecec;
+  border-color: #f1c5c1;
+}
+.entry.file-deleted .type {
+  color: var(--err);
+}
+.entry.file-moved .type {
+  color: var(--accent);
+}
 .file-summary {
   font-size: 13px;
   margin: 2px 0;

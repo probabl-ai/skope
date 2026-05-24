@@ -379,6 +379,52 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             out.push_str("</file_edited>\n");
         }
+        EntryKind::FileDeleted {
+            path,
+            bytes_removed,
+            snapshot_step,
+            rationale,
+        } => {
+            let _ = writeln!(
+                out,
+                "<file_deleted id=\"{}\" path=\"{}\" bytes=\"{}\" snapshot=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(path),
+                bytes_removed,
+                escape_attr(snapshot_step)
+            );
+            if let Some(r) = rationale {
+                out.push_str("  <rationale>");
+                out.push_str(&escape_text(r));
+                out.push_str("</rationale>\n");
+            }
+            out.push_str("</file_deleted>\n");
+        }
+        EntryKind::FileMoved {
+            from,
+            to,
+            bytes,
+            snapshot_step,
+            dest_snapshot_step,
+            rationale,
+        } => {
+            let _ = writeln!(
+                out,
+                "<file_moved id=\"{}\" from=\"{}\" to=\"{}\" bytes=\"{}\" snapshot=\"{}\" dest_snapshot=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(from),
+                escape_attr(to),
+                bytes,
+                escape_attr(snapshot_step),
+                escape_attr(dest_snapshot_step)
+            );
+            if let Some(r) = rationale {
+                out.push_str("  <rationale>");
+                out.push_str(&escape_text(r));
+                out.push_str("</rationale>\n");
+            }
+            out.push_str("</file_moved>\n");
+        }
     }
 }
 
