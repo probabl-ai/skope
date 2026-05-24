@@ -83,6 +83,20 @@ pub fn relative_display(root: &Path, abs: &Path) -> String {
         .unwrap_or_else(|_| abs.to_string_lossy().into_owned())
 }
 
+/// Count newline-terminated lines in `s`. A trailing line without a
+/// newline still counts as one line. Empty string is zero lines.
+pub fn count_lines(s: &str) -> u32 {
+    if s.is_empty() {
+        return 0;
+    }
+    let nl = s.bytes().filter(|b| *b == b'\n').count() as u32;
+    if s.ends_with('\n') {
+        nl
+    } else {
+        nl + 1
+    }
+}
+
 /// Coarse block-list for the read family. Returns true if reading this
 /// (workspace-relative) path is forbidden regardless of autonomy level.
 pub fn is_blocked_read(rel: &str) -> bool {
@@ -160,6 +174,17 @@ mod tests {
         let got = canonicalize_within(&root, Path::new("a/b/c/d.txt")).unwrap();
         let canonical_root = std::fs::canonicalize(&root).unwrap();
         assert_eq!(got, canonical_root.join("a/b/c/d.txt"));
+    }
+
+    #[test]
+    fn count_lines_handles_edge_cases() {
+        assert_eq!(count_lines(""), 0);
+        assert_eq!(count_lines("a"), 1);
+        assert_eq!(count_lines("a\n"), 1);
+        assert_eq!(count_lines("a\nb"), 2);
+        assert_eq!(count_lines("a\nb\n"), 2);
+        assert_eq!(count_lines("\n"), 1);
+        assert_eq!(count_lines("\n\n"), 2);
     }
 
     #[test]

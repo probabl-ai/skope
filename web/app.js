@@ -12,12 +12,15 @@ const composer = document.getElementById("composer");
 const modeButtons = document.querySelectorAll("button.mode");
 const autonomyButtons = document.querySelectorAll("button.autonomy");
 const hintEl = document.getElementById("hint");
+const overviewToggleBtn = document.getElementById("overview-toggle");
 const debugToggleBtn = document.getElementById("debug-toggle");
-const debugDrawer = document.getElementById("debug-drawer");
+const drawerEl = document.getElementById("drawer");
+const drawerTabs = document.querySelectorAll("button.drawer-tab");
+const drawerSummaryEl = document.getElementById("drawer-summary");
+const drawerCloseBtn = document.getElementById("drawer-close");
 const debugListEl = document.getElementById("debug-list");
-const debugCountEl = document.getElementById("debug-count");
 const debugClearBtn = document.getElementById("debug-clear");
-const debugCloseBtn = document.getElementById("debug-close");
+const overviewBodyEl = document.getElementById("overview-body");
 
 let socket = null;
 let count = 0;
@@ -32,29 +35,94 @@ let autonomy = "L2";
 const debugPairs = new Map();
 let debugCallCount = 0;
 
-const setDebugOpen = (open) => {
-  document.body.classList.toggle("debug-open", open);
-  debugDrawer.hidden = !open;
-  debugToggleBtn.classList.toggle("active", open);
+// Live overview metrics. Recomputed-incrementally on each entry arrival.
+// `filesTouched`: workspace-relative path -> { added, removed, lastAction,
+// lastEntryId }. Only modifying actions count (create/edit/delete/move);
+// reads have their own counter.
+const filesTouched = new Map();
+const toolCounts = new Map();
+const metrics = {
+  tokensIn: 0,
+  tokensOut: 0,
+  agentMs: 0,
+  reads: 0,
+  approvalsAllowed: 0,
+  approvalsDenied: 0,
+  model: null,
+};
+
+// Drawer state: open boolean + active tab ("overview" | "debug").
+let drawerOpen = false;
+let drawerTab = "overview";
+
+const updateDrawerSummary = () => {
+  if (drawerTab === "debug") {
+    drawerSummaryEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
+    debugClearBtn.hidden = false;
+  } else {
+    const filesN = filesTouched.size;
+    drawerSummaryEl.textContent = `${filesN} file${filesN === 1 ? "" : "s"}`;
+    debugClearBtn.hidden = true;
+  }
+};
+
+const applyDrawer = () => {
+  document.body.classList.toggle("drawer-open", drawerOpen);
+  drawerEl.hidden = !drawerOpen;
+  overviewBodyEl.hidden = !(drawerOpen && drawerTab === "overview");
+  debugListEl.hidden = !(drawerOpen && drawerTab === "debug");
+  overviewToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "overview");
+  debugToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "debug");
+  for (const btn of drawerTabs) {
+    const active = drawerOpen && btn.dataset.tab === drawerTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  }
+  updateDrawerSummary();
+  if (drawerOpen && drawerTab === "overview") refreshOverview();
   try {
-    localStorage.setItem("skope.debug.open", open ? "1" : "0");
+    localStorage.setItem("skope.drawer.open", drawerOpen ? "1" : "0");
+    localStorage.setItem("skope.drawer.tab", drawerTab);
   } catch (_) {}
 };
 
-debugToggleBtn.addEventListener("click", () => {
-  setDebugOpen(debugDrawer.hidden);
+const openDrawer = (tab) => {
+  if (drawerOpen && drawerTab === tab) {
+    drawerOpen = false; // toggle off when re-clicking the active tab's header button
+  } else {
+    drawerOpen = true;
+    drawerTab = tab;
+  }
+  applyDrawer();
+};
+
+overviewToggleBtn.addEventListener("click", () => openDrawer("overview"));
+debugToggleBtn.addEventListener("click", () => openDrawer("debug"));
+drawerCloseBtn.addEventListener("click", () => {
+  drawerOpen = false;
+  applyDrawer();
 });
-debugCloseBtn.addEventListener("click", () => setDebugOpen(false));
+for (const btn of drawerTabs) {
+  btn.addEventListener("click", () => {
+    drawerTab = btn.dataset.tab;
+    drawerOpen = true;
+    applyDrawer();
+  });
+}
 debugClearBtn.addEventListener("click", () => {
   debugPairs.clear();
   debugCallCount = 0;
   debugListEl.replaceChildren();
-  debugCountEl.textContent = "0 calls";
+  updateDrawerSummary();
 });
 
 try {
-  if (localStorage.getItem("skope.debug.open") === "1") setDebugOpen(true);
+  const savedTab = localStorage.getItem("skope.drawer.tab");
+  if (savedTab === "overview" || savedTab === "debug") drawerTab = savedTab;
+  if (localStorage.getItem("skope.drawer.open") === "1") drawerOpen = true;
 } catch (_) {}
+// applyDrawer() is invoked at the end of the file, after refreshOverview
+// is defined.
 
 // --- mode toggle --------------------------------------------------------
 
@@ -716,7 +784,205 @@ const finalizeCell = (entry) => {
   if (activeCellId === entry.cell_id) setRunning({ cell: null });
 };
 
+const touchFile = (path, action, entryId, added, removed) => {
+  const prev = filesTouched.get(path) || { added: 0, removed: 0 };
+  filesTouched.set(path, {
+    added: prev.added + (added || 0),
+    removed: prev.removed + (removed || 0),
+    lastAction: action,
+    lastEntryId: entryId,
+  });
+};
+
+const recordMetrics = (entry) => {
+  switch (entry.type) {
+    case "file_read":
+      metrics.reads += 1;
+      break;
+    case "file_created":
+      touchFile(entry.path, "create", entry.id, entry.lines_added || 0, 0);
+      toolCounts.set("file_create", (toolCounts.get("file_create") || 0) + 1);
+      break;
+    case "file_edited":
+      touchFile(
+        entry.path,
+        "edit",
+        entry.id,
+        entry.lines_added || 0,
+        entry.lines_removed || 0,
+      );
+      toolCounts.set("file_edit", (toolCounts.get("file_edit") || 0) + 1);
+      break;
+    case "file_deleted":
+      touchFile(entry.path, "delete", entry.id, 0, entry.lines_removed || 0);
+      toolCounts.set("file_delete", (toolCounts.get("file_delete") || 0) + 1);
+      break;
+    case "file_moved": {
+      // Two-line entry: keep both paths visible. We carry the source as
+      // a "moved" action with no LoC delta, and the destination as the
+      // jump target for the latest action on either path.
+      const display = `${entry.from} → ${entry.to}`;
+      touchFile(display, "move", entry.id, 0, 0);
+      toolCounts.set("file_move", (toolCounts.get("file_move") || 0) + 1);
+      break;
+    }
+    case "glob":
+      toolCounts.set("glob", (toolCounts.get("glob") || 0) + 1);
+      break;
+    case "grep":
+      toolCounts.set("grep", (toolCounts.get("grep") || 0) + 1);
+      break;
+    case "cell_exec":
+      toolCounts.set("cell_run", (toolCounts.get("cell_run") || 0) + 1);
+      break;
+    case "agent_turn":
+      if (entry.input_tokens != null) metrics.tokensIn += entry.input_tokens;
+      if (entry.output_tokens != null) metrics.tokensOut += entry.output_tokens;
+      if (entry.duration_ms != null) metrics.agentMs += entry.duration_ms;
+      if (entry.model) metrics.model = entry.model;
+      break;
+    case "permission_decision":
+      if (entry.decision === "deny") metrics.approvalsDenied += 1;
+      else metrics.approvalsAllowed += 1;
+      break;
+  }
+};
+
+const fmtNum = (n) => n.toLocaleString();
+const fmtMs = (ms) => {
+  if (ms < 1000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  const m = Math.floor(ms / 60_000);
+  const s = Math.round((ms % 60_000) / 1000);
+  return `${m}m${s.toString().padStart(2, "0")}s`;
+};
+
+const refreshOverview = () => {
+  if (drawerTab !== "overview" || !drawerOpen) {
+    updateDrawerSummary();
+    return;
+  }
+  overviewBodyEl.replaceChildren();
+
+  // Stats block.
+  const stats = document.createElement("div");
+  stats.className = "overview-section";
+  const head = document.createElement("h4");
+  head.textContent = "context";
+  stats.appendChild(head);
+  const rows = document.createElement("div");
+  rows.className = "overview-stats";
+  const addRow = (k, v) => {
+    const row = document.createElement("div");
+    row.className = "row";
+    const ke = document.createElement("span");
+    ke.className = "k";
+    ke.textContent = k;
+    const ve = document.createElement("span");
+    ve.className = "v";
+    ve.textContent = v;
+    row.append(ke, ve);
+    rows.appendChild(row);
+  };
+  addRow("model", metrics.model || "—");
+  addRow("autonomy", autonomy);
+  addRow(
+    "tokens",
+    metrics.tokensIn || metrics.tokensOut
+      ? `${fmtNum(metrics.tokensIn)} in · ${fmtNum(metrics.tokensOut)} out`
+      : "—",
+  );
+  addRow("agent time", metrics.agentMs ? fmtMs(metrics.agentMs) : "—");
+  addRow("reads", `${metrics.reads}`);
+  addRow(
+    "approvals",
+    `${metrics.approvalsAllowed} allowed · ${metrics.approvalsDenied} denied`,
+  );
+  stats.appendChild(rows);
+  overviewBodyEl.appendChild(stats);
+
+  // Files.
+  const filesSection = document.createElement("div");
+  filesSection.className = "overview-section";
+  const fh = document.createElement("h4");
+  fh.textContent = `files (${filesTouched.size})`;
+  filesSection.appendChild(fh);
+  if (filesTouched.size === 0) {
+    const empty = document.createElement("div");
+    empty.className = "overview-empty";
+    empty.textContent = "no files touched";
+    filesSection.appendChild(empty);
+  } else {
+    // Sort by lastEntryId descending (most recent first; ULIDs are k-sortable).
+    const sorted = Array.from(filesTouched.entries()).sort((a, b) =>
+      b[1].lastEntryId.localeCompare(a[1].lastEntryId),
+    );
+    for (const [path, info] of sorted) {
+      const row = document.createElement("div");
+      row.className = "file-row";
+      row.title = path;
+      row.addEventListener("click", () => {
+        const target = document.getElementById(entryCardId(info.lastEntryId));
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("flash");
+          setTimeout(() => target.classList.remove("flash"), 1200);
+        }
+      });
+      const pathEl = document.createElement("span");
+      pathEl.className = "path";
+      pathEl.textContent = path;
+      row.appendChild(pathEl);
+      if (info.added) {
+        const a = document.createElement("span");
+        a.className = "added";
+        a.textContent = `+${info.added}`;
+        row.appendChild(a);
+      }
+      if (info.removed) {
+        const r = document.createElement("span");
+        r.className = "removed";
+        r.textContent = `-${info.removed}`;
+        row.appendChild(r);
+      }
+      const act = document.createElement("span");
+      act.className = "action";
+      act.textContent = info.lastAction;
+      row.appendChild(act);
+      filesSection.appendChild(row);
+    }
+  }
+  overviewBodyEl.appendChild(filesSection);
+
+  // Tools.
+  const toolsSection = document.createElement("div");
+  toolsSection.className = "overview-section";
+  const th = document.createElement("h4");
+  th.textContent = "tools";
+  toolsSection.appendChild(th);
+  if (toolCounts.size === 0) {
+    const empty = document.createElement("div");
+    empty.className = "overview-empty";
+    empty.textContent = "no tool calls yet";
+    toolsSection.appendChild(empty);
+  } else {
+    const line = document.createElement("div");
+    line.className = "overview-empty";
+    line.style.fontStyle = "normal";
+    line.style.color = "var(--fg)";
+    const parts = Array.from(toolCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `${k} ${v}`);
+    line.textContent = parts.join(" · ");
+    toolsSection.appendChild(line);
+  }
+  overviewBodyEl.appendChild(toolsSection);
+
+  updateDrawerSummary();
+};
+
 const renderEntry = (entry) => {
+  recordMetrics(entry);
   switch (entry.type) {
     case "cell_started": {
       const card = renderCellStarted(entry);
@@ -968,6 +1234,7 @@ const handleEvent = (ev) => {
       break;
     case "notebook_entry":
       renderEntry(ev.entry);
+      refreshOverview();
       break;
     case "cell_stdout":
       appendLiveCell(ev.cell_id, "stdout", ev.chunk);
@@ -1066,4 +1333,5 @@ cancelBtn.addEventListener("click", () => {
 });
 
 setMode("ask");
+applyDrawer();
 connect();

@@ -588,6 +588,7 @@ async fn run_create_tool(state: &SessionHandle, input: serde_json::Value) -> Res
                 path: result.path_relative.clone(),
                 bytes_written: result.bytes_written,
                 snapshot_step: result.snapshot_step.clone(),
+                lines_added: result.lines_added,
                 rationale: Some(rationale.clone()),
             })
             .await
@@ -678,6 +679,8 @@ async fn run_edit_tool(state: &SessionHandle, input: serde_json::Value) -> Resul
                 bytes_before: result.bytes_before,
                 bytes_after: result.bytes_after,
                 snapshot_step: result.snapshot_step.clone(),
+                lines_added: result.lines_added,
+                lines_removed: result.lines_removed,
                 rationale: Some(rationale.clone()),
             })
             .await
@@ -756,6 +759,7 @@ async fn run_delete_tool(state: &SessionHandle, input: serde_json::Value) -> Res
                 path: result.path_relative.clone(),
                 bytes_removed: result.bytes_removed,
                 snapshot_step: result.snapshot_step.clone(),
+                lines_removed: result.lines_removed,
                 rationale: Some(rationale.clone()),
             })
             .await

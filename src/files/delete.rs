@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
+use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
 use crate::files::read_cache::ReadCache;
 use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
@@ -24,6 +24,7 @@ pub struct DeleteResult {
     pub path_relative: String,
     pub bytes_removed: u64,
     pub snapshot_step: String,
+    pub lines_removed: u32,
 }
 
 pub fn execute(
@@ -56,6 +57,10 @@ pub fn execute(
     let bytes =
         std::fs::read(&abs).with_context(|| format!("read {} for snapshot", abs.display()))?;
     let bytes_removed = bytes.len() as u64;
+    let lines_removed = match std::str::from_utf8(&bytes) {
+        Ok(s) => count_lines(s),
+        Err(_) => 0, // binary file: skip line counting
+    };
     let step_id = snapshots
         .record_pre_delete(&rel, &bytes)
         .context("record pre-delete snapshot")?;
@@ -67,6 +72,7 @@ pub fn execute(
         path_relative: rel,
         bytes_removed,
         snapshot_step: step_id,
+        lines_removed,
     })
 }
 
@@ -108,16 +114,17 @@ mod tests {
         let (root, sid, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/zap.py");
-        std::fs::write(&p, "doomed\n").unwrap();
+        std::fs::write(&p, "doomed\nbye\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
         let r = execute(&root, &sid, &snap, &cache, "src/zap.py").unwrap();
         assert!(!p.exists());
-        assert_eq!(r.bytes_removed, "doomed\n".len() as u64);
+        assert_eq!(r.bytes_removed, "doomed\nbye\n".len() as u64);
+        assert_eq!(r.lines_removed, 2);
         let payload = snap
             .read_payload(&r.snapshot_step, "src/zap.py")
             .unwrap()
             .unwrap();
-        assert_eq!(payload, b"doomed\n");
+        assert_eq!(payload, b"doomed\nbye\n");
     }
 
     #[test]

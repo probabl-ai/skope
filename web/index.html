@@ -16,6 +16,7 @@
         <button type="button" class="autonomy active" data-level="L2" aria-selected="true" title="Default: prompt on dangerous actions">L2</button>
         <button type="button" class="autonomy" data-level="L3" aria-selected="false" title="Yolo: no prompts inside the allow-list">L3</button>
       </span>
+      <button type="button" id="overview-toggle" class="header-btn" title="Show agent overview (files touched, tokens, tools)">overview</button>
       <button type="button" id="debug-toggle" class="header-btn" title="Show provider request/response debug">debug</button>
     </header>
 
@@ -23,14 +24,18 @@
       <ul id="entries"></ul>
     </main>
 
-    <aside id="debug-drawer" hidden>
+    <aside id="drawer" hidden>
       <div class="drawer-head">
-        <strong>provider debug</strong>
-        <span id="debug-count" class="muted">0 calls</span>
-        <button type="button" id="debug-clear" class="header-btn">clear</button>
-        <button type="button" id="debug-close" class="header-btn">×</button>
+        <nav class="drawer-tabs" role="tablist">
+          <button type="button" class="drawer-tab" data-tab="overview" aria-selected="false">overview</button>
+          <button type="button" class="drawer-tab" data-tab="debug" aria-selected="false">debug</button>
+        </nav>
+        <span id="drawer-summary" class="muted"></span>
+        <button type="button" id="debug-clear" class="header-btn" hidden>clear</button>
+        <button type="button" id="drawer-close" class="header-btn">×</button>
       </div>
-      <div id="debug-list"></div>
+      <div id="overview-body" class="drawer-body" hidden></div>
+      <div id="debug-list" class="drawer-body" hidden></div>
     </aside>
 
     <footer>

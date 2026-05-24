@@ -339,14 +339,16 @@ fn write_entry(out: &mut String, entry: &Entry) {
             path,
             bytes_written,
             snapshot_step,
+            lines_added,
             rationale,
         } => {
             let _ = writeln!(
                 out,
-                "<file_created id=\"{}\" path=\"{}\" bytes=\"{}\" snapshot=\"{}\">",
+                "<file_created id=\"{}\" path=\"{}\" bytes=\"{}\" lines_added=\"{}\" snapshot=\"{}\">",
                 escape_attr(&entry.id),
                 escape_attr(path),
                 bytes_written,
+                lines_added,
                 escape_attr(snapshot_step)
             );
             if let Some(r) = rationale {
@@ -361,15 +363,19 @@ fn write_entry(out: &mut String, entry: &Entry) {
             bytes_before,
             bytes_after,
             snapshot_step,
+            lines_added,
+            lines_removed,
             rationale,
         } => {
             let _ = writeln!(
                 out,
-                "<file_edited id=\"{}\" path=\"{}\" bytes_before=\"{}\" bytes_after=\"{}\" snapshot=\"{}\">",
+                "<file_edited id=\"{}\" path=\"{}\" bytes_before=\"{}\" bytes_after=\"{}\" lines_added=\"{}\" lines_removed=\"{}\" snapshot=\"{}\">",
                 escape_attr(&entry.id),
                 escape_attr(path),
                 bytes_before,
                 bytes_after,
+                lines_added,
+                lines_removed,
                 escape_attr(snapshot_step)
             );
             if let Some(r) = rationale {
@@ -383,14 +389,16 @@ fn write_entry(out: &mut String, entry: &Entry) {
             path,
             bytes_removed,
             snapshot_step,
+            lines_removed,
             rationale,
         } => {
             let _ = writeln!(
                 out,
-                "<file_deleted id=\"{}\" path=\"{}\" bytes=\"{}\" snapshot=\"{}\">",
+                "<file_deleted id=\"{}\" path=\"{}\" bytes=\"{}\" lines_removed=\"{}\" snapshot=\"{}\">",
                 escape_attr(&entry.id),
                 escape_attr(path),
                 bytes_removed,
+                lines_removed,
                 escape_attr(snapshot_step)
             );
             if let Some(r) = rationale {

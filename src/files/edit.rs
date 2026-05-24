@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
+use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
 use crate::files::read_cache::{ReadCache, ReadRecord};
 use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
@@ -27,6 +27,8 @@ pub struct EditResult {
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub snapshot_step: String,
+    pub lines_added: u32,
+    pub lines_removed: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,6 +119,8 @@ pub fn execute(
         bytes_before,
         bytes_after: new_content.len() as u64,
         snapshot_step: step_id,
+        lines_added: count_lines(new_string),
+        lines_removed: count_lines(old_string),
     })
 }
 
@@ -170,12 +174,13 @@ mod tests {
         let p = root.join("src/x.py");
         std::fs::write(&p, "x = 1\ny = 2\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-
         let r = execute(&root, &sid, &snap, &cache, "src/x.py", "y = 2", "y = 99").unwrap();
         let after = std::fs::read_to_string(&p).unwrap();
         assert_eq!(after, "x = 1\ny = 99\n");
         assert_eq!(r.bytes_before, "x = 1\ny = 2\n".len() as u64);
         assert_eq!(r.bytes_after, "x = 1\ny = 99\n".len() as u64);
+        assert_eq!(r.lines_added, 1);
+        assert_eq!(r.lines_removed, 1);
         let m = snap.read_manifest(&r.snapshot_step).unwrap();
         assert_eq!(m.path, "src/x.py");
         let prev = snap

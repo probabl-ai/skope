@@ -11,7 +11,7 @@ use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
+use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
 use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
@@ -20,6 +20,7 @@ pub struct CreateResult {
     pub path_relative: String,
     pub bytes_written: u64,
     pub snapshot_step: String,
+    pub lines_added: u32,
 }
 
 /// Materialize the new file. Returns the snapshot step id so the caller
@@ -54,10 +55,12 @@ pub fn execute(
     write_atomic(&abs, content.as_bytes())?;
 
     let bytes_written = content.len() as u64;
+    let lines_added = count_lines(content);
     Ok(CreateResult {
         path_relative: rel,
         bytes_written,
         snapshot_step: step_id,
+        lines_added,
     })
 }
 
@@ -95,11 +98,12 @@ mod tests {
     #[test]
     fn create_in_allow_list_succeeds() {
         let (root, sid, snap) = tmp_session();
-        let r = execute(&root, &sid, &snap, "src/new.py", "x = 1\n").unwrap();
+        let r = execute(&root, &sid, &snap, "src/new.py", "x = 1\ny = 2\n").unwrap();
         assert_eq!(r.path_relative, "src/new.py");
-        assert_eq!(r.bytes_written, 6);
+        assert_eq!(r.bytes_written, 12);
+        assert_eq!(r.lines_added, 2);
         let written = std::fs::read_to_string(root.join("src/new.py")).unwrap();
-        assert_eq!(written, "x = 1\n");
+        assert_eq!(written, "x = 1\ny = 2\n");
         let manifest = snap.read_manifest(&r.snapshot_step).unwrap();
         assert_eq!(manifest.kind, crate::snapshots::SnapshotKind::Create);
         assert_eq!(manifest.path, "src/new.py");

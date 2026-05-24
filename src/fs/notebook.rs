@@ -211,6 +211,8 @@ pub enum EntryKind {
         path: String,
         bytes_written: u64,
         snapshot_step: String,
+        #[serde(default)]
+        lines_added: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
     },
@@ -221,6 +223,10 @@ pub enum EntryKind {
         bytes_before: u64,
         bytes_after: u64,
         snapshot_step: String,
+        #[serde(default)]
+        lines_added: u32,
+        #[serde(default)]
+        lines_removed: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
     },
@@ -229,6 +235,8 @@ pub enum EntryKind {
         path: String,
         bytes_removed: u64,
         snapshot_step: String,
+        #[serde(default)]
+        lines_removed: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
     },
