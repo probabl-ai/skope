@@ -1,8 +1,12 @@
 # Rust
 /target
 
-# Skope per-workspace state (example workspaces under this repo)
-.skope/
+# Skope per-workspace runtime state (example workspaces under this repo).
+# Notebooks themselves (notebooks/) are intentionally NOT ignored — users may
+# commit sessions they want to keep.
+/values
+/snapshots
+/state
 
 # Frontend
 /web/node_modules

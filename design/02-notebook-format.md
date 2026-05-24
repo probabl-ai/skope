@@ -1,12 +1,27 @@
 # Notebook format
 
-The notebook **is** the chat **is** the audit trail **is** the session state. One file, append-only, on disk.
+The notebook **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, in a visible directory.
 
 ```
-.skope/notebook.jsonl
+notebooks/<session-id>/notebook.jsonl
 ```
 
 No database. Reading top to bottom reconstructs everything.
+
+## Sessions
+
+A skope workspace can contain many sessions. Each lives in its own folder under `notebooks/`. The folder name is the session id; the canonical id format is:
+
+```
+YYYY-MM-DD-HHMMSS-<slug>
+e.g. 2026-05-24-143012-bright-fox
+```
+
+- **Sortable**: chronological by default when listed.
+- **Human-readable**: the slug is a short adjective-noun pair generated at creation.
+- **Stable**: never renamed after creation; entries reference each other by id, never by path.
+
+Session folders are normal directories — committable to git, copyable, shareable.
 
 ## Two views of the same data
 
@@ -54,7 +69,7 @@ All entries share `{"id", "ts", "type", ...}`. The `id` is a ULID; `ts` is RFC33
 
 ## XML rendering (for the LLM)
 
-The renderer is a pure function: `(entries, budget) → xml_string`. Tags use lowercase snake_case. Attributes for IDs and metadata; element bodies for content.
+The renderer is a streaming function: it walks entries in order and yields tagged blocks. Callers concatenate (whole-notebook render) or stream into a budget-aware buffer. Tags use lowercase snake_case. Attributes for IDs and metadata; element bodies for content.
 
 ```xml
 <user_intent id="01J...">
@@ -91,7 +106,7 @@ XML chosen because:
 
 ## Handle-based references for big payloads
 
-Large `return` values and displays are not embedded inline. The envelope carries a head preview + a `handle` that points to a file under `.skope/values/`.
+Large `return` values and displays are not embedded inline. The envelope carries a head preview + a `handle` that points to a file under `values/<handle>`.
 
 ```xml
 <return type="pandas.DataFrame" shape="[10000,12]" handle="v-9f1">
@@ -112,19 +127,36 @@ The agent fetches the full bytes only if it explicitly needs them.
 
 ## Storage layout
 
+Per-workspace, all paths visible (no hidden `.skope/` directory):
+
 ```
-.skope/
-├── notebook.jsonl       # the source of truth
-├── values/              # handle-backed payloads
-├── snapshots/           # per-step file snapshots (for revert)
-├── permissions.json     # persisted permission rules
-└── lock                 # daemon pid + WS port
+<workspace>/
+├── notebooks/
+│   ├── 2026-05-24-143012-bright-fox/
+│   │   └── notebook.jsonl
+│   └── 2026-05-24-160155-quiet-river/
+│       └── notebook.jsonl
+├── values/                # handle-backed payloads, shared across sessions
+├── snapshots/             # per-step file snapshots (for revert)
+├── state/
+│   ├── permissions.json   # persisted permission rules
+│   ├── config.toml        # workspace config
+│   ├── lock               # daemon pid + socket path
+│   └── sock               # UDS for daemon ↔ clients
+└── skope.gitignore        # rules users may copy into .gitignore
 ```
 
-Everything `.skope/` is auto-`.gitignore`'d.
+`notebooks/` is meant to be committed when the user wants. `values/`, `snapshots/`, and `state/` are runtime state and should be ignored by git. A starter `.gitignore` rule:
+
+```
+/values
+/snapshots
+/state
+```
 
 ## Open questions
 
 1. Rich format (versioned, schema'd) vs. naive JSONL — defer. v0 is naive JSONL; if the schema needs versioning we add a `v:` field on every entry.
 2. Notebook size growth — defer. JSONL is cheap. Real format design comes when we feel pain.
 3. Branching/forking the notebook — explicitly deferred (see core-ideas.md).
+4. Sharing `values/` across sessions vs. scoping per-session — current lean: shared, since handles are content-addressable. Revisit when first collision matters.

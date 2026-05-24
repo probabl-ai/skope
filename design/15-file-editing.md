@@ -18,7 +18,7 @@ Both go through the same pipeline.
 2. Verify file was previously read                         (read-before-edit)
 3. Compute diff against current content                    (or empty for new)
 4. Run ruff syntax check on proposed content               (refuse on parse error)
-5. Snapshot pre-state                                      (.skope/snapshots/)
+5. Snapshot pre-state                                      (snapshots/)
 6. Permission gate                                         (depends on autonomy)
 7. Atomic write: temp file + fsync + rename                (no partial writes)
 8. Run ruff format on the result                           (auto-format)
@@ -72,7 +72,7 @@ For larger structural edits, the agent uses `file.author` to replace the whole f
 
 ## Snapshots and revert
 
-Before any file modification, skope snapshots the file's previous content under `.skope/snapshots/<step_id>/<relative_path>`. Snapshots chain: each step records its parent so a series of edits can be unwound.
+Before any file modification, skope snapshots the file's previous content under `snapshots/<step_id>/<relative_path>`. Snapshots chain: each step records its parent so a series of edits can be unwound.
 
 UI exposes "Revert to before this step" on every `file_authored` entry. Reverting:
 1. Restores files from snapshot.
@@ -114,7 +114,7 @@ pyproject.toml      # for `uv add` only
 .gitignore
 ```
 
-Outside this list, even at L3 the permission is `ask`. Configurable via `.skope/config.toml`.
+Outside this list, even at L3 the permission is `ask`. Configurable via `state/config.toml`.
 
 ## Post-edit feedback
 

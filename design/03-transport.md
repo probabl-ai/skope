@@ -17,19 +17,19 @@ One daemon per workspace directory.
 
 - **Auto-spawned** on first client connect.
 - **Idle-shutdown** after N minutes with no clients (configurable; default 30).
-- **Discovery via `.skope/lock`** — a tiny file in the workspace containing pid + port.
+- **Discovery via `state/lock`** — a tiny file in the workspace containing pid + socket path.
 
 ```
-.skope/lock
+state/lock
 {
   "pid": 48211,
-  "port": 17413,
+  "sock": "state/sock",
   "started_at": "2025-..."
 }
 ```
 
 Any client opening a workspace:
-1. Reads `.skope/lock`. If pid is alive, connect to its port.
+1. Reads `state/lock`. If pid is alive, connect to its socket.
 2. Otherwise spawn a fresh daemon, wait for the lock file, connect.
 
 ## Wire protocol

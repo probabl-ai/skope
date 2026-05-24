@@ -30,7 +30,7 @@ Cells whose previous envelope is still in the notebook show as "stale" — outpu
 import skope
 
 skope.save("df", df)
-# → writes to .skope/values/df.parquet (or .pkl for unknown types)
+# → writes to values/<handle> (parquet for DataFrames, pickle for unknown types)
 
 df = skope.load("df")
 # → loads back; raises if missing
