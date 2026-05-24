@@ -6,4 +6,5 @@
 
 pub mod core;
 pub mod fs;
+pub mod kernel;
 pub mod transport;

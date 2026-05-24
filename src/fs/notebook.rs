@@ -88,7 +88,7 @@ pub enum EntryKind {
         cell_id: String,
         language: String,
         code: String,
-        envelope: CellEnvelope,
+        envelope: Box<CellEnvelope>,
     },
     CellAborted {
         cell_id: String,
@@ -149,6 +149,11 @@ pub enum PlanStep {
 }
 
 /// Result of running a cell. Big payloads live under `values/<handle>`.
+///
+/// Two return-shaped fields, with different consumers:
+/// - `result`: the raw cell value, formatted for humans/UI. Capped preview.
+/// - `introspection`: structured, machine-readable summary for the agent.
+///   Opaque JSON; the kind field on each summary selects the schema.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CellEnvelope {
     pub status: CellStatus,
@@ -157,9 +162,11 @@ pub struct CellEnvelope {
     #[serde(default)]
     pub stderr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub r#return: Option<ReturnValue>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introspection: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -170,16 +177,27 @@ pub enum CellStatus {
     Aborted,
 }
 
+/// Human-facing cell return value. The `preview` is a stringified form
+/// suitable for direct display; the agent's structured view lives on the
+/// sibling `introspection` field of `CellEnvelope`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct ReturnValue {
+pub struct ResultValue {
     #[serde(rename = "type")]
     pub ty: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub preview_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_estimate: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub shape: Option<Vec<u64>>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -329,18 +347,21 @@ mod tests {
                 cell_id: "c1".into(),
                 language: "python".into(),
                 code: "1+1".into(),
-                envelope: CellEnvelope {
+                envelope: Box::new(CellEnvelope {
                     status: CellStatus::Ok,
                     stdout: String::new(),
                     stderr: String::new(),
-                    r#return: Some(ReturnValue {
-                        ty: "int".into(),
-                        preview: Some("2".into()),
-                        handle: None,
-                        shape: None,
-                    }),
                     duration_ms: Some(3),
-                },
+                    result: Some(ResultValue {
+                        ty: "int".into(),
+                        title: None,
+                        preview: Some("2".into()),
+                        preview_truncated: false,
+                        bytes_estimate: None,
+                        handle: None,
+                    }),
+                    introspection: Some(serde_json::json!({"kind": "scalar", "value": 2})),
+                }),
             })
             .unwrap(),
             Entry::new(EntryKind::FileAuthored {

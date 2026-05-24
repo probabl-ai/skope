@@ -9,7 +9,7 @@
 use std::fmt::Write;
 
 use crate::fs::notebook::{
-    ApprovalDecision, CellEnvelope, CellStatus, Entry, EntryKind, PlanStep, ReturnValue,
+    ApprovalDecision, CellEnvelope, CellStatus, Entry, EntryKind, PlanStep, ResultValue,
 };
 
 /// Render one entry as an XML block (with a trailing newline).
@@ -259,28 +259,49 @@ fn write_cell_exec(
         out.push_str(&escape_text(&envelope.stderr));
         out.push_str("</stderr>\n");
     }
-    if let Some(r) = &envelope.r#return {
-        write_return(out, r);
+    if let Some(r) = &envelope.result {
+        write_result(out, r);
+    }
+    if let Some(intro) = &envelope.introspection {
+        write_introspection(out, intro);
     }
 
     out.push_str("</cell>\n");
 }
 
-fn write_return(out: &mut String, r: &ReturnValue) {
-    let mut header = format!("  <return type=\"{}\"", escape_attr(&r.ty));
-    if let Some(shape) = &r.shape {
-        let parts: Vec<String> = shape.iter().map(|n| n.to_string()).collect();
-        let _ = write!(header, " shape=\"[{}]\"", parts.join(","));
+fn write_result(out: &mut String, r: &ResultValue) {
+    let mut header = format!("  <result type=\"{}\"", escape_attr(&r.ty));
+    if let Some(t) = &r.title {
+        let _ = write!(header, " title=\"{}\"", escape_attr(t));
     }
     if let Some(h) = &r.handle {
         let _ = write!(header, " handle=\"{}\"", escape_attr(h));
+    }
+    if r.preview_truncated {
+        header.push_str(" truncated=\"true\"");
     }
     header.push('>');
     out.push_str(&header);
     if let Some(p) = &r.preview {
         out.push_str(&escape_text(p));
     }
-    out.push_str("</return>\n");
+    out.push_str("</result>\n");
+}
+
+fn write_introspection(out: &mut String, value: &serde_json::Value) {
+    let kind = value
+        .get("kind")
+        .and_then(|k| k.as_str())
+        .unwrap_or("unknown");
+    out.push_str(&format!("  <introspection kind=\"{}\">", escape_attr(kind)));
+    // Serialize remaining keys (excluding `kind`) as compact JSON.
+    let mut filtered = value.clone();
+    if let Some(obj) = filtered.as_object_mut() {
+        obj.remove("kind");
+    }
+    let body = serde_json::to_string(&filtered).unwrap_or_default();
+    out.push_str(&escape_text(&body));
+    out.push_str("</introspection>\n");
 }
 
 fn cell_status_label(s: CellStatus) -> &'static str {
@@ -316,7 +337,7 @@ fn escape_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::notebook::{Entry, EntryKind, PlanStep, ReturnValue};
+    use crate::fs::notebook::{Entry, EntryKind, PlanStep, ResultValue};
 
     fn entry(kind: EntryKind) -> Entry {
         Entry {
@@ -364,18 +385,21 @@ mod tests {
             cell_id: "c1".into(),
             language: "python".into(),
             code: "1+1".into(),
-            envelope: CellEnvelope {
+            envelope: Box::new(CellEnvelope {
                 status: CellStatus::Ok,
                 stdout: "2\n".into(),
                 stderr: String::new(),
-                r#return: Some(ReturnValue {
-                    ty: "int".into(),
-                    preview: Some("2".into()),
-                    handle: None,
-                    shape: None,
-                }),
                 duration_ms: Some(7),
-            },
+                result: Some(ResultValue {
+                    ty: "int".into(),
+                    title: None,
+                    preview: Some("2".into()),
+                    preview_truncated: false,
+                    bytes_estimate: None,
+                    handle: None,
+                }),
+                introspection: Some(serde_json::json!({"kind": "scalar", "value": 2})),
+            }),
         });
         let xml = render_entry(&e);
         assert!(
@@ -383,35 +407,44 @@ mod tests {
         );
         assert!(xml.contains("<code>1+1</code>"));
         assert!(xml.contains("<stdout>2\n</stdout>"));
-        assert!(xml.contains("<return type=\"int\">2</return>"));
+        assert!(xml.contains("<result type=\"int\">2</result>"));
+        assert!(xml.contains("<introspection kind=\"scalar\">"));
     }
 
     #[test]
-    fn renders_return_with_shape_and_handle() {
+    fn renders_result_with_handle_and_title() {
         let e = entry(EntryKind::CellExec {
             cell_id: "c2".into(),
             language: "python".into(),
             code: "df".into(),
-            envelope: CellEnvelope {
+            envelope: Box::new(CellEnvelope {
                 status: CellStatus::Ok,
                 stdout: String::new(),
                 stderr: String::new(),
-                r#return: Some(ReturnValue {
-                    ty: "pandas.DataFrame".into(),
-                    preview: Some("(rows...)".into()),
-                    handle: Some("v-9f1".into()),
-                    shape: Some(vec![10000, 12]),
-                }),
                 duration_ms: None,
-            },
+                result: Some(ResultValue {
+                    ty: "pandas.DataFrame".into(),
+                    title: Some("DataFrame · 10000×12".into()),
+                    preview: Some("(rows...)".into()),
+                    preview_truncated: true,
+                    bytes_estimate: Some(832_184),
+                    handle: Some("v-9f1".into()),
+                }),
+                introspection: Some(serde_json::json!({
+                    "kind": "dataframe",
+                    "rows": 10000,
+                    "cols": 12,
+                })),
+            }),
         });
         let xml = render_entry(&e);
         assert!(
             xml.contains(
-                "<return type=\"pandas.DataFrame\" shape=\"[10000,12]\" handle=\"v-9f1\">"
+                "<result type=\"pandas.DataFrame\" title=\"DataFrame · 10000×12\" handle=\"v-9f1\" truncated=\"true\">"
             ),
             "got {xml}"
         );
+        assert!(xml.contains("<introspection kind=\"dataframe\">"));
     }
 
     #[test]

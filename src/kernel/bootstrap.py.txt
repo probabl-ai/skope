@@ -1,0 +1,371 @@
+# skope kernel runner, embedded inline into the skope binary at compile
+# time via include_str! and passed to python3 as a -c argument. Not a
+# standalone .py file: never written to disk, never distributed.
+
+import sys, os, json, ast, time, traceback
+
+# Bounded constants. Keep introspection cheap and safe.
+PREVIEW_MAX = 2048
+SAMPLE_HEAD_ROWS = 5
+SAMPLE_CELL_MAX = 256
+COLUMNS_MAX = 100
+INTROSPECTION_MAX_BYTES = 64 * 1024
+
+# Persistent namespace shared across cells (this is what makes the kernel
+# stateful between Op::CellRun calls).
+NS = {"__name__": "__main__"}
+
+# Module-level config flags consumed by built-in introspectors.
+
+def _emit_real(obj):
+    """Write a JSON line to the real stdout, bypassing any wrappers."""
+    line = json.dumps(obj, ensure_ascii=False, default=str)
+    sys.__stdout__.write(line + "\n")
+    sys.__stdout__.flush()
+
+
+class _Capture:
+    """Replaces sys.stdout/stderr during cell execution; turns writes into
+    stdout/stderr envelopes addressed to the current cell."""
+    def __init__(self, kind, cell_id):
+        self.kind = kind
+        self.cell_id = cell_id
+
+    def write(self, data):
+        if not data:
+            return 0
+        if not isinstance(data, str):
+            data = str(data)
+        _emit_real({"kind": self.kind, "cell_id": self.cell_id, "data": data})
+        return len(data)
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+def _truncate_text(s, n):
+    if len(s) <= n:
+        return s, False
+    return s[:n], True
+
+
+def _safe_repr(obj, n=SAMPLE_CELL_MAX):
+    try:
+        r = repr(obj)
+    except Exception as e:
+        return f"<repr-error: {type(e).__name__}>"
+    if len(r) > n:
+        r = r[:n] + "…"
+    return r
+
+
+# ---------------------------------------------------------------------------
+# Introspectors. Each returns either None ("not my type") or a dict with at
+# least {"kind": "<short-id>"} and other per-kind structured fields.
+# ---------------------------------------------------------------------------
+
+def _i_scalar(v):
+    if isinstance(v, (bool, int, float)):
+        return {"kind": "scalar", "value": v}
+    if v is None:
+        return {"kind": "none"}
+    if isinstance(v, str):
+        sample, truncated = _truncate_text(v, SAMPLE_CELL_MAX)
+        return {"kind": "string", "len": len(v), "sample": sample, "truncated": truncated}
+    if isinstance(v, bytes):
+        sample = v[:SAMPLE_CELL_MAX]
+        return {
+            "kind": "bytes",
+            "len": len(v),
+            "sample_hex": sample.hex(),
+            "truncated": len(v) > SAMPLE_CELL_MAX,
+        }
+    return None
+
+
+def _i_sequence(v):
+    if isinstance(v, (list, tuple)):
+        n = len(v)
+        head = [_safe_repr(x) for x in list(v)[:SAMPLE_HEAD_ROWS]]
+        return {
+            "kind": "sequence",
+            "py_type": type(v).__name__,
+            "length": n,
+            "sample_head": head,
+            "truncated": n > SAMPLE_HEAD_ROWS,
+        }
+    if isinstance(v, (set, frozenset)):
+        n = len(v)
+        head = [_safe_repr(x) for x in list(v)[:SAMPLE_HEAD_ROWS]]
+        return {
+            "kind": "set",
+            "py_type": type(v).__name__,
+            "length": n,
+            "sample": head,
+            "truncated": n > SAMPLE_HEAD_ROWS,
+        }
+    return None
+
+
+def _i_mapping(v):
+    if isinstance(v, dict):
+        n = len(v)
+        keys = list(v.keys())
+        head_keys = [_safe_repr(k) for k in keys[:SAMPLE_HEAD_ROWS]]
+        return {
+            "kind": "mapping",
+            "length": n,
+            "sample_keys": head_keys,
+            "truncated": n > SAMPLE_HEAD_ROWS,
+        }
+    return None
+
+
+def _i_ndarray(v):
+    mod = sys.modules.get("numpy")
+    if mod is None or not isinstance(v, mod.ndarray):
+        return None
+    out = {
+        "kind": "ndarray",
+        "dtype": str(v.dtype),
+        "shape": list(v.shape),
+        "size": int(v.size),
+        "ndim": int(v.ndim),
+    }
+    try:
+        flat = v.ravel()[:SAMPLE_HEAD_ROWS]
+        out["sample"] = [_safe_repr(x) for x in flat]
+    except Exception:
+        pass
+    return out
+
+
+def _i_dataframe(v):
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(v, pd.DataFrame):
+        return None
+    n_rows, n_cols = v.shape
+    columns = list(v.columns)[:COLUMNS_MAX]
+    dtypes = [str(v[c].dtype) for c in columns]
+    try:
+        head = v.head(SAMPLE_HEAD_ROWS).astype(object).where(v.notna(), None).values.tolist()
+        sample = [[_safe_repr(x) for x in row] for row in head]
+    except Exception:
+        sample = None
+    return {
+        "kind": "dataframe",
+        "rows": int(n_rows),
+        "cols": int(n_cols),
+        "columns": columns,
+        "columns_truncated": len(list(v.columns)) > COLUMNS_MAX,
+        "dtypes": dtypes,
+        "sample_head": sample,
+    }
+
+
+def _i_series(v):
+    pd = sys.modules.get("pandas")
+    if pd is None or not isinstance(v, pd.Series):
+        return None
+    out = {
+        "kind": "series",
+        "dtype": str(v.dtype),
+        "length": int(len(v)),
+        "name": _safe_repr(v.name),
+    }
+    try:
+        head = v.head(SAMPLE_HEAD_ROWS).astype(object).values.tolist()
+        out["sample"] = [_safe_repr(x) for x in head]
+    except Exception:
+        pass
+    return out
+
+
+def _i_path(v):
+    pathlib = sys.modules.get("pathlib")
+    if pathlib is None or not isinstance(v, pathlib.PurePath):
+        return None
+    out = {"kind": "path", "value": str(v)}
+    try:
+        if hasattr(v, "exists") and v.exists():
+            out["exists"] = True
+            try:
+                st = v.stat()
+                out["size"] = int(st.st_size)
+            except Exception:
+                pass
+        else:
+            out["exists"] = False
+    except Exception:
+        pass
+    return out
+
+
+INTROSPECTORS = [
+    _i_scalar,
+    _i_dataframe,
+    _i_series,
+    _i_ndarray,
+    _i_path,
+    _i_sequence,
+    _i_mapping,
+]
+
+
+def _generic(v):
+    return {"kind": "object", "py_type": type(v).__name__}
+
+
+def _introspect(v):
+    for fn in INTROSPECTORS:
+        try:
+            out = fn(v)
+        except Exception:
+            continue
+        if out is not None:
+            break
+    else:
+        out = _generic(v)
+    # Cap total size; replace with an "unknown" stub if the structured
+    # introspection somehow ballooned past the budget.
+    try:
+        size = len(json.dumps(out, ensure_ascii=False, default=str))
+    except Exception:
+        size = INTROSPECTION_MAX_BYTES + 1
+    if size > INTROSPECTION_MAX_BYTES:
+        out = {"kind": "unknown", "reason": "introspection too large"}
+    return out
+
+
+def _title_from_introspection(intro, ty):
+    """Short label for the UI/agent. Best-effort and bounded."""
+    k = intro.get("kind")
+    if k == "dataframe":
+        return f"DataFrame · {intro.get('rows','?')}×{intro.get('cols','?')}"
+    if k == "series":
+        return f"Series · {intro.get('length','?')}"
+    if k == "ndarray":
+        shape = intro.get("shape", [])
+        return "ndarray · " + "×".join(str(s) for s in shape)
+    if k == "sequence":
+        return f"{intro.get('py_type','seq')} · {intro.get('length','?')}"
+    if k == "mapping":
+        return f"dict · {intro.get('length','?')}"
+    if k == "string":
+        return f"str · {intro.get('len','?')}"
+    if k == "scalar":
+        return ty
+    if k == "none":
+        return "None"
+    return ty
+
+
+def _bytes_estimate(v):
+    """Best-effort; cheap. None if anything goes wrong."""
+    try:
+        return int(sys.getsizeof(v))
+    except Exception:
+        return None
+
+
+def _emit_return(cell_id, value):
+    if value is None:
+        return
+    intro = _introspect(value)
+    try:
+        preview_raw = repr(value)
+    except Exception as e:
+        preview_raw = f"<repr-error: {type(e).__name__}>"
+    preview, truncated = _truncate_text(preview_raw, PREVIEW_MAX)
+    payload = {
+        "kind": "return",
+        "cell_id": cell_id,
+        "result": {
+            "type": f"{type(value).__module__}.{type(value).__name__}",
+            "title": _title_from_introspection(intro, type(value).__name__),
+            "preview": preview,
+            "preview_truncated": truncated,
+            "bytes_estimate": _bytes_estimate(value),
+        },
+        "introspection": intro,
+    }
+    _emit_real(payload)
+
+
+def _run(cell_id, code):
+    start = time.monotonic()
+    _emit_real({"kind": "started", "cell_id": cell_id})
+    saved_out, saved_err = sys.stdout, sys.stderr
+    sys.stdout = _Capture("stdout", cell_id)
+    sys.stderr = _Capture("stderr", cell_id)
+    status = "ok"
+    try:
+        tree = ast.parse(code, mode="exec")
+        last_expr = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last_expr = ast.Expression(tree.body.pop().value)
+        if tree.body:
+            exec(compile(tree, f"<cell:{cell_id}>", "exec"), NS)
+        if last_expr is not None:
+            value = eval(compile(last_expr, f"<cell:{cell_id}>", "eval"), NS)
+            _emit_return(cell_id, value)
+    except KeyboardInterrupt:
+        status = "aborted"
+        _emit_real({
+            "kind": "error",
+            "cell_id": cell_id,
+            "data": "KeyboardInterrupt: cell cancelled\n",
+        })
+    except BaseException:
+        status = "error"
+        _emit_real({
+            "kind": "error",
+            "cell_id": cell_id,
+            "data": traceback.format_exc(),
+        })
+    finally:
+        sys.stdout = saved_out
+        sys.stderr = saved_err
+    _emit_real({
+        "kind": "done",
+        "cell_id": cell_id,
+        "status": status,
+        "duration_ms": int((time.monotonic() - start) * 1000),
+    })
+
+
+def _main():
+    _emit_real({
+        "kind": "ready",
+        "python": sys.version.split()[0],
+        "platform": sys.platform,
+    })
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except Exception as e:
+            _emit_real({"kind": "diagnostic", "message": f"bad json: {e}"})
+            continue
+        cmd = msg.get("cmd")
+        if cmd == "run":
+            try:
+                _run(msg["cell_id"], msg["code"])
+            except KeyError as e:
+                _emit_real({"kind": "diagnostic", "message": f"missing field for run: {e}"})
+        elif cmd == "cancel":
+            # In-process SIGINT handler does the real work; this is a no-op
+            # for now (kept so the protocol stays forward-compatible).
+            pass
+        elif cmd == "shutdown":
+            break
+        else:
+            _emit_real({"kind": "diagnostic", "message": f"unknown cmd: {cmd!r}"})
+
+
+_main()
