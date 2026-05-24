@@ -25,6 +25,37 @@ just run -- daemon --workspace . --debug
 just check                              # fmt-check + clippy + tests
 ```
 
+With `ANTHROPIC_API_KEY` set, the agent is enabled. The header has an L2/L3
+autonomy toggle: at L2 the agent runs cells and edits files automatically
+but always prompts on `file_delete`; at L3 everything inside the writable
+allow-list is auto-allowed.
+
+Writable allow-list (hardcoded v0):
+
+- `src/**`, `experiments/**`, `tests/**`
+- `data/README.md`, `pyproject.toml`, `.gitignore`
+- `notebooks/<session-id>/**`
+
+Anything outside this list is hard-denied (no prompt, no override). The model
+can force a prompt at any level by setting `require_approval: true` on a
+write tool call.
+
+## Tools (v0)
+
+| Tool | Purpose |
+|---|---|
+| `cell_run` | Run a Python cell on the persistent kernel. |
+| `read` | Read a workspace file (with optional 1-indexed line range). |
+| `glob` | List files matching a `*` / `**` / `?` pattern. |
+| `grep` | Regex search across the workspace. |
+| `file_create` | Create a new file inside the allow-list. |
+| `file_edit` | Replace one exact substring; read-before-edit enforced. |
+| `file_delete` | Delete a file; prompts at L2, auto at L3. |
+| `file_move` | Move/rename a file; both ends must be in the allow-list. |
+
+Every write tool snapshots the prior state under
+`notebooks/<session-id>/snapshots/<step_id>/` for future revert support.
+
 ## Layout
 
 - `src/` — Rust source (single crate at root for v0)

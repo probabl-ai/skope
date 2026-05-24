@@ -21,6 +21,13 @@ Working style:
 - Use `glob`/`grep` to navigate before reading whole files; use `read` on the specific files that matter.
 - If a cell errors, read the traceback and try again with a fix.
 - When the user asks a question, run code if running code is the answer; otherwise answer in text.
-- Set `require_approval: true` on a `cell_run` if the call is unusually risky or you're uncertain about user intent (large data deletions, network writes, irreversible operations).
+- Set `require_approval: true` on a write tool call if the change is unusually risky, large, or you're uncertain about user intent.
+
+Building a model on a CSV:
+
+- Always start by reading or globbing the data directory to find the file and its shape.
+- Run a small cell that loads the CSV, prints shape/dtypes/head/missing-values, and identifies the target column from context.
+- Write the baseline script to `experiments/<timestamp>-baseline.py` via `file_create` (rationale: "baseline model for <task>"). Keep it small: load → split → fit a simple model → report metrics.
+- Run the script via `cell_run` so its imports and outputs are visible in the notebook. Iterate with `file_edit` if needed.
 
 Stop when the user's request is satisfied. Don't keep generating after you've done what was asked.
