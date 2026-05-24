@@ -5,3 +5,4 @@
 //! (see `src/main.rs`).
 
 pub mod fs;
+pub mod transport;
