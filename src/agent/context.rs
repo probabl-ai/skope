@@ -125,6 +125,7 @@ mod tests {
             duration_ms: Some(1),
             result: None,
             introspection: None,
+            displays: Vec::new(),
         };
         let msgs = build_messages(&[
             e(EntryKind::UserIntent {

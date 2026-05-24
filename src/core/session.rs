@@ -246,6 +246,7 @@ impl SessionHandle {
         let mut stderr = String::new();
         let mut result: Option<ResultValue> = None;
         let mut introspection: Option<serde_json::Value> = None;
+        let mut displays: Vec<crate::fs::notebook::Display> = Vec::new();
         let mut error_text: Option<String> = None;
 
         loop {
@@ -271,6 +272,7 @@ impl SessionHandle {
                 | KernelEnvelope::Stderr { cell_id: cid, .. }
                 | KernelEnvelope::Started { cell_id: cid, .. }
                 | KernelEnvelope::Return { cell_id: cid, .. }
+                | KernelEnvelope::Display { cell_id: cid, .. }
                 | KernelEnvelope::Error { cell_id: cid, .. }
                 | KernelEnvelope::Done { cell_id: cid, .. }
                     if cid != &cell_id =>
@@ -309,6 +311,24 @@ impl SessionHandle {
                     });
                     introspection = intro;
                 }
+                KernelEnvelope::Display {
+                    mime,
+                    data,
+                    bytes,
+                    width,
+                    height,
+                    truncated,
+                    ..
+                } => {
+                    displays.push(crate::fs::notebook::Display {
+                        mime,
+                        data,
+                        bytes,
+                        width,
+                        height,
+                        truncated,
+                    });
+                }
                 KernelEnvelope::Error { data, .. } => {
                     error_text = Some(data);
                 }
@@ -334,6 +354,7 @@ impl SessionHandle {
                         duration_ms: Some(duration_ms),
                         result,
                         introspection,
+                        displays,
                     };
                     self.append(EntryKind::CellExec {
                         cell_id,

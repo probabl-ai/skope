@@ -331,6 +331,48 @@ const finalizeCell = (entry) => {
     }
   }
 
+  // Inline displays (matplotlib figures, rich-repr images).
+  let displaysPanel = card.querySelector('[data-role="displays"]');
+  if (!displaysPanel) {
+    displaysPanel = document.createElement("div");
+    displaysPanel.className = "panel displays";
+    displaysPanel.dataset.role = "displays";
+    displaysPanel.hidden = true;
+    // Insert before the result panel.
+    const resultEl = card.querySelector('[data-role="result"]');
+    if (resultEl) card.insertBefore(displaysPanel, resultEl);
+    else card.appendChild(displaysPanel);
+  }
+  displaysPanel.replaceChildren();
+  if (env.displays && env.displays.length) {
+    displaysPanel.hidden = false;
+    const h4 = document.createElement("h4");
+    h4.textContent = `display${env.displays.length === 1 ? "" : "s"}`;
+    displaysPanel.appendChild(h4);
+    for (const d of env.displays) {
+      if (d.truncated) {
+        const note = document.createElement("div");
+        note.className = "muted";
+        note.textContent = `(${d.mime} truncated · ${d.bytes ?? "?"} bytes)`;
+        displaysPanel.appendChild(note);
+        continue;
+      }
+      if (!d.data) continue;
+      if (d.mime === "image/png" || d.mime === "image/jpeg") {
+        const img = document.createElement("img");
+        img.className = "display-img";
+        img.src = `data:${d.mime};base64,${d.data}`;
+        if (d.width) img.style.maxWidth = `${d.width}px`;
+        displaysPanel.appendChild(img);
+      } else {
+        const note = document.createElement("div");
+        note.className = "muted";
+        note.textContent = `(${d.mime} · ${d.bytes ?? "?"} bytes)`;
+        displaysPanel.appendChild(note);
+      }
+    }
+  }
+
   const resultPanel = card.querySelector('[data-role="result"]');
   resultPanel.replaceChildren();
   if (env.result || env.introspection) {

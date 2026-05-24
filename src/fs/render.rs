@@ -9,7 +9,7 @@
 use std::fmt::Write;
 
 use crate::fs::notebook::{
-    ApprovalDecision, CellEnvelope, CellStatus, Entry, EntryKind, PlanStep, ResultValue,
+    ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PlanStep, ResultValue,
 };
 
 /// Render one entry as an XML block (with a trailing newline).
@@ -294,8 +294,32 @@ fn write_cell_exec(
     if let Some(intro) = &envelope.introspection {
         write_introspection(out, intro);
     }
+    for d in &envelope.displays {
+        write_display(out, d);
+    }
 
     out.push_str("</cell>\n");
+}
+
+/// Render a display as a compact placeholder for the agent's context. The
+/// LLM doesn't benefit from base64 bytes; show only metadata so it knows
+/// "an image was shown to the user".
+fn write_display(out: &mut String, d: &Display) {
+    let mut tag = format!("  <display mime=\"{}\"", escape_attr(&d.mime));
+    if let Some(b) = d.bytes {
+        let _ = write!(tag, " bytes=\"{b}\"");
+    }
+    if let Some(w) = d.width {
+        let _ = write!(tag, " width=\"{w}\"");
+    }
+    if let Some(h) = d.height {
+        let _ = write!(tag, " height=\"{h}\"");
+    }
+    if d.truncated {
+        tag.push_str(" truncated=\"true\"");
+    }
+    tag.push_str("/>\n");
+    out.push_str(&tag);
 }
 
 fn write_result(out: &mut String, r: &ResultValue) {
@@ -428,6 +452,7 @@ mod tests {
                     handle: None,
                 }),
                 introspection: Some(serde_json::json!({"kind": "scalar", "value": 2})),
+                displays: Vec::new(),
             }),
         });
         let xml = render_entry(&e);
@@ -464,6 +489,7 @@ mod tests {
                     "rows": 10000,
                     "cols": 12,
                 })),
+                displays: Vec::new(),
             }),
         });
         let xml = render_entry(&e);

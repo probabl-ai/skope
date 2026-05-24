@@ -147,6 +147,16 @@ main {
   font-size: 11px;
   margin-bottom: 2px;
 }
+.cell .panel.displays img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-top: 4px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 4px;
+}
 .cell details { margin-top: 6px; }
 .cell details summary {
   cursor: pointer;

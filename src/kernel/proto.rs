@@ -39,6 +39,22 @@ pub enum KernelEnvelope {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         introspection: Option<serde_json::Value>,
     },
+    /// A rich display payload emitted during the cell (e.g. matplotlib
+    /// figure as PNG). `data` is base64-encoded; absent if `truncated`.
+    Display {
+        cell_id: String,
+        mime: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_false_proto")]
+        truncated: bool,
+    },
     /// Cell raised. `data` is the formatted traceback. A `Done` follows.
     Error { cell_id: String, data: String },
     /// Terminal envelope for a `Run`.
@@ -79,6 +95,10 @@ pub struct ResultPayload {
 }
 
 fn is_false(b: &bool) -> bool {
+    !b
+}
+
+fn is_false_proto(b: &bool) -> bool {
     !b
 }
 

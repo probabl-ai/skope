@@ -2,7 +2,11 @@
 # time via include_str! and passed to python3 as a -c argument. Not a
 # standalone .py file: never written to disk, never distributed.
 
-import sys, os, json, ast, time, traceback
+import sys, os, json, ast, time, traceback, base64, io
+
+# Force matplotlib's non-interactive Agg backend before any user code
+# imports pyplot. This must happen before pyplot is imported anywhere.
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 # Bounded constants. Keep introspection cheap and safe.
 PREVIEW_MAX = 2048
@@ -10,6 +14,7 @@ SAMPLE_HEAD_ROWS = 5
 SAMPLE_CELL_MAX = 256
 COLUMNS_MAX = 100
 INTROSPECTION_MAX_BYTES = 64 * 1024
+DISPLAY_MAX_BYTES = 4 * 1024 * 1024  # per-display PNG cap before truncation
 
 # Persistent namespace shared across cells (this is what makes the kernel
 # stateful between Op::CellRun calls).
@@ -271,8 +276,29 @@ def _bytes_estimate(v):
         return None
 
 
-def _emit_return(cell_id, value):
+def _is_matplotlib_axes_or_figure(v):
+    """Detect matplotlib Figure/Axes without importing matplotlib ourselves."""
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is None:
+        return False
+    try:
+        figure = sys.modules.get("matplotlib.figure")
+        axes_mod = sys.modules.get("matplotlib.axes")
+        if figure is not None and isinstance(v, figure.Figure):
+            return True
+        if axes_mod is not None and isinstance(v, axes_mod.Axes):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _emit_return(cell_id, value, *, suppress=False):
     if value is None:
+        return
+    if suppress:
+        # Caller (figure capture) tells us to skip emitting a `return`
+        # envelope because a matching display already represents this value.
         return
     intro = _introspect(value)
     try:
@@ -295,6 +321,102 @@ def _emit_return(cell_id, value):
     _emit_real(payload)
 
 
+def _capture_matplotlib_figures(cell_id):
+    """Harvest open matplotlib figures, emit each as a display envelope,
+    then close them so they don't bleed into the next cell. Returns True
+    if any figure was captured."""
+    plt = sys.modules.get("matplotlib.pyplot")
+    if plt is None:
+        return False
+    try:
+        fignums = list(plt.get_fignums())
+    except Exception:
+        return False
+    if not fignums:
+        return False
+    any_captured = False
+    for num in fignums:
+        try:
+            fig = plt.figure(num)
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", bbox_inches="tight")
+            data = buf.getvalue()
+            payload = {
+                "kind": "display",
+                "cell_id": cell_id,
+                "mime": "image/png",
+            }
+            try:
+                size = fig.get_size_inches()
+                dpi = fig.dpi
+                payload["width"] = int(size[0] * dpi)
+                payload["height"] = int(size[1] * dpi)
+            except Exception:
+                pass
+            if len(data) > DISPLAY_MAX_BYTES:
+                payload["truncated"] = True
+                payload["bytes"] = len(data)
+            else:
+                payload["data"] = base64.b64encode(data).decode("ascii")
+                payload["bytes"] = len(data)
+            _emit_real(payload)
+            any_captured = True
+        except Exception as e:
+            _emit_real({
+                "kind": "diagnostic",
+                "message": f"figure capture failed: {type(e).__name__}: {e}",
+            })
+        finally:
+            try:
+                plt.close(num)
+            except Exception:
+                pass
+    return any_captured
+
+
+def _emit_repr_image(cell_id, value):
+    """If the value implements _repr_png_/_repr_jpeg_, emit a display
+    envelope for it. Returns True if a display was emitted."""
+    for attr, mime in (("_repr_png_", "image/png"), ("_repr_jpeg_", "image/jpeg")):
+        fn = getattr(value, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            data = fn()
+        except Exception:
+            continue
+        if data is None:
+            continue
+        if isinstance(data, tuple):
+            data = data[0]
+        if isinstance(data, str):
+            # Already base64 in some libraries' conventions.
+            payload = {
+                "kind": "display",
+                "cell_id": cell_id,
+                "mime": mime,
+                "data": data,
+                "bytes": len(data),
+            }
+            _emit_real(payload)
+            return True
+        if isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+            payload = {
+                "kind": "display",
+                "cell_id": cell_id,
+                "mime": mime,
+                "bytes": len(raw),
+            }
+            if len(raw) > DISPLAY_MAX_BYTES:
+                payload["truncated"] = True
+            else:
+                payload["data"] = base64.b64encode(raw).decode("ascii")
+            _emit_real(payload)
+            return True
+    return False
+
+
 def _run(cell_id, code):
     start = time.monotonic()
     _emit_real({"kind": "started", "cell_id": cell_id})
@@ -309,9 +431,25 @@ def _run(cell_id, code):
             last_expr = ast.Expression(tree.body.pop().value)
         if tree.body:
             exec(compile(tree, f"<cell:{cell_id}>", "exec"), NS)
+        last_value = None
         if last_expr is not None:
-            value = eval(compile(last_expr, f"<cell:{cell_id}>", "eval"), NS)
-            _emit_return(cell_id, value)
+            last_value = eval(compile(last_expr, f"<cell:{cell_id}>", "eval"), NS)
+
+        # Capture any matplotlib figures opened during this cell. If the
+        # last-expression value is a matplotlib Axes/Figure, the captured
+        # display represents it; suppress its return payload to avoid
+        # noisy "<Axes:...>" previews in the UI.
+        captured_figs = _capture_matplotlib_figures(cell_id)
+        suppress_return = captured_figs and _is_matplotlib_axes_or_figure(last_value)
+
+        # Other rich-display objects (PIL Image, custom classes with
+        # _repr_png_): emit a display alongside the normal return.
+        emitted_repr_display = False
+        if last_value is not None and not suppress_return:
+            emitted_repr_display = _emit_repr_image(cell_id, last_value)
+
+        _emit_return(cell_id, last_value, suppress=suppress_return)
+        _ = emitted_repr_display
     except KeyboardInterrupt:
         status = "aborted"
         _emit_real({

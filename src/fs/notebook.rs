@@ -180,6 +180,27 @@ pub struct CellEnvelope {
     pub result: Option<ResultValue>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introspection: Option<serde_json::Value>,
+    /// Rich displays emitted during cell execution (matplotlib figures,
+    /// rich-repr outputs, etc.). v0 stores PNG bytes inline as base64;
+    /// `values/<handle>` storage is a follow-up milestone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displays: Vec<Display>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Display {
+    pub mime: String,
+    /// Base64-encoded payload. `None` when `truncated` is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,6 +395,7 @@ mod tests {
                         handle: None,
                     }),
                     introspection: Some(serde_json::json!({"kind": "scalar", "value": 2})),
+                    displays: Vec::new(),
                 }),
             })
             .unwrap(),
