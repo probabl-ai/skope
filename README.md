@@ -21,7 +21,7 @@ v0, walking skeleton. macOS dev only.
 just build                              # cargo build
 just run -- version                     # run the CLI
 just run -- daemon --workspace . --debug
-# → open the URL printed under "daemon listening (HTTP/WS)"
+# → open http://127.0.0.1:8765/  (override with --http 127.0.0.1:N)
 just check                              # fmt-check + clippy + tests
 ```
 

@@ -41,8 +41,8 @@ struct DaemonArgs {
     session: Option<String>,
 
     /// Bind address for the local HTTP/WebSocket server. Defaults to
-    /// `127.0.0.1:0` (OS picks a free port).
-    #[arg(long, default_value = "127.0.0.1:0")]
+    /// `127.0.0.1:8765`. Use `127.0.0.1:0` for an OS-picked port.
+    #[arg(long, default_value = "127.0.0.1:8765")]
     http: std::net::SocketAddr,
 
     /// Explicit path to a Python interpreter. Defaults to `python3` (or
