@@ -62,6 +62,7 @@ impl EntryKind {
             EntryKind::FileRead { .. } => "file_read",
             EntryKind::Glob { .. } => "glob",
             EntryKind::Grep { .. } => "grep",
+            EntryKind::FileCreated { .. } => "file_created",
         }
     }
 }
@@ -199,6 +200,16 @@ pub enum EntryKind {
         matches: usize,
         #[serde(default, skip_serializing_if = "is_false")]
         truncated: bool,
+    },
+    /// Output of `file_create`: new file written into the workspace.
+    /// `snapshot_step` links to the pre-create snapshot under
+    /// `snapshots/<step>/`; revert deletes the file.
+    FileCreated {
+        path: String,
+        bytes_written: u64,
+        snapshot_step: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
     },
 }
 

@@ -267,6 +267,13 @@ main {
 .entry.file-grep .type {
   color: var(--accent);
 }
+.entry.file-created {
+  background: #f1f8f3;
+  border-color: #c4e7d0;
+}
+.entry.file-created .type {
+  color: var(--ok);
+}
 .file-summary {
   font-size: 13px;
   margin: 2px 0;

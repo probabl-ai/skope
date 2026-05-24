@@ -62,7 +62,9 @@ fn split_existing(path: &Path) -> (PathBuf, PathBuf) {
         match current.file_name() {
             Some(name) => {
                 let mut new_tail = PathBuf::from(name);
-                new_tail.push(&tail);
+                if !tail.as_os_str().is_empty() {
+                    new_tail.push(&tail);
+                }
                 tail = new_tail;
             }
             None => return (current, tail),

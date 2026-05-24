@@ -369,6 +369,30 @@ const renderGlob = (entry) => {
   return li;
 };
 
+const renderFileCreated = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-created";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("create", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const path = document.createElement("strong");
+  path.textContent = entry.path;
+  summary.appendChild(path);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent = ` · ${entry.bytes_written} bytes`;
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  if (entry.rationale) {
+    const r = document.createElement("div");
+    r.className = "perm-rationale";
+    r.textContent = entry.rationale;
+    li.appendChild(r);
+  }
+  return li;
+};
+
 const renderGrep = (entry) => {
   const li = document.createElement("li");
   li.className = "entry file-grep";
@@ -673,6 +697,12 @@ const renderEntry = (entry) => {
     }
     case "grep": {
       entriesEl.appendChild(renderGrep(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "file_created": {
+      entriesEl.appendChild(renderFileCreated(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

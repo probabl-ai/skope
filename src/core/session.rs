@@ -22,6 +22,7 @@ use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, Permission
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::KernelHandle;
 use crate::permissions::{Autonomy, Decision, Gate, GateOutcome, PermissionRequest, Prompter};
+use crate::snapshots::Snapshots;
 
 const BROADCAST_CAPACITY: usize = 1024;
 const LIVE_CAPACITY: usize = 1024;
@@ -108,6 +109,7 @@ struct Inner {
     gate: Gate,
     prompter: Arc<Prompter>,
     read_cache: Arc<ReadCache>,
+    snapshots: Arc<Snapshots>,
 }
 
 impl SessionHandle {
@@ -122,6 +124,7 @@ impl SessionHandle {
         let writer = NotebookWriter::for_session(&workspace, &session)?;
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
+        let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
@@ -140,6 +143,7 @@ impl SessionHandle {
                 gate,
                 prompter: Arc::new(Prompter::new()),
                 read_cache: Arc::new(ReadCache::new()),
+                snapshots,
             }),
         })
     }
@@ -150,6 +154,10 @@ impl SessionHandle {
 
     pub fn read_cache(&self) -> &Arc<ReadCache> {
         &self.inner.read_cache
+    }
+
+    pub fn snapshots(&self) -> &Arc<Snapshots> {
+        &self.inner.snapshots
     }
 
     pub fn gate(&self) -> &Gate {

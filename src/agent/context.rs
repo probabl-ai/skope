@@ -100,7 +100,10 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             EntryKind::AgentTurn { .. } => {
                 // Pure telemetry; not visible to the model.
             }
-            EntryKind::FileRead { .. } | EntryKind::Glob { .. } | EntryKind::Grep { .. } => {
+            EntryKind::FileRead { .. }
+            | EntryKind::Glob { .. }
+            | EntryKind::Grep { .. }
+            | EntryKind::FileCreated { .. } => {
                 // These tool calls store summary metadata on the notebook
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;

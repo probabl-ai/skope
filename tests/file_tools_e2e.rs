@@ -6,10 +6,14 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use skope::files::create;
 use skope::files::glob;
 use skope::files::grep;
 use skope::files::read;
 use skope::files::ReadCache;
+use skope::fs::session::{SessionId, WorkspacePaths};
+use skope::fs::state::bootstrap;
+use skope::snapshots::Snapshots;
 use ulid::Ulid;
 
 fn tmp_workspace() -> PathBuf {
@@ -79,4 +83,41 @@ fn out_of_workspace_paths_rejected_everywhere() {
     let cache = Arc::new(ReadCache::new());
     assert!(read::execute(&root, &cache, "../../etc/passwd", None).is_err());
     assert!(grep::execute(&root, "x", Some("../etc")).is_err());
+}
+
+#[test]
+fn file_create_writes_file_and_snapshot() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+
+    let r = create::execute(
+        &root,
+        &session,
+        &snap,
+        "experiments/baseline.py",
+        "print('hi')\n",
+    )
+    .unwrap();
+    assert_eq!(r.path_relative, "experiments/baseline.py");
+    assert_eq!(r.bytes_written, 12);
+    let content = std::fs::read_to_string(root.join("experiments/baseline.py")).unwrap();
+    assert_eq!(content, "print('hi')\n");
+    let manifest = snap.read_manifest(&r.snapshot_step).unwrap();
+    assert_eq!(manifest.path, "experiments/baseline.py");
+}
+
+#[test]
+fn file_create_rejects_outside_allow_list() {
+    let root = tmp_workspace();
+    let ws = WorkspacePaths::new(root.clone());
+    bootstrap(&ws).unwrap();
+    let session = SessionId::new_now().unwrap();
+    std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+    let snap = Snapshots::for_session(&ws, &session);
+    let err = create::execute(&root, &session, &snap, "data/secret.csv", "x").unwrap_err();
+    assert!(format!("{err:#}").contains("allow-list"));
 }

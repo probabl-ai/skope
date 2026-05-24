@@ -57,6 +57,10 @@ fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
             let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
             format!("grep::{pattern}::{path}")
         }
+        "file_create" => {
+            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
+            format!("file_create::{path}")
+        }
         other => format!("{other}::{input}"),
     }
 }

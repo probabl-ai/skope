@@ -8,6 +8,7 @@
 //! per-session `read_cache`, which `file_edit` consults later to enforce
 //! the read-before-edit rule.
 
+pub mod create;
 pub mod glob;
 pub mod grep;
 pub mod paths;
