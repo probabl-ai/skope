@@ -1,35 +1,13 @@
-//! End-to-end test for the daemon's HTTP/TCP surface: static asset serving
-//! and a WebSocket upgrade.
+//! HTTP/TCP surface: static asset serving + WebSocket upgrade.
 
-use std::env;
+mod common;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use common::{next_event, send_op, Daemon};
+use skope::transport::proto::{Event, Op};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_tungstenite::client_async;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::Message;
-use ulid::Ulid;
-
-use skope::core;
-use skope::fs::session::{SessionId, WorkspacePaths};
-use skope::fs::state::{acquire, bootstrap, LockFile};
-use skope::transport::proto::{Event, Op};
-
-fn tmp_workspace() -> WorkspacePaths {
-    let mut p: PathBuf = env::temp_dir();
-    p.push(format!("skope-tcp-{}", Ulid::new()));
-    std::fs::create_dir_all(&p).unwrap();
-    WorkspacePaths::new(p)
-}
-
-fn pick_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
 
 async fn http_get(addr: SocketAddr, target: &str) -> (u16, Vec<u8>) {
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -44,70 +22,36 @@ async fn http_get(addr: SocketAddr, target: &str) -> (u16, Vec<u8>) {
     let head = std::str::from_utf8(&buf[..head_end]).unwrap();
     let first = head.lines().next().unwrap();
     let status: u16 = first.split_whitespace().nth(1).unwrap().parse().unwrap();
-    let body = buf[head_end + 4..].to_vec();
-    (status, body)
+    (status, buf[head_end + 4..].to_vec())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_serves_http_and_websocket() {
-    let ws_paths = tmp_workspace();
-    bootstrap(&ws_paths).unwrap();
-    let session = SessionId::new_now().unwrap();
-    std::fs::create_dir_all(ws_paths.session_dir(&session)).unwrap();
-    let sock = acquire(&ws_paths, session.as_str()).unwrap();
+    let daemon = Daemon::spawn().await;
+    let addr = daemon.tcp_addr;
 
-    let port = pick_free_port();
-    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server_paths = ws_paths.clone();
-    let server_session = session.clone();
-    let server_sock = sock.clone();
-    let server = tokio::spawn(async move {
-        core::run(server_paths, server_session, server_sock, bind, async {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    // Static assets.
-    let (status, body) = http_get(bind, "/").await;
+    let (status, body) = http_get(addr, "/").await;
     assert_eq!(status, 200);
     assert!(body.starts_with(b"<!doctype html>"), "got {body:?}");
-    let (status, _body) = http_get(bind, "/app.js").await;
-    assert_eq!(status, 200);
-    let (status, _body) = http_get(bind, "/style.css").await;
-    assert_eq!(status, 200);
-    let (status, _body) = http_get(bind, "/missing").await;
-    assert_eq!(status, 404);
+    assert_eq!(http_get(addr, "/app.js").await.0, 200);
+    assert_eq!(http_get(addr, "/style.css").await.0, 200);
+    assert_eq!(http_get(addr, "/missing").await.0, 404);
 
-    // WebSocket upgrade on /ws and a round-trip op.
-    let stream = TcpStream::connect(bind).await.unwrap();
-    let request = format!("ws://{bind}/ws").into_client_request().unwrap();
-    let (mut ws, _resp) = client_async(request, stream).await.unwrap();
-    ws.send(Message::Text(
-        serde_json::to_string(&Op::Hello {
+    let mut ws = daemon.ws_tcp().await;
+    send_op(
+        &mut ws,
+        &Op::Hello {
             client: Some("tcp-test".into()),
-        })
-        .unwrap(),
-    ))
-    .await
-    .unwrap();
-    let frame = ws.next().await.unwrap().unwrap();
-    let text = match frame {
-        Message::Text(t) => t,
-        other => panic!("unexpected: {other:?}"),
-    };
-    let ev: Event = serde_json::from_str(&text).unwrap();
-    match ev {
-        Event::Welcome { session_id, .. } => assert_eq!(session_id, session.to_string()),
+        },
+    )
+    .await;
+    match next_event(&mut ws).await {
+        Event::Welcome { session_id, .. } => {
+            assert_eq!(session_id, daemon.session.to_string());
+        }
         other => panic!("expected Welcome, got {other:?}"),
     }
 
     drop(ws);
-    let _ = tx.send(());
-    server.await.unwrap();
-    LockFile::remove(&ws_paths).unwrap();
+    daemon.shutdown().await;
 }

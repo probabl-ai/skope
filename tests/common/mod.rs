@@ -1,0 +1,132 @@
+//! Shared test harness for integration tests.
+//!
+//! `Daemon::spawn` boots a real daemon on a temp workspace with a free TCP
+//! port; `ws_uds`/`ws_tcp` open WebSocket clients on either transport.
+//! `shutdown` returns once the server task has cleanly stopped.
+
+use std::env;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures_util::SinkExt;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::client_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::WebSocketStream;
+use ulid::Ulid;
+
+use skope::core;
+use skope::fs::session::{SessionId, WorkspacePaths};
+use skope::fs::state::{acquire, bootstrap, LockFile};
+use skope::transport::proto::Op;
+
+#[allow(dead_code)] // each integration test only uses a subset of fields.
+pub struct Daemon {
+    pub paths: WorkspacePaths,
+    pub session: SessionId,
+    pub sock: PathBuf,
+    pub tcp_addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<JoinHandle<()>>,
+}
+
+#[allow(dead_code)] // each integration test only uses a subset of methods.
+impl Daemon {
+    pub async fn spawn() -> Self {
+        let paths = tmp_workspace();
+        bootstrap(&paths).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(paths.session_dir(&session)).unwrap();
+        let sock = acquire(&paths, session.as_str()).unwrap();
+
+        let port = pick_free_port();
+        let tcp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let (tx, rx) = oneshot::channel::<()>();
+        let server_paths = paths.clone();
+        let server_session = session.clone();
+        let server_sock = sock.clone();
+        let join = tokio::spawn(async move {
+            core::run(server_paths, server_session, server_sock, tcp_addr, async {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+        });
+        // Wait briefly for the listeners to bind.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        Self {
+            paths,
+            session,
+            sock,
+            tcp_addr,
+            shutdown_tx: Some(tx),
+            join: Some(join),
+        }
+    }
+
+    pub async fn ws_uds(&self) -> WebSocketStream<UnixStream> {
+        let stream = UnixStream::connect(&self.sock).await.unwrap();
+        let request = "ws://localhost/".into_client_request().unwrap();
+        let (ws, _) = client_async(request, stream).await.unwrap();
+        ws
+    }
+
+    pub async fn ws_tcp(&self) -> WebSocketStream<TcpStream> {
+        let stream = TcpStream::connect(self.tcp_addr).await.unwrap();
+        let request = format!("ws://{}/ws", self.tcp_addr)
+            .into_client_request()
+            .unwrap();
+        let (ws, _) = client_async(request, stream).await.unwrap();
+        ws
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            j.await.unwrap();
+        }
+        LockFile::remove(&self.paths).ok();
+    }
+}
+
+pub async fn send_op<S>(ws: &mut WebSocketStream<S>, op: &Op)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let s = serde_json::to_string(op).unwrap();
+    ws.send(Message::Text(s)).await.unwrap();
+}
+
+pub async fn next_event<S>(ws: &mut WebSocketStream<S>) -> skope::transport::proto::Event
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        let msg = ws.next().await.expect("stream closed").expect("ws frame");
+        if let Message::Text(text) = msg {
+            return serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad event {text}: {e}"));
+        }
+    }
+}
+
+fn tmp_workspace() -> WorkspacePaths {
+    let mut p: PathBuf = env::temp_dir();
+    p.push(format!("skope-it-{}", Ulid::new()));
+    std::fs::create_dir_all(&p).unwrap();
+    WorkspacePaths::new(p)
+}
+
+fn pick_free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
