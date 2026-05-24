@@ -31,9 +31,38 @@ pub struct SessionHandle {
 
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
-    CellStdout { cell_id: String, chunk: String },
-    CellStderr { cell_id: String, chunk: String },
-    AgentToken { delta: String },
+    CellStdout {
+        cell_id: String,
+        chunk: String,
+    },
+    CellStderr {
+        cell_id: String,
+        chunk: String,
+    },
+    AgentToken {
+        delta: String,
+    },
+    /// Debug payload emitted before each provider call (including retries).
+    AgentProviderRequest {
+        turn: u32,
+        attempt: u32,
+        model: String,
+        system: String,
+        messages: serde_json::Value,
+        tools: serde_json::Value,
+    },
+    /// Debug payload emitted after each provider call completes.
+    AgentProviderResponse {
+        turn: u32,
+        attempt: u32,
+        duration_ms: u64,
+        text: String,
+        tool_uses: serde_json::Value,
+        input_tokens: Option<u32>,
+        output_tokens: Option<u32>,
+        stop_reason: Option<String>,
+        error: Option<String>,
+    },
 }
 
 struct Inner {

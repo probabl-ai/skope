@@ -11,6 +11,12 @@ const cancelBtn = document.getElementById("cancel");
 const composer = document.getElementById("composer");
 const modeButtons = document.querySelectorAll("button.mode");
 const hintEl = document.getElementById("hint");
+const debugToggleBtn = document.getElementById("debug-toggle");
+const debugDrawer = document.getElementById("debug-drawer");
+const debugListEl = document.getElementById("debug-list");
+const debugCountEl = document.getElementById("debug-count");
+const debugClearBtn = document.getElementById("debug-clear");
+const debugCloseBtn = document.getElementById("debug-close");
 
 let socket = null;
 let count = 0;
@@ -18,6 +24,35 @@ let activeCellId = null;
 let agentRunning = false;
 let activeAgentText = null; // The DOM <pre> we're appending tokens into.
 let mode = "ask"; // "ask" or "code"
+
+// Debug-drawer state. Pair key = `${turn}:${attempt}`. Each pair holds the
+// pending request and (when it arrives) the response.
+const debugPairs = new Map();
+let debugCallCount = 0;
+
+const setDebugOpen = (open) => {
+  document.body.classList.toggle("debug-open", open);
+  debugDrawer.hidden = !open;
+  debugToggleBtn.classList.toggle("active", open);
+  try {
+    localStorage.setItem("skope.debug.open", open ? "1" : "0");
+  } catch (_) {}
+};
+
+debugToggleBtn.addEventListener("click", () => {
+  setDebugOpen(debugDrawer.hidden);
+});
+debugCloseBtn.addEventListener("click", () => setDebugOpen(false));
+debugClearBtn.addEventListener("click", () => {
+  debugPairs.clear();
+  debugCallCount = 0;
+  debugListEl.replaceChildren();
+  debugCountEl.textContent = "0 calls";
+});
+
+try {
+  if (localStorage.getItem("skope.debug.open") === "1") setDebugOpen(true);
+} catch (_) {}
 
 // --- mode toggle --------------------------------------------------------
 
@@ -389,6 +424,128 @@ const renderEntry = (entry) => {
   }
 };
 
+// --- debug drawer rendering --------------------------------------------
+
+const debugPairKey = (turn, attempt) => `${turn}:${attempt}`;
+
+const renderDebugPair = (key) => {
+  const pair = debugPairs.get(key);
+  if (!pair) return null;
+  let card = document.getElementById(`debug-${key}`);
+  const fresh = !card;
+  if (fresh) {
+    card = document.createElement("div");
+    card.id = `debug-${key}`;
+    card.className = "debug-pair pending";
+  }
+
+  const req = pair.request;
+  const resp = pair.response;
+  const status = resp
+    ? resp.error
+      ? "error"
+      : "done"
+    : "pending";
+  card.className = `debug-pair ${status}`;
+
+  card.replaceChildren();
+
+  const head = document.createElement("div");
+  head.className = "debug-pair-head";
+  if (req) {
+    const turn = document.createElement("span");
+    turn.className = "turn";
+    turn.textContent = `turn ${req.turn}`;
+    head.appendChild(turn);
+    if (req.attempt > 1) {
+      const att = document.createElement("span");
+      att.className = "attempt";
+      att.textContent = `attempt ${req.attempt}`;
+      head.appendChild(att);
+    }
+    const model = document.createElement("span");
+    model.textContent = req.model;
+    head.appendChild(model);
+  }
+  if (resp) {
+    const dur = document.createElement("span");
+    dur.textContent = `${resp.duration_ms}ms`;
+    head.appendChild(dur);
+    if (resp.input_tokens != null) {
+      const tok = document.createElement("span");
+      tok.textContent = `in ${resp.input_tokens}`;
+      head.appendChild(tok);
+    }
+    if (resp.output_tokens != null) {
+      const tok = document.createElement("span");
+      tok.textContent = `out ${resp.output_tokens}`;
+      head.appendChild(tok);
+    }
+    if (resp.stop_reason) {
+      const stop = document.createElement("span");
+      stop.className = "stop";
+      stop.textContent = resp.stop_reason;
+      head.appendChild(stop);
+    }
+    if (resp.error) {
+      const err = document.createElement("span");
+      err.style.color = "var(--err)";
+      err.textContent = "error";
+      head.appendChild(err);
+    }
+  }
+  card.appendChild(head);
+
+  if (req) {
+    appendDetails(card, "system", req.system);
+    appendDetails(card, `messages (${(req.messages || []).length})`, JSON.stringify(req.messages, null, 2));
+    appendDetails(card, `tools (${(req.tools || []).length})`, JSON.stringify(req.tools, null, 2));
+  }
+  if (resp) {
+    if (resp.text) appendDetails(card, "response text", resp.text, true);
+    if (resp.tool_uses && resp.tool_uses.length) {
+      appendDetails(card, `tool_uses (${resp.tool_uses.length})`, JSON.stringify(resp.tool_uses, null, 2), true);
+    }
+    if (resp.error) {
+      appendDetails(card, "error", resp.error, true);
+    }
+  }
+
+  if (fresh) {
+    debugListEl.appendChild(card);
+    debugCallCount++;
+    debugCountEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
+    debugListEl.scrollTop = debugListEl.scrollHeight;
+  }
+  return card;
+};
+
+const appendDetails = (parent, summaryText, body, openByDefault = false) => {
+  const det = document.createElement("details");
+  if (openByDefault) det.open = true;
+  const sum = document.createElement("summary");
+  sum.textContent = summaryText;
+  det.appendChild(sum);
+  const pre = document.createElement("pre");
+  pre.textContent = body || "";
+  det.appendChild(pre);
+  parent.appendChild(det);
+};
+
+const handleDebugRequest = (ev) => {
+  const key = debugPairKey(ev.turn, ev.attempt);
+  debugPairs.set(key, { request: ev, response: null });
+  renderDebugPair(key);
+};
+
+const handleDebugResponse = (ev) => {
+  const key = debugPairKey(ev.turn, ev.attempt);
+  const existing = debugPairs.get(key) || { request: null, response: null };
+  existing.response = ev;
+  debugPairs.set(key, existing);
+  renderDebugPair(key);
+};
+
 // --- event dispatch -----------------------------------------------------
 
 const handleEvent = (ev) => {
@@ -407,6 +564,12 @@ const handleEvent = (ev) => {
       break;
     case "agent_token":
       appendAgentToken(ev.delta);
+      break;
+    case "agent_provider_request":
+      handleDebugRequest(ev);
+      break;
+    case "agent_provider_response":
+      handleDebugResponse(ev);
       break;
     case "subscribed":
       break;

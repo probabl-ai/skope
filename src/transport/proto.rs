@@ -81,6 +81,8 @@ impl Event {
             Event::CellStdout { .. } => "cell_stdout",
             Event::CellStderr { .. } => "cell_stderr",
             Event::AgentToken { .. } => "agent_token",
+            Event::AgentProviderRequest { .. } => "agent_provider_request",
+            Event::AgentProviderResponse { .. } => "agent_provider_response",
         }
     }
 }
@@ -130,6 +132,31 @@ pub enum Event {
     /// `agent_text` entry carries the joined text.
     AgentToken {
         delta: String,
+    },
+    /// Debug: the full provider request about to be sent. Not persisted.
+    AgentProviderRequest {
+        turn: u32,
+        attempt: u32,
+        model: String,
+        system: String,
+        messages: serde_json::Value,
+        tools: serde_json::Value,
+    },
+    /// Debug: the provider's response (joined text + tool uses + usage).
+    AgentProviderResponse {
+        turn: u32,
+        attempt: u32,
+        duration_ms: u64,
+        text: String,
+        tool_uses: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
 }
 

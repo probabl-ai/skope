@@ -65,6 +65,24 @@ where
                         let ev = Event::AgentToken { delta };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::AgentProviderRequest {
+                        turn, attempt, model, system, messages, tools,
+                    }) => {
+                        let ev = Event::AgentProviderRequest {
+                            turn, attempt, model, system, messages, tools,
+                        };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::AgentProviderResponse {
+                        turn, attempt, duration_ms, text, tool_uses,
+                        input_tokens, output_tokens, stop_reason, error,
+                    }) => {
+                        let ev = Event::AgentProviderResponse {
+                            turn, attempt, duration_ms, text, tool_uses,
+                            input_tokens, output_tokens, stop_reason, error,
+                        };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
                     }

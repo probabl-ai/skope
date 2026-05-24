@@ -250,3 +250,103 @@ button#cancel {
   color: var(--muted);
   font-size: 11px;
 }
+
+.header-btn {
+  background: #fff;
+  color: var(--fg);
+  border: 1px solid var(--line);
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 3px;
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.header-btn:hover { background: #f4f4f4; }
+.header-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+
+.muted { color: var(--muted); font-size: 11px; }
+
+/* Debug drawer (right side) */
+body.debug-open { }
+body.debug-open main { padding-right: 14px; }
+
+#debug-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 460px;
+  max-width: 50vw;
+  background: #fff;
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  z-index: 10;
+  box-shadow: -2px 0 8px rgba(0, 0, 0, 0.04);
+}
+
+.drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+.drawer-head strong { font-weight: 600; }
+.drawer-head #debug-count { margin-left: auto; }
+
+#debug-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.debug-pair {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #fafafa;
+  padding: 6px 8px;
+}
+
+.debug-pair.error { border-color: var(--err); }
+.debug-pair.pending { border-color: var(--warn); }
+
+.debug-pair-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.debug-pair-head .turn { font-weight: 600; color: var(--fg); }
+.debug-pair-head .attempt { color: var(--warn); }
+.debug-pair-head .stop { font-style: italic; }
+
+.debug-pair details {
+  margin-top: 4px;
+}
+.debug-pair details summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--muted);
+  padding: 2px 0;
+}
+.debug-pair pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--code-bg);
+  padding: 6px 8px;
+  border-radius: 3px;
+  max-height: 320px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+body.debug-open #debug-drawer { display: flex; }

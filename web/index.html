@@ -12,11 +12,22 @@
       <span id="session">—</span>
       <span id="status" class="status disconnected">disconnected</span>
       <span id="count">0 entries</span>
+      <button type="button" id="debug-toggle" class="header-btn" title="Show provider request/response debug">debug</button>
     </header>
 
     <main>
       <ul id="entries"></ul>
     </main>
+
+    <aside id="debug-drawer" hidden>
+      <div class="drawer-head">
+        <strong>provider debug</strong>
+        <span id="debug-count" class="muted">0 calls</span>
+        <button type="button" id="debug-clear" class="header-btn">clear</button>
+        <button type="button" id="debug-close" class="header-btn">×</button>
+      </div>
+      <div id="debug-list"></div>
+    </aside>
 
     <footer>
       <form id="composer">

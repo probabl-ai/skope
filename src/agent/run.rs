@@ -29,6 +29,31 @@ const MAX_ITERATIONS: u32 = 16;
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
 
+fn observe_capture(
+    ev: &ProviderEvent,
+    text: &mut String,
+    tools: &mut Vec<serde_json::Value>,
+    input_tokens: &mut Option<u32>,
+    output_tokens: &mut Option<u32>,
+    stop_reason: &mut Option<String>,
+) {
+    match ev {
+        ProviderEvent::TextDelta { delta } => text.push_str(delta),
+        ProviderEvent::ToolUse { id, name, input } => {
+            tools.push(serde_json::json!({"id": id, "name": name, "input": input}));
+        }
+        ProviderEvent::Done {
+            stop_reason: sr,
+            input_tokens: it,
+            output_tokens: ot,
+        } => {
+            *input_tokens = *it;
+            *output_tokens = *ot;
+            *stop_reason = Some(sr.clone());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AgentConfig {
     pub provider: Arc<dyn Provider>,
@@ -102,6 +127,8 @@ async fn run_agent_inner(
         let tools_cloned = tools.clone();
         let messages_for_call = messages.clone();
         let cancel_call = cancel.clone();
+        let debug_state = state.clone();
+        let turn_index = iterations;
 
         let call_task = tokio::spawn(async move {
             stream_with_retry(
@@ -111,6 +138,8 @@ async fn run_agent_inner(
                 tools_cloned,
                 tx,
                 cancel_call,
+                debug_state,
+                turn_index,
             )
             .await
         });
@@ -273,6 +302,11 @@ async fn run_agent_inner(
 
 /// Stream a single provider turn with exponential-backoff retries on
 /// transient errors. Permanent errors and cancellation propagate.
+///
+/// Emits debug `LiveEvent::AgentProviderRequest` before each attempt and
+/// `LiveEvent::AgentProviderResponse` after each completes (success or
+/// failure). One pair per attempt.
+#[allow(clippy::too_many_arguments)]
 async fn stream_with_retry(
     provider: Arc<dyn Provider>,
     system: &'static str,
@@ -280,12 +314,28 @@ async fn stream_with_retry(
     tools: Vec<crate::agent::provider::ToolSpec>,
     out: mpsc::Sender<ProviderEvent>,
     cancel: Arc<tokio::sync::Notify>,
+    debug_state: crate::core::SessionHandle,
+    turn: u32,
 ) -> Result<(), ProviderError> {
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
 
-        let (forward_tx, mut forward_rx) = mpsc::channel::<ProviderEvent>(64);
+        // Emit the debug "request" event for this attempt.
+        let messages_json = serde_json::to_value(&messages).unwrap_or(serde_json::json!([]));
+        let tools_json = serde_json::to_value(&tools).unwrap_or(serde_json::json!([]));
+        debug_state.emit_live(LiveEvent::AgentProviderRequest {
+            turn,
+            attempt,
+            model: provider.model().to_string(),
+            system: system.to_string(),
+            messages: messages_json,
+            tools: tools_json,
+        });
+        let attempt_started = std::time::Instant::now();
+
+        // Per-attempt accumulators for the response debug event.
+        let (capture_tx, mut capture_rx) = mpsc::channel::<ProviderEvent>(64);
         let stream_messages = messages.clone();
         let stream_tools = tools.clone();
         let cancel_inner = cancel.clone();
@@ -294,31 +344,68 @@ async fn stream_with_retry(
             tokio::select! {
                 biased;
                 _ = cancel_inner.notified() => Err(ProviderError::Cancelled),
-                r = provider_inner.stream(system, stream_messages, stream_tools, forward_tx) => r,
+                r = provider_inner.stream(system, stream_messages, stream_tools, capture_tx) => r,
             }
         });
 
-        // Forward events while the stream task runs; loop terminates when
-        // the task does and we hand back its Result. Transient errors with
-        // remaining attempts trigger a retry by continuing the outer loop.
+        let mut attempt_text = String::new();
+        let mut attempt_tools: Vec<serde_json::Value> = Vec::new();
+        let mut attempt_input: Option<u32> = None;
+        let mut attempt_output: Option<u32> = None;
+        let mut attempt_stop: Option<String> = None;
+        let mut caller_dropped = false;
+
+        // Drive the stream task and tee events to both the caller and the
+        // per-attempt capture, accumulating debug context as we go.
         let outcome: Result<(), ProviderError> = loop {
             tokio::select! {
                 biased;
                 joined = &mut stream_task => {
+                    // Drain any remaining capture events before exiting.
+                    while let Ok(ev) = capture_rx.try_recv() {
+                        observe_capture(
+                            &ev, &mut attempt_text, &mut attempt_tools,
+                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
+                        );
+                        if !caller_dropped && out.send(ev).await.is_err() {
+                            caller_dropped = true;
+                        }
+                    }
                     break match joined {
                         Ok(r) => r,
                         Err(join_err) => Err(ProviderError::Permanent(format!("task: {join_err}"))),
                     };
                 }
-                ev = forward_rx.recv() => {
+                ev = capture_rx.recv() => {
                     if let Some(ev) = ev {
-                        if out.send(ev).await.is_err() {
-                            return Err(ProviderError::Cancelled);
+                        observe_capture(
+                            &ev, &mut attempt_text, &mut attempt_tools,
+                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
+                        );
+                        if !caller_dropped && out.send(ev).await.is_err() {
+                            caller_dropped = true;
                         }
                     }
                 }
             }
         };
+
+        let duration_ms = attempt_started.elapsed().as_millis() as u64;
+        let error_text = match &outcome {
+            Ok(()) => None,
+            Err(e) => Some(format!("{e}")),
+        };
+        debug_state.emit_live(LiveEvent::AgentProviderResponse {
+            turn,
+            attempt,
+            duration_ms,
+            text: attempt_text,
+            tool_uses: serde_json::Value::Array(attempt_tools),
+            input_tokens: attempt_input,
+            output_tokens: attempt_output,
+            stop_reason: attempt_stop,
+            error: error_text,
+        });
 
         match outcome {
             Ok(()) => return Ok(()),
