@@ -1,0 +1,462 @@
+//! Render notebook entries as XML for LLM context.
+//!
+//! The renderer is a pure, streaming transformation: it walks an `Entry`
+//! iterator and yields one XML block per entry. Callers can concatenate
+//! (whole-notebook render) or feed the chunks into a budget-aware buffer.
+//!
+//! Tag shape follows `design/02-notebook-format.md`.
+
+use std::fmt::Write;
+
+use crate::fs::notebook::{
+    ApprovalDecision, CellEnvelope, CellStatus, Entry, EntryKind, PlanStep, ReturnValue,
+};
+
+/// Render one entry as an XML block (with a trailing newline).
+pub fn render_entry(entry: &Entry) -> String {
+    let mut out = String::new();
+    write_entry(&mut out, entry);
+    out
+}
+
+/// Streaming renderer: yields one XML block per entry.
+pub fn render_stream<'a, I>(entries: I) -> impl Iterator<Item = String> + 'a
+where
+    I: IntoIterator<Item = &'a Entry>,
+    I::IntoIter: 'a,
+{
+    entries.into_iter().map(render_entry)
+}
+
+/// Convenience: concatenate every entry's rendered block.
+pub fn render_all<'a, I>(entries: I) -> String
+where
+    I: IntoIterator<Item = &'a Entry>,
+{
+    let mut out = String::new();
+    for entry in entries {
+        write_entry(&mut out, entry);
+    }
+    out
+}
+
+fn write_entry(out: &mut String, entry: &Entry) {
+    match &entry.kind {
+        EntryKind::UserIntent { text } => {
+            let _ = writeln!(out, "<user_intent id=\"{}\">", escape_attr(&entry.id));
+            out.push_str(&escape_text(text));
+            out.push('\n');
+            out.push_str("</user_intent>\n");
+        }
+        EntryKind::PlanProposed { steps } => {
+            let _ = writeln!(
+                out,
+                "<plan id=\"{}\" status=\"proposed\">",
+                escape_attr(&entry.id)
+            );
+            for step in steps {
+                write_plan_step(out, step);
+            }
+            out.push_str("</plan>\n");
+        }
+        EntryKind::PlanApproved { plan_id } => {
+            let _ = writeln!(
+                out,
+                "<plan_approved id=\"{}\" plan_id=\"{}\"/>",
+                escape_attr(&entry.id),
+                escape_attr(plan_id)
+            );
+        }
+        EntryKind::AgentText { text } => {
+            let _ = writeln!(out, "<agent_text id=\"{}\">", escape_attr(&entry.id));
+            out.push_str(&escape_text(text));
+            out.push('\n');
+            out.push_str("</agent_text>\n");
+        }
+        EntryKind::AgentReasoning { text } => {
+            let _ = writeln!(out, "<agent_reasoning id=\"{}\">", escape_attr(&entry.id));
+            out.push_str(&escape_text(text));
+            out.push('\n');
+            out.push_str("</agent_reasoning>\n");
+        }
+        EntryKind::CellStarted {
+            cell_id,
+            language,
+            code,
+        } => {
+            let _ = writeln!(
+                out,
+                "<cell id=\"{}\" language=\"{}\" status=\"started\">",
+                escape_attr(cell_id),
+                escape_attr(language)
+            );
+            out.push_str("  <code>");
+            out.push_str(&escape_text(code));
+            out.push_str("</code>\n");
+            out.push_str("</cell>\n");
+        }
+        EntryKind::CellExec {
+            cell_id,
+            language,
+            code,
+            envelope,
+        } => {
+            write_cell_exec(out, cell_id, language, code, envelope);
+        }
+        EntryKind::CellAborted { cell_id, reason } => {
+            let _ = writeln!(
+                out,
+                "<cell id=\"{}\" status=\"aborted\">",
+                escape_attr(cell_id)
+            );
+            out.push_str("  <reason>");
+            out.push_str(&escape_text(reason));
+            out.push_str("</reason>\n");
+            out.push_str("</cell>\n");
+        }
+        EntryKind::FileAuthored {
+            path,
+            diff,
+            rationale,
+        } => {
+            let _ = writeln!(
+                out,
+                "<file_authored id=\"{}\" path=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(path)
+            );
+            if let Some(r) = rationale {
+                out.push_str("  <rationale>");
+                out.push_str(&escape_text(r));
+                out.push_str("</rationale>\n");
+            }
+            out.push_str("  <diff>\n");
+            out.push_str(&escape_text(diff));
+            if !diff.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("  </diff>\n");
+            out.push_str("</file_authored>\n");
+        }
+        EntryKind::SkillLoaded { name } => {
+            let _ = writeln!(out, "<skill_loaded name=\"{}\"/>", escape_attr(name));
+        }
+        EntryKind::Approval {
+            permission,
+            pattern,
+            decision,
+        } => {
+            let _ = writeln!(
+                out,
+                "<approval id=\"{}\" permission=\"{}\" pattern=\"{}\" decision=\"{}\"/>",
+                escape_attr(&entry.id),
+                escape_attr(permission),
+                escape_attr(pattern),
+                approval_label(*decision)
+            );
+        }
+        EntryKind::DoomLoop { tool, repeats } => {
+            let _ = writeln!(
+                out,
+                "<doom_loop tool=\"{}\" repeats=\"{}\"/>",
+                escape_attr(tool),
+                repeats
+            );
+        }
+        EntryKind::ToolCall { tool, args, result } => {
+            let _ = writeln!(
+                out,
+                "<tool_call id=\"{}\" tool=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(tool)
+            );
+            out.push_str("  <args>");
+            out.push_str(&escape_text(&args.to_string()));
+            out.push_str("</args>\n");
+            if let Some(r) = result {
+                out.push_str("  <result>");
+                out.push_str(&escape_text(&r.to_string()));
+                out.push_str("</result>\n");
+            }
+            out.push_str("</tool_call>\n");
+        }
+        EntryKind::Error { message, source } => {
+            let src = source.as_deref().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "<error id=\"{}\" source=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(src)
+            );
+            out.push_str(&escape_text(message));
+            out.push('\n');
+            out.push_str("</error>\n");
+        }
+    }
+}
+
+fn write_plan_step(out: &mut String, step: &PlanStep) {
+    match step {
+        PlanStep::Cell { code } => {
+            out.push_str("  <step kind=\"cell\">");
+            out.push_str(&escape_text(code));
+            out.push_str("</step>\n");
+        }
+        PlanStep::FileAuthor { path, rationale } => {
+            out.push_str("  <step kind=\"file_author\" path=\"");
+            out.push_str(&escape_attr(path));
+            out.push_str("\">");
+            if let Some(r) = rationale {
+                out.push_str(&escape_text(r));
+            }
+            out.push_str("</step>\n");
+        }
+        PlanStep::ToolCall { tool, args } => {
+            out.push_str("  <step kind=\"tool_call\" tool=\"");
+            out.push_str(&escape_attr(tool));
+            out.push_str("\">");
+            out.push_str(&escape_text(&args.to_string()));
+            out.push_str("</step>\n");
+        }
+        PlanStep::Note { text } => {
+            out.push_str("  <step kind=\"note\">");
+            out.push_str(&escape_text(text));
+            out.push_str("</step>\n");
+        }
+    }
+}
+
+fn write_cell_exec(
+    out: &mut String,
+    cell_id: &str,
+    language: &str,
+    code: &str,
+    envelope: &CellEnvelope,
+) {
+    let mut header = format!(
+        "<cell id=\"{}\" language=\"{}\" status=\"{}\"",
+        escape_attr(cell_id),
+        escape_attr(language),
+        cell_status_label(envelope.status)
+    );
+    if let Some(ms) = envelope.duration_ms {
+        let _ = write!(header, " duration_ms=\"{ms}\"");
+    }
+    header.push_str(">\n");
+    out.push_str(&header);
+
+    out.push_str("  <code>");
+    out.push_str(&escape_text(code));
+    out.push_str("</code>\n");
+
+    if !envelope.stdout.is_empty() {
+        out.push_str("  <stdout>");
+        out.push_str(&escape_text(&envelope.stdout));
+        out.push_str("</stdout>\n");
+    }
+    if !envelope.stderr.is_empty() {
+        out.push_str("  <stderr>");
+        out.push_str(&escape_text(&envelope.stderr));
+        out.push_str("</stderr>\n");
+    }
+    if let Some(r) = &envelope.r#return {
+        write_return(out, r);
+    }
+
+    out.push_str("</cell>\n");
+}
+
+fn write_return(out: &mut String, r: &ReturnValue) {
+    let mut header = format!("  <return type=\"{}\"", escape_attr(&r.ty));
+    if let Some(shape) = &r.shape {
+        let parts: Vec<String> = shape.iter().map(|n| n.to_string()).collect();
+        let _ = write!(header, " shape=\"[{}]\"", parts.join(","));
+    }
+    if let Some(h) = &r.handle {
+        let _ = write!(header, " handle=\"{}\"", escape_attr(h));
+    }
+    header.push('>');
+    out.push_str(&header);
+    if let Some(p) = &r.preview {
+        out.push_str(&escape_text(p));
+    }
+    out.push_str("</return>\n");
+}
+
+fn cell_status_label(s: CellStatus) -> &'static str {
+    match s {
+        CellStatus::Ok => "ok",
+        CellStatus::Error => "error",
+        CellStatus::Aborted => "aborted",
+    }
+}
+
+fn approval_label(d: ApprovalDecision) -> &'static str {
+    match d {
+        ApprovalDecision::Allow => "allow",
+        ApprovalDecision::AllowAlways => "allow_always",
+        ApprovalDecision::Deny => "deny",
+        ApprovalDecision::DenyAlways => "deny_always",
+    }
+}
+
+fn escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::notebook::{Entry, EntryKind, PlanStep, ReturnValue};
+
+    fn entry(kind: EntryKind) -> Entry {
+        Entry {
+            id: "01TEST".into(),
+            ts: "2026-05-24T14:30:12Z".into(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn renders_user_intent() {
+        let e = entry(EntryKind::UserIntent {
+            text: "hello <world>".into(),
+        });
+        let xml = render_entry(&e);
+        assert_eq!(
+            xml,
+            "<user_intent id=\"01TEST\">\nhello &lt;world&gt;\n</user_intent>\n"
+        );
+    }
+
+    #[test]
+    fn renders_plan_with_steps() {
+        let e = entry(EntryKind::PlanProposed {
+            steps: vec![
+                PlanStep::Cell {
+                    code: "df.shape".into(),
+                },
+                PlanStep::FileAuthor {
+                    path: "src/x.py".into(),
+                    rationale: Some("codify".into()),
+                },
+            ],
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<plan id=\"01TEST\" status=\"proposed\">"));
+        assert!(xml.contains("<step kind=\"cell\">df.shape</step>"));
+        assert!(xml.contains("<step kind=\"file_author\" path=\"src/x.py\">codify</step>"));
+        assert!(xml.ends_with("</plan>\n"));
+    }
+
+    #[test]
+    fn renders_cell_exec_with_envelope() {
+        let e = entry(EntryKind::CellExec {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "1+1".into(),
+            envelope: CellEnvelope {
+                status: CellStatus::Ok,
+                stdout: "2\n".into(),
+                stderr: String::new(),
+                r#return: Some(ReturnValue {
+                    ty: "int".into(),
+                    preview: Some("2".into()),
+                    handle: None,
+                    shape: None,
+                }),
+                duration_ms: Some(7),
+            },
+        });
+        let xml = render_entry(&e);
+        assert!(
+            xml.contains("<cell id=\"c1\" language=\"python\" status=\"ok\" duration_ms=\"7\">")
+        );
+        assert!(xml.contains("<code>1+1</code>"));
+        assert!(xml.contains("<stdout>2\n</stdout>"));
+        assert!(xml.contains("<return type=\"int\">2</return>"));
+    }
+
+    #[test]
+    fn renders_return_with_shape_and_handle() {
+        let e = entry(EntryKind::CellExec {
+            cell_id: "c2".into(),
+            language: "python".into(),
+            code: "df".into(),
+            envelope: CellEnvelope {
+                status: CellStatus::Ok,
+                stdout: String::new(),
+                stderr: String::new(),
+                r#return: Some(ReturnValue {
+                    ty: "pandas.DataFrame".into(),
+                    preview: Some("(rows...)".into()),
+                    handle: Some("v-9f1".into()),
+                    shape: Some(vec![10000, 12]),
+                }),
+                duration_ms: None,
+            },
+        });
+        let xml = render_entry(&e);
+        assert!(
+            xml.contains(
+                "<return type=\"pandas.DataFrame\" shape=\"[10000,12]\" handle=\"v-9f1\">"
+            ),
+            "got {xml}"
+        );
+    }
+
+    #[test]
+    fn renders_skill_loaded_self_closing() {
+        let e = entry(EntryKind::SkillLoaded {
+            name: "audit-data".into(),
+        });
+        let xml = render_entry(&e);
+        assert_eq!(xml, "<skill_loaded name=\"audit-data\"/>\n");
+    }
+
+    #[test]
+    fn streaming_api_yields_one_block_per_entry() {
+        let entries = [
+            entry(EntryKind::UserIntent { text: "a".into() }),
+            entry(EntryKind::AgentText { text: "b".into() }),
+            entry(EntryKind::SkillLoaded { name: "s".into() }),
+        ];
+        let blocks: Vec<String> = render_stream(entries.iter()).collect();
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].starts_with("<user_intent"));
+        assert!(blocks[1].starts_with("<agent_text"));
+        assert!(blocks[2].starts_with("<skill_loaded"));
+    }
+
+    #[test]
+    fn render_all_concatenates() {
+        let entries = [
+            entry(EntryKind::UserIntent { text: "a".into() }),
+            entry(EntryKind::AgentText { text: "b".into() }),
+        ];
+        let full = render_all(entries.iter());
+        let stream: String = render_stream(entries.iter()).collect();
+        assert_eq!(full, stream);
+    }
+
+    #[test]
+    fn escapes_special_chars_in_attrs() {
+        let e = entry(EntryKind::FileAuthored {
+            path: "src/<x>.py".into(),
+            diff: "a < b".into(),
+            rationale: None,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("path=\"src/&lt;x&gt;.py\""));
+        assert!(xml.contains("a &lt; b"));
+    }
+}

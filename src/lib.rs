@@ -1,0 +1,7 @@
+//! skope — LLM-native sandboxed notebook with a plan-first agent.
+//!
+//! The library entry point exists so integration tests and future binaries
+//! can reuse the same modules. The crate also ships a `skope` binary
+//! (see `src/main.rs`).
+
+pub mod fs;

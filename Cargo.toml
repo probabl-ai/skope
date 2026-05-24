@@ -6,6 +6,10 @@ description = "LLM-native sandboxed notebook with a plan-first agent."
 license = "MIT OR Apache-2.0"
 publish = false
 
+[lib]
+name = "skope"
+path = "src/lib.rs"
+
 [[bin]]
 name = "skope"
 path = "src/main.rs"
@@ -13,8 +17,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "macros"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ulid = "1"
 
 [profile.release]
 lto = "thin"

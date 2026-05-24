@@ -1,0 +1,409 @@
+//! Append-only JSONL notebook: write entries, replay from disk.
+//!
+//! Each entry is a single JSON object on its own line. See
+//! `design/02-notebook-format.md` for the canonical schema.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use ulid::Ulid;
+
+use crate::fs::session::{SessionId, WorkspacePaths};
+
+/// A single notebook entry.
+///
+/// `id` is a ULID. `ts` is RFC3339. `kind` carries the variant-specific
+/// payload as a tagged sum (matches design/02).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    pub ts: String,
+    #[serde(flatten)]
+    pub kind: EntryKind,
+}
+
+impl Entry {
+    /// Build a new entry stamped with a fresh ULID and the current UTC time.
+    pub fn new(kind: EntryKind) -> Result<Self> {
+        let id = Ulid::new().to_string();
+        let ts = OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .context("format entry timestamp")?;
+        Ok(Self { id, ts, kind })
+    }
+}
+
+/// Variant-specific payload. The `type` discriminator on the wire matches the
+/// table in `design/02-notebook-format.md`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EntryKind {
+    UserIntent {
+        text: String,
+    },
+    PlanProposed {
+        steps: Vec<PlanStep>,
+    },
+    PlanApproved {
+        plan_id: String,
+    },
+    AgentText {
+        text: String,
+    },
+    AgentReasoning {
+        text: String,
+    },
+    CellStarted {
+        cell_id: String,
+        language: String,
+        code: String,
+    },
+    CellExec {
+        cell_id: String,
+        language: String,
+        code: String,
+        envelope: CellEnvelope,
+    },
+    CellAborted {
+        cell_id: String,
+        reason: String,
+    },
+    FileAuthored {
+        path: String,
+        diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    SkillLoaded {
+        name: String,
+    },
+    Approval {
+        permission: String,
+        pattern: String,
+        decision: ApprovalDecision,
+    },
+    DoomLoop {
+        tool: String,
+        repeats: u32,
+    },
+    ToolCall {
+        tool: String,
+        #[serde(default)]
+        args: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+    },
+    Error {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+}
+
+/// One step in a proposed plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlanStep {
+    Cell {
+        code: String,
+    },
+    FileAuthor {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    ToolCall {
+        tool: String,
+        #[serde(default)]
+        args: serde_json::Value,
+    },
+    Note {
+        text: String,
+    },
+}
+
+/// Result of running a cell. Big payloads live under `values/<handle>`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CellEnvelope {
+    pub status: CellStatus,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#return: Option<ReturnValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CellStatus {
+    Ok,
+    Error,
+    Aborted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReturnValue {
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<Vec<u64>>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Allow,
+    AllowAlways,
+    Deny,
+    DenyAlways,
+}
+
+/// Append-only writer scoped to one session's notebook file.
+///
+/// The writer opens the file in append mode on each call; this keeps
+/// crash-recovery simple at the cost of one extra `open` per append. For v0
+/// notebook volume is low; we revisit if profiling demands it.
+pub struct NotebookWriter {
+    path: PathBuf,
+}
+
+impl NotebookWriter {
+    /// Create (or attach to) the notebook file at `path`, ensuring parents
+    /// exist. Does not truncate.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create parent {}", parent.display()))?;
+        }
+        // Touch the file so callers can rely on it existing.
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open notebook {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    /// Convenience: open the notebook for `session` inside `workspace`.
+    pub fn for_session(workspace: &WorkspacePaths, session: &SessionId) -> Result<Self> {
+        Self::open(workspace.notebook_file(session))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Append a single entry. Serialization errors abort without writing.
+    pub fn append(&self, entry: &Entry) -> Result<()> {
+        let line = serde_json::to_string(entry).context("serialize entry")?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .with_context(|| format!("open notebook for append {}", self.path.display()))?;
+        file.write_all(line.as_bytes())?;
+        file.write_all(b"\n")?;
+        Ok(())
+    }
+}
+
+/// Read every entry from a notebook file.
+///
+/// Returns entries in file order. Malformed lines produce an error annotated
+/// with the line number. Blank lines are skipped.
+pub fn read_all(path: impl AsRef<Path>) -> Result<Vec<Entry>> {
+    let path = path.as_ref();
+    let file = File::open(path).with_context(|| format!("open notebook {}", path.display()))?;
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for (idx, line) in reader.lines().enumerate() {
+        let line = line.with_context(|| format!("read line {} of {}", idx + 1, path.display()))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: Entry = serde_json::from_str(&line)
+            .with_context(|| format!("parse line {} of {}", idx + 1, path.display()))?;
+        out.push(entry);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    fn tmpdir() -> PathBuf {
+        let mut p = env::temp_dir();
+        p.push(format!("skope-test-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn roundtrip_user_intent() {
+        let dir = tmpdir();
+        let path = dir.join("notebook.jsonl");
+        let writer = NotebookWriter::open(&path).unwrap();
+        let entry = Entry::new(EntryKind::UserIntent {
+            text: "Build a baseline".into(),
+        })
+        .unwrap();
+        writer.append(&entry).unwrap();
+
+        let read = read_all(&path).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0], entry);
+    }
+
+    #[test]
+    fn roundtrip_full_set() {
+        let dir = tmpdir();
+        let path = dir.join("notebook.jsonl");
+        let writer = NotebookWriter::open(&path).unwrap();
+
+        let entries = vec![
+            Entry::new(EntryKind::UserIntent { text: "go".into() }).unwrap(),
+            Entry::new(EntryKind::PlanProposed {
+                steps: vec![
+                    PlanStep::Cell {
+                        code: "df.shape".into(),
+                    },
+                    PlanStep::FileAuthor {
+                        path: "src/x.py".into(),
+                        rationale: Some("codify".into()),
+                    },
+                ],
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PlanApproved {
+                plan_id: "p1".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::AgentText { text: "ok".into() }).unwrap(),
+            Entry::new(EntryKind::AgentReasoning {
+                text: "thinking".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::CellStarted {
+                cell_id: "c1".into(),
+                language: "python".into(),
+                code: "1+1".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::CellExec {
+                cell_id: "c1".into(),
+                language: "python".into(),
+                code: "1+1".into(),
+                envelope: CellEnvelope {
+                    status: CellStatus::Ok,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    r#return: Some(ReturnValue {
+                        ty: "int".into(),
+                        preview: Some("2".into()),
+                        handle: None,
+                        shape: None,
+                    }),
+                    duration_ms: Some(3),
+                },
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileAuthored {
+                path: "src/x.py".into(),
+                diff: "@@ -0,0 +1 @@\n+x = 1\n".into(),
+                rationale: None,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::SkillLoaded {
+                name: "audit-data".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::Approval {
+                permission: "file.author".into(),
+                pattern: "src/**".into(),
+                decision: ApprovalDecision::AllowAlways,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::DoomLoop {
+                tool: "read".into(),
+                repeats: 3,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::ToolCall {
+                tool: "grep".into(),
+                args: serde_json::json!({"pattern": "TODO"}),
+                result: Some(serde_json::json!({"matches": 4})),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::Error {
+                message: "boom".into(),
+                source: Some("kernel".into()),
+            })
+            .unwrap(),
+        ];
+
+        for e in &entries {
+            writer.append(e).unwrap();
+        }
+
+        let read = read_all(&path).unwrap();
+        assert_eq!(read, entries);
+    }
+
+    #[test]
+    fn append_is_persistent_across_writers() {
+        let dir = tmpdir();
+        let path = dir.join("notebook.jsonl");
+        {
+            let w = NotebookWriter::open(&path).unwrap();
+            w.append(&Entry::new(EntryKind::AgentText { text: "a".into() }).unwrap())
+                .unwrap();
+        }
+        {
+            let w = NotebookWriter::open(&path).unwrap();
+            w.append(&Entry::new(EntryKind::AgentText { text: "b".into() }).unwrap())
+                .unwrap();
+        }
+        let read = read_all(&path).unwrap();
+        assert_eq!(read.len(), 2);
+    }
+
+    #[test]
+    fn read_skips_blank_lines() {
+        let dir = tmpdir();
+        let path = dir.join("notebook.jsonl");
+        std::fs::write(
+            &path,
+            "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"type\":\"agent_text\",\"text\":\"hi\"}\n\n",
+        )
+        .unwrap();
+        let read = read_all(&path).unwrap();
+        assert_eq!(read.len(), 1);
+    }
+
+    #[test]
+    fn read_reports_line_number_on_parse_error() {
+        let dir = tmpdir();
+        let path = dir.join("notebook.jsonl");
+        // First line is a valid entry; second line is garbage so we can assert
+        // the error message points at line 2.
+        let valid = "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"type\":\"agent_text\",\"text\":\"hi\"}\n";
+        std::fs::write(&path, format!("{valid}not-json\n")).unwrap();
+        let err = read_all(&path).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("line 2"), "got {msg}");
+    }
+}
