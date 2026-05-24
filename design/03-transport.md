@@ -1,0 +1,100 @@
+# Transport
+
+One transport: **WebSocket**. All clients connect the same way; multiple clients can attach simultaneously.
+
+## Why WebSocket (not HTTP+SSE, not stdio)
+
+- **Bidirectional in one connection.** Client commands + server events flow through the same socket. Approvals are natural request/response.
+- **One protocol per client.** No "POST for commands + SSE for events" split.
+- **Same wire for every client.** Web UI, VS Code extension, sub-agent host — identical setup.
+- **Cheap to implement.** No header machinery, no reconnect-with-Last-Event-ID semantics.
+
+opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP editor wrappers, TUI in Go, web). Skope's scope is narrower; WebSocket fits.
+
+## Per-workspace daemon
+
+One daemon per workspace directory.
+
+- **Auto-spawned** on first client connect.
+- **Idle-shutdown** after N minutes with no clients (configurable; default 30).
+- **Discovery via `.skope/lock`** — a tiny file in the workspace containing pid + port.
+
+```
+.skope/lock
+{
+  "pid": 48211,
+  "port": 17413,
+  "started_at": "2025-..."
+}
+```
+
+Any client opening a workspace:
+1. Reads `.skope/lock`. If pid is alive, connect to its port.
+2. Otherwise spawn a fresh daemon, wait for the lock file, connect.
+
+## Wire protocol
+
+JSON messages over WebSocket. No subscription topics. One client, one socket, full stream of events.
+
+### Client → server
+
+```jsonc
+{"op": "prompt",   "text": "Build a baseline on data/customers.csv"}
+{"op": "approve",  "request_id": "r1", "decision": "allow"}
+{"op": "deny",     "request_id": "r1", "reason": "wrong path"}
+{"op": "cancel"}                                     // cancel current run
+{"op": "autonomy", "level": "L2"}                    // change autonomy
+{"op": "subscribe", "from": null}                    // replay full notebook on connect
+{"op": "subscribe", "from": "01J..."}                // replay from a known entry id
+```
+
+### Server → client
+
+```jsonc
+{"event": "notebook_entry",     "entry": { /* JSONL entry, verbatim */ }}
+{"event": "approval_required",  "request": {"id": "r1", "permission": "file.author", "patterns": ["src/**"], "metadata": {"path":"src/features.py","diff":"..."}}}
+{"event": "kernel_state",       "state": "idle" | "running" | "stalled"}
+{"event": "loop_state",         "state": "idle" | "thinking" | "tool" | "waiting_approval"}
+{"event": "error",              "where": "loop"|"kernel"|"daemon", "message": "..."}
+```
+
+That's the whole protocol. Everything that happens in the agent appears as a `notebook_entry` event with the matching JSONL entry as payload.
+
+## Multi-client semantics
+
+All connected clients are equal — same role, same permissions, all can issue commands.
+
+- **All clients receive all events.** Daemon fans out every notebook entry to every connected socket.
+- **Any client can approve.** First response wins; subsequent responses to the same `request_id` are logged but ignored.
+- **One prompt at a time.** If a second `prompt` arrives while the loop is running, daemon returns `{"event":"error","message":"busy"}`. Client can `cancel` first.
+- **No client identity required v0.** Localhost-only; physical access = authority.
+
+## Reconnect and replay
+
+On connect, the client sends `subscribe` with an optional `from` id:
+
+- `from: null` → daemon replays the full `notebook.jsonl` as a series of `notebook_entry` events, then continues live.
+- `from: "01J..."` → daemon replays only entries after that id.
+
+The client decides what to render. v0: full replay every reconnect. v1: clients remember last seen id.
+
+## Mid-run disconnect
+
+If a client drops while a cell is executing:
+
+- Daemon keeps running (kernel + loop continue).
+- New events still append to `notebook.jsonl`.
+- When the client reconnects with `from: <last id>`, it gets caught up.
+- No special "resume" handshake.
+
+## Localhost-only and auth
+
+v0: localhost only. No authentication. Bind to `127.0.0.1` (and `::1`). Physical access to the machine = authority.
+
+v1: optional bearer token in the lock file for shared environments (dev containers, Codespaces). Not before we need it.
+
+## Open questions
+
+1. **Unix socket on supported platforms** vs. always-TCP. Unix sockets give filesystem-permission auth for free. (Lean: TCP for v0, both later. You said "doesn't matter at this moment".)
+2. **Replay-on-reconnect** size cap. If the notebook is huge, replaying everything every connect is wasteful. (Lean: clients remember last id starting v1; v0 just replays.)
+3. **Multiple daemons for one workspace** if someone runs two `skope` commands. (Lean: lock file with pid check refuses second daemon; second invocation just connects to the first.)

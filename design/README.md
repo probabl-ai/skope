@@ -1,0 +1,48 @@
+# skope — design docs
+
+Working notes that capture the design as we iterate. Read in order if you're new; skim individually if you're hunting for one decision.
+
+## Reading order
+
+| # | Topic | What it covers |
+|---|---|---|
+| [00](core-ideas.md) | Core ideas (original) | The original founding doc; sandbox + kernel + CodeAct |
+| [01](01-architecture-overview.md) | Architecture overview | Three layers (kernel / agent / daemon / clients) |
+| [02](02-notebook-format.md) | Notebook format | JSONL on disk, XML for LLM |
+| [03](03-transport.md) | Transport | WebSocket, per-workspace daemon, multi-client |
+| [04](04-agent-loop.md) | Agent loop | Plan-first, two modes (cell ⇄ file) |
+| [05](05-autonomy-levels.md) | Autonomy levels | L1–L3 + always-gated commitments |
+| [06](06-permissions.md) | Permissions | Tuple model, always-allow, cascade-reject |
+| [07](07-skills.md) | Skills | Summaries in prompt, content on demand |
+| [08](08-context-pipeline.md) | Context pipeline | Middleware chain, doom-loop, compaction |
+| [09](09-venv-and-installs.md) | Venv and installs | uv-only v0, abstracted, kernel reload on install |
+| [10](10-skore-integration.md) | Skore integration | Project as evidential memory |
+| [11](11-vscode-integration.md) | VS Code integration | Thin extension, webview, shared venv |
+| [12](12-sub-agent-mode.md) | Sub-agent mode | Another agent as a WS client |
+| [13](13-frontend.md) | Frontend | Svelte 5 + vite, single binary |
+| [14](14-state-and-checkpoints.md) | State and checkpoints | No state ser v0, opt-in save/load v1 |
+| [15](15-file-editing.md) | File editing | Read-before-edit, atomic, conservative replacers |
+
+## What we believe
+
+- **One binary, one transport, one source of truth on disk.** Skope is the daemon + embedded SPA + bundled Python helper, talking WebSocket. State lives in `notebook.jsonl`, `plan/PLAN.md`, and `skore_project/`.
+- **Plan-first agent, two modes.** Cells for exploration, files for codification. Same loop, same approval machinery.
+- **Methodology in skills, mechanics in code.** Skills are markdown files the agent loads on demand. The skope binary doesn't bake the methodology in; it ships skills that encode it.
+- **Skore is the substrate.** Reports, diagnosis, comparisons live in skore Project. The agent reads them; the LLM never sees raw report bytes.
+- **Sandboxed Python kernel, long-lived.** One Python process per session, confined by Landlock + seccomp on Linux. Restart loses in-memory state; durable state survives on disk.
+- **Take ideas from opencode, not the architecture.** Tool-define shape, permission tuples, doom-loop guard, skill loading. Skip SQLite, Effect, MCP, multi-session.
+
+## What's deferred
+
+- Branching / forking the notebook (core-ideas.md).
+- Multi-session per workspace.
+- In-memory state serialization (opt-in checkpoints v1).
+- AST-aware Python edits.
+- Skore Hub remote sync.
+- Multi-language kernels.
+
+## How to update these docs
+
+Append. Don't rewrite history without saying why. Each file is small enough to read top-to-bottom; if a section grows past ~200 lines, split it.
+
+The doc tree is a record of design *decisions* — when we change a decision, write a new note explaining the change rather than editing the old one in place.

@@ -1,0 +1,81 @@
+# AGENTS (skope)
+
+Applies repo-wide. Add child `AGENTS.md` files only when an area's rules
+actually diverge from this one.
+
+## Basic recipe
+
+- Read the closest `AGENTS.md` for the area you touch.
+- Read the relevant doc in `design/` before changing behavior it covers; if a
+  doc is missing, write one (short, in the style of the existing ones) first.
+- Keep scope tight: smallest change that solves the requested task. KISS.
+- Run hooks/tests locally before opening a PR.
+- Open focused PRs with `type(scope): imperative summary` titles.
+- All CI checks must pass before merge.
+
+## Style & workflow
+
+- Avoid redundant comments that restate what obvious code already expresses.
+- For repo tooling commands (build, test, lint), check `README.md` and the
+  `justfile` at the repo root.
+- Stack and dependency versions live in `Cargo.toml`, `Cargo.lock`, and
+  `package.json` — do not duplicate them in docs.
+- Do not add features that aren't in a design doc.
+- Target platform for v0 is **macOS dev only**; Linux production hardening
+  comes later. Do not add Linux-only code paths to the hot path without a
+  macOS fallback.
+- Rust toolchain is **stable**; do not require nightly features.
+
+## Rust
+
+- One crate at the repo root for v0; split into a workspace only when a real
+  reuse boundary appears.
+- Error handling: **`anyhow` everywhere**. Add `thiserror` only when a public
+  error type needs structured variants.
+- No `unwrap()`/`expect()` in non-test code except in `main` glue with a clear
+  message.
+- Logging: **`tracing`** with structured fields. No `println!`/`eprintln!`
+  outside the CLI front-end.
+- Async runtime is **tokio**; do not introduce a second executor.
+- Keep modules layered: `transport` (WS) → `daemon` (session/agent) →
+  `kernel` (sandbox/exec) → `fs` (notebook/snapshots). No upward calls.
+- Public items get doc comments; internal helpers only when non-obvious.
+- Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
+  `cargo test` before pushing.
+
+## Notebook & on-disk state
+
+- `.skope/notebook.jsonl` is the source of truth; append-only.
+- No database in v0.
+- Big payloads go to `.skope/values/<handle>`; envelopes carry head preview +
+  handle, never the full bytes.
+- Snapshots in `.skope/snapshots/` are written before every mode-B step; do
+  not bypass.
+
+## Protocol
+
+- One transport: **WebSocket**. Do not add HTTP/SSE/stdio variants.
+- Message shapes are defined once on the Rust side and mirrored in TS;
+  changes go through `design/03-transport.md` first.
+- Any client can issue any op; first response wins for approvals.
+
+## Frontend (`web/`)
+
+- Svelte 5 + Vite + CodeMirror 6.
+- Build output is embedded via `include_bytes!`; no Node at runtime.
+- Keep components small; session state lives in the daemon and is mirrored
+  through WS events.
+
+## Tests
+
+- Rust: unit tests next to code (`#[cfg(test)] mod tests`), integration tests
+  under `tests/`.
+- Add/extend tests for each behavior change; don't delete tests without
+  explaining why in the PR.
+
+## Commits
+
+- Conventional commits: `feat(daemon): ...`, `fix(kernel): ...`,
+  `docs(design): ...`.
+- Do not commit `.skope/` from example workspaces; it is per-user state.
+- Never amend or force-push without explicit user request.

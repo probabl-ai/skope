@@ -1,0 +1,130 @@
+# Notebook format
+
+The notebook **is** the chat **is** the audit trail **is** the session state. One file, append-only, on disk.
+
+```
+.skope/notebook.jsonl
+```
+
+No database. Reading top to bottom reconstructs everything.
+
+## Two views of the same data
+
+```
+notebook.jsonl              ← machine-friendly, append-only, full fidelity
+        │
+        │ renderer
+        ▼
+<xml context>               ← model-friendly, budget-aware, ref'd payloads
+```
+
+Clients (web UI, VS Code, sub-agent) receive the raw JSONL entries via WebSocket and render however they want. The LLM sees the XML rendering, built fresh on each turn by the agent's context pipeline.
+
+## Entry types (v0)
+
+All entries share `{"id", "ts", "type", ...}`. The `id` is a ULID; `ts` is RFC3339.
+
+| Type | Purpose |
+|---|---|
+| `user_intent` | User's natural-language input |
+| `plan_proposed` | Agent's plan: ordered steps with rationale |
+| `plan_approved` | User accepts the plan (or auto-approved at L2+) |
+| `agent_text` | Plain assistant prose |
+| `agent_reasoning` | Reasoning/thinking part if the provider streams it |
+| `cell_exec` | Cell sent to kernel + the returned envelope |
+| `file_authored` | File created or edited, with diff + rationale |
+| `skill_loaded` | A SKILL.md was loaded into context |
+| `approval` | Permission request + decision (allow/deny/always) |
+| `doom_loop` | Doom-loop detector fired (informational entry) |
+| `tool_call` | Generic tool invocation (read, glob, grep, etc.) |
+| `error` | Loop-level error (LLM failure, kernel crash, etc.) |
+
+`cell_exec` and `file_authored` are the two structural events. Everything else is narrative.
+
+## JSONL shape (examples)
+
+```jsonl
+{"id":"01J...","ts":"...","type":"user_intent","text":"Build a baseline on data/customers.csv"}
+{"id":"01J...","ts":"...","type":"plan_proposed","steps":[{"kind":"cell","code":"..."},{"kind":"file_author","path":"src/features.py"}]}
+{"id":"01J...","ts":"...","type":"cell_exec","cell_id":"c1","language":"python","code":"df.shape","envelope":{"status":"ok","stdout":"(10000, 12)\n","return":{"type":"tuple","preview":"(10000, 12)"},"duration_ms":7}}
+{"id":"01J...","ts":"...","type":"file_authored","path":"src/features.py","diff":"@@ -0,0 +1,12 @@\n+def normalize(df):\n+    ...","rationale":"Extract repeated transform"}
+{"id":"01J...","ts":"...","type":"skill_loaded","name":"audit-data"}
+{"id":"01J...","ts":"...","type":"approval","permission":"file.author","pattern":"src/**","decision":"allow_always"}
+```
+
+## XML rendering (for the LLM)
+
+The renderer is a pure function: `(entries, budget) → xml_string`. Tags use lowercase snake_case. Attributes for IDs and metadata; element bodies for content.
+
+```xml
+<user_intent id="01J...">
+Build a baseline classifier on data/customers.csv
+</user_intent>
+
+<plan id="01J..." status="approved">
+  <step kind="cell">df = pd.read_parquet(...)</step>
+  <step kind="file_author" path="src/features.py">Codify the feature transform</step>
+</plan>
+
+<cell id="c1" language="python" status="ok" duration_ms="7">
+  <code>df.shape</code>
+  <stdout>(10000, 12)</stdout>
+  <return type="tuple">(10000, 12)</return>
+</cell>
+
+<file_authored id="01J..." path="src/features.py">
+  <rationale>Extract repeated transform into reusable module</rationale>
+  <diff>
+@@ -0,0 +1,12 @@
++def normalize(df):
++    ...
+  </diff>
+</file_authored>
+
+<skill_loaded name="audit-data"/>
+```
+
+XML chosen because:
+- Boundaries are unambiguous (no confusion with code blocks or prose).
+- Nesting is natural for envelopes (stdout + return + displays + effects).
+- Anthropic and OpenAI models are trained to read XML as structure.
+
+## Handle-based references for big payloads
+
+Large `return` values and displays are not embedded inline. The envelope carries a head preview + a `handle` that points to a file under `.skope/values/`.
+
+```xml
+<return type="pandas.DataFrame" shape="[10000,12]" handle="v-9f1">
+| id | name | ... |
+|----|------|-----|
+| 1  | ...  | ... |
+(showing 5 of 10000 rows)
+</return>
+```
+
+The agent fetches the full bytes only if it explicitly needs them.
+
+## Append-only semantics
+
+- Entries are appended, never modified.
+- Long-running events (e.g. cell still streaming output) are written as **two entries**: a `cell_started` followed later by a `cell_exec` (with full envelope) or a `cell_aborted` (on crash/cancel).
+- Crash recovery: scan for `cell_started` without a matching finish; mark as `aborted` on next load.
+
+## Storage layout
+
+```
+.skope/
+├── notebook.jsonl       # the source of truth
+├── values/              # handle-backed payloads
+├── snapshots/           # per-step file snapshots (for revert)
+├── permissions.json     # persisted permission rules
+└── lock                 # daemon pid + WS port
+```
+
+Everything `.skope/` is auto-`.gitignore`'d.
+
+## Open questions
+
+1. Rich format (versioned, schema'd) vs. naive JSONL — defer. v0 is naive JSONL; if the schema needs versioning we add a `v:` field on every entry.
+2. Notebook size growth — defer. JSONL is cheap. Real format design comes when we feel pain.
+3. Branching/forking the notebook — explicitly deferred (see core-ideas.md).

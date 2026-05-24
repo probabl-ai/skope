@@ -1,0 +1,15 @@
+# Rust
+/target
+
+# Skope per-workspace state (example workspaces under this repo)
+.skope/
+
+# Frontend
+/web/node_modules
+/web/dist
+
+# Editor / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
