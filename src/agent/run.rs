@@ -17,7 +17,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tracing::{debug, info_span, warn, Instrument};
 
-use crate::agent::context::{build_messages, SYSTEM_PROMPT};
+use crate::agent::context::{build_messages, ToolCallTrace, SYSTEM_PROMPT};
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::provider::{Message, Provider, ProviderError, ProviderEvent};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
@@ -28,6 +28,38 @@ use crate::fs::notebook::EntryKind;
 const MAX_ITERATIONS: u32 = 16;
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
+
+/// Normalize a tool call into a stable string for the doom-loop detector.
+fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
+    match name {
+        "cell_run" => {
+            let code = input.get("code").and_then(|c| c.as_str()).unwrap_or("");
+            format!("cell_run::{}", code.trim())
+        }
+        "read" => {
+            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
+            let range = match input.get("range") {
+                Some(r) => {
+                    let s = r.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let e = r.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
+                    format!("{s}-{e}")
+                }
+                None => String::new(),
+            };
+            format!("read::{path}::{range}")
+        }
+        "glob" => {
+            let pattern = input.get("pattern").and_then(|c| c.as_str()).unwrap_or("");
+            format!("glob::{pattern}")
+        }
+        "grep" => {
+            let pattern = input.get("pattern").and_then(|c| c.as_str()).unwrap_or("");
+            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
+            format!("grep::{pattern}::{path}")
+        }
+        other => format!("{other}::{input}"),
+    }
+}
 
 fn observe_capture(
     ev: &ProviderEvent,
@@ -105,6 +137,7 @@ async fn run_agent_inner(
     let mut total_output: u32 = 0;
     let mut last_stop_reason: Option<String> = None;
     let mut cancelled = false;
+    let mut traces: Vec<ToolCallTrace> = Vec::new();
 
     'outer: loop {
         if iterations >= cfg.max_iterations {
@@ -119,7 +152,7 @@ async fn run_agent_inner(
         iterations += 1;
 
         let entries = state.read_all();
-        let messages = build_messages(&entries);
+        let messages = build_messages(&entries, &traces);
 
         // Stream one provider turn (with retry on transient errors).
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
@@ -226,16 +259,7 @@ async fn run_agent_inner(
         tool_calls = tool_calls.saturating_add(1);
 
         // Doom-loop check first (cheap; before running anything).
-        let provisional_key = match tool_name.as_str() {
-            "cell_run" => {
-                let code = tool_input
-                    .get("code")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
-                format!("cell_run::{}", code.trim())
-            }
-            other => format!("{other}::{tool_input}"),
-        };
+        let provisional_key = doom_key_for(&tool_name, &tool_input);
         match doom.observe(&provisional_key) {
             DoomCheck::Continue => {}
             DoomCheck::Tripped { repeats } => {
@@ -256,13 +280,12 @@ async fn run_agent_inner(
                         ),
                     })
                     .await?;
-                let _ = tool_id; // tool was *not* executed
                 continue;
             }
         }
 
         // Dispatch the tool. Outcome is rendered XML; the model will see it
-        // via the next iteration's build_messages (which re-reads from disk).
+        // via the next iteration's build_messages.
         debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
         let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
             Ok(o) => o,
@@ -277,7 +300,20 @@ async fn run_agent_inner(
                 continue;
             }
         };
-        let _ = outcome; // The cell_exec entry has already been appended.
+        // For lossy-summary tools (read/glob/grep), record an in-memory
+        // trace so the next iteration can rebuild the tool_use+tool_result
+        // pair. cell_run leaves entry_id None because the CellExec entry
+        // on disk is self-contained.
+        if let Some(entry_id) = outcome.entry_id.clone() {
+            traces.push(ToolCallTrace {
+                entry_id,
+                tool_use_id: tool_id.clone(),
+                tool_name: tool_name.clone(),
+                tool_input: tool_input.clone(),
+                tool_result_xml: outcome.content.clone(),
+                is_error: outcome.is_error,
+            });
+        }
     }
 
     // Telemetry entry.

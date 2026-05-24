@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
 
 use crate::agent::Provider;
+use crate::files::ReadCache;
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::KernelHandle;
@@ -92,6 +93,7 @@ pub enum LiveEvent {
 
 struct Inner {
     session: SessionId,
+    workspace: WorkspacePaths,
     notebook_path: PathBuf,
     writer: Mutex<NotebookWriter>,
     broadcast: broadcast::Sender<Entry>,
@@ -105,6 +107,7 @@ struct Inner {
     next_client_id: AtomicU64,
     gate: Gate,
     prompter: Arc<Prompter>,
+    read_cache: Arc<ReadCache>,
 }
 
 impl SessionHandle {
@@ -122,6 +125,7 @@ impl SessionHandle {
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
+                workspace,
                 notebook_path,
                 writer: Mutex::new(writer),
                 broadcast: tx,
@@ -135,8 +139,17 @@ impl SessionHandle {
                 next_client_id: AtomicU64::new(0),
                 gate,
                 prompter: Arc::new(Prompter::new()),
+                read_cache: Arc::new(ReadCache::new()),
             }),
         })
+    }
+
+    pub fn workspace(&self) -> &WorkspacePaths {
+        &self.inner.workspace
+    }
+
+    pub fn read_cache(&self) -> &Arc<ReadCache> {
+        &self.inner.read_cache
     }
 
     pub fn gate(&self) -> &Gate {

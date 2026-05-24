@@ -4,6 +4,14 @@
 //! agent_reasoning → assistant text; cell_started/cell_exec → assistant
 //! tool_use + user tool_result pair. Everything else is rendered to XML
 //! and folded into the most recent user message (or wrapped in one).
+//!
+//! Read-family tools (`read`, `glob`, `grep`) and other tools whose
+//! notebook entries don't store the full payload reconstruct their
+//! tool_result blocks from the in-memory `ToolCallTrace` list that the
+//! agent run accumulates. The trace is keyed by entry id so we attach
+//! the right XML to the right `tool_use_id`.
+
+use std::collections::HashMap;
 
 use crate::agent::provider::{Message, MessageBlock, Role};
 use crate::fs::notebook::{Entry, EntryKind};
@@ -11,8 +19,26 @@ use crate::fs::render::render_entry;
 
 pub const SYSTEM_PROMPT: &str = include_str!("system.md");
 
+/// Replay metadata for a single tool dispatch performed in the active
+/// agent run. Attached to the notebook entry by id so subsequent loop
+/// iterations can rehydrate the matching tool_use + tool_result pair.
+#[derive(Debug, Clone)]
+pub struct ToolCallTrace {
+    pub entry_id: String,
+    pub tool_use_id: String,
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+    pub tool_result_xml: String,
+    pub is_error: bool,
+}
+
 /// Translate a sequence of notebook entries into provider messages.
-pub fn build_messages(entries: &[Entry]) -> Vec<Message> {
+pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Message> {
+    let mut trace_by_id: HashMap<&str, &ToolCallTrace> = HashMap::new();
+    for t in traces {
+        trace_by_id.insert(t.entry_id.as_str(), t);
+    }
+
     let mut out: Vec<Message> = Vec::new();
     let mut pending_user: Vec<MessageBlock> = Vec::new();
 
@@ -74,6 +100,32 @@ pub fn build_messages(entries: &[Entry]) -> Vec<Message> {
             EntryKind::AgentTurn { .. } => {
                 // Pure telemetry; not visible to the model.
             }
+            EntryKind::FileRead { .. } | EntryKind::Glob { .. } | EntryKind::Grep { .. } => {
+                // These tool calls store summary metadata on the notebook
+                // but the full XML lives in the in-memory trace. Rehydrate
+                // the tool_use + tool_result pair if we have the trace;
+                // otherwise fall back to the rendered summary (lossy).
+                if let Some(t) = trace_by_id.get(e.id.as_str()) {
+                    flush_user(&mut out, &mut pending_user);
+                    out.push(Message {
+                        role: Role::Assistant,
+                        content: vec![MessageBlock::ToolUse {
+                            id: t.tool_use_id.clone(),
+                            name: t.tool_name.clone(),
+                            input: t.tool_input.clone(),
+                        }],
+                    });
+                    pending_user.push(MessageBlock::ToolResult {
+                        tool_use_id: t.tool_use_id.clone(),
+                        content: t.tool_result_xml.clone(),
+                        is_error: t.is_error,
+                    });
+                } else {
+                    pending_user.push(MessageBlock::Text {
+                        text: render_entry(e),
+                    });
+                }
+            }
             _ => {
                 // Everything else gets folded into the next user message as XML.
                 pending_user.push(MessageBlock::Text {
@@ -108,9 +160,12 @@ mod tests {
 
     #[test]
     fn user_intent_becomes_user_message() {
-        let msgs = build_messages(&[e(EntryKind::UserIntent {
-            text: "hello".into(),
-        })]);
+        let msgs = build_messages(
+            &[e(EntryKind::UserIntent {
+                text: "hello".into(),
+            })],
+            &[],
+        );
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, Role::User);
         assert!(matches!(msgs[0].content[0], MessageBlock::Text { .. }));
@@ -127,22 +182,25 @@ mod tests {
             introspection: None,
             displays: Vec::new(),
         };
-        let msgs = build_messages(&[
-            e(EntryKind::UserIntent {
-                text: "compute".into(),
-            }),
-            e(EntryKind::CellStarted {
-                cell_id: "c1".into(),
-                language: "python".into(),
-                code: "1+1".into(),
-            }),
-            e(EntryKind::CellExec {
-                cell_id: "c1".into(),
-                language: "python".into(),
-                code: "1+1".into(),
-                envelope: Box::new(env),
-            }),
-        ]);
+        let msgs = build_messages(
+            &[
+                e(EntryKind::UserIntent {
+                    text: "compute".into(),
+                }),
+                e(EntryKind::CellStarted {
+                    cell_id: "c1".into(),
+                    language: "python".into(),
+                    code: "1+1".into(),
+                }),
+                e(EntryKind::CellExec {
+                    cell_id: "c1".into(),
+                    language: "python".into(),
+                    code: "1+1".into(),
+                    envelope: Box::new(env),
+                }),
+            ],
+            &[],
+        );
         // user, assistant (tool_use), user (tool_result)
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0].role, Role::User);
@@ -157,18 +215,74 @@ mod tests {
 
     #[test]
     fn agent_turn_is_not_visible() {
-        let msgs = build_messages(&[
-            e(EntryKind::UserIntent { text: "hi".into() }),
-            e(EntryKind::AgentTurn {
-                model: "m".into(),
-                input_tokens: None,
-                output_tokens: None,
-                duration_ms: 1,
-                stop_reason: None,
-                tool_calls: None,
-            }),
-        ]);
+        let msgs = build_messages(
+            &[
+                e(EntryKind::UserIntent { text: "hi".into() }),
+                e(EntryKind::AgentTurn {
+                    model: "m".into(),
+                    input_tokens: None,
+                    output_tokens: None,
+                    duration_ms: 1,
+                    stop_reason: None,
+                    tool_calls: None,
+                }),
+            ],
+            &[],
+        );
         // Just the user message; AgentTurn omitted.
         assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn file_read_rehydrates_from_trace() {
+        let entry = e(EntryKind::FileRead {
+            path: "src/main.rs".into(),
+            range_start: None,
+            range_end: None,
+            total_lines: 10,
+            returned_lines: 10,
+            truncated: false,
+        });
+        let trace = ToolCallTrace {
+            entry_id: entry.id.clone(),
+            tool_use_id: "toolu_read_1".into(),
+            tool_name: "read".into(),
+            tool_input: serde_json::json!({"path": "src/main.rs"}),
+            tool_result_xml: "<read path=\"src/main.rs\">fn main() {}</read>".into(),
+            is_error: false,
+        };
+        let msgs = build_messages(
+            &[e(EntryKind::UserIntent { text: "hi".into() }), entry],
+            &[trace],
+        );
+        // user, assistant(tool_use), user(tool_result)
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[1].content[0], MessageBlock::ToolUse { .. }));
+        assert!(matches!(
+            msgs[2].content[0],
+            MessageBlock::ToolResult { .. }
+        ));
+    }
+
+    #[test]
+    fn file_read_without_trace_falls_back_to_text() {
+        let msgs = build_messages(
+            &[
+                e(EntryKind::UserIntent { text: "hi".into() }),
+                e(EntryKind::FileRead {
+                    path: "src/main.rs".into(),
+                    range_start: None,
+                    range_end: None,
+                    total_lines: 10,
+                    returned_lines: 10,
+                    truncated: false,
+                }),
+            ],
+            &[],
+        );
+        // Both folded into the same user message as text.
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[0].content.len(), 2);
     }
 }

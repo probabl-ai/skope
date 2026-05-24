@@ -1,0 +1,189 @@
+//! Path safety: canonicalize within the workspace root, allow-list checks.
+//!
+//! `canonicalize_within` is the only function tool code should use to
+//! materialize an external path. It refuses any path that, after symlink
+//! resolution, falls outside the workspace root.
+//!
+//! Read paths have no allow-list (workspace-wide), but a small block-list
+//! hides VCS / build / dependency dirs and hidden dotfiles.
+//!
+//! Write paths must additionally pass `is_writable_path`, which checks the
+//! v0 allow-list documented in `design/05-autonomy-levels.md`.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+
+use crate::fs::session::SessionId;
+
+/// Canonicalize `candidate` (absolute or workspace-relative) and require
+/// that it stays inside `root`. Returns the canonical absolute path.
+///
+/// macOS gotcha: `/tmp` is a symlink to `/private/tmp`; we canonicalize
+/// `root` too so the comparison works inside the system temp dir.
+pub fn canonicalize_within(root: &Path, candidate: &Path) -> Result<PathBuf> {
+    let abs = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    // Walk up to find the deepest existing ancestor, canonicalize that,
+    // then re-attach the missing tail. This lets us safely resolve paths
+    // that don't exist yet (file_create) while still rejecting symlink
+    // escapes via the existing ancestor.
+    let (existing, tail) = split_existing(&abs);
+    let canonical_existing = std::fs::canonicalize(&existing)
+        .with_context(|| format!("canonicalize {}", existing.display()))?;
+    let canonical_root =
+        std::fs::canonicalize(root).with_context(|| format!("canonicalize {}", root.display()))?;
+    let result = if tail.as_os_str().is_empty() {
+        canonical_existing
+    } else {
+        canonical_existing.join(tail)
+    };
+    if !result.starts_with(&canonical_root) {
+        return Err(anyhow!(
+            "path {} escapes workspace root {}",
+            result.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(result)
+}
+
+/// Split a path into (deepest-existing-ancestor, remaining-tail).
+fn split_existing(path: &Path) -> (PathBuf, PathBuf) {
+    let mut current = path.to_path_buf();
+    let mut tail = PathBuf::new();
+    loop {
+        if current.exists() {
+            return (current, tail);
+        }
+        match current.file_name() {
+            Some(name) => {
+                let mut new_tail = PathBuf::from(name);
+                new_tail.push(&tail);
+                tail = new_tail;
+            }
+            None => return (current, tail),
+        }
+        if !current.pop() {
+            return (current, tail);
+        }
+    }
+}
+
+/// Make a workspace-relative display path (forward-slash separated).
+pub fn relative_display(root: &Path, abs: &Path) -> String {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    abs.strip_prefix(&canonical_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| abs.to_string_lossy().into_owned())
+}
+
+/// Coarse block-list for the read family. Returns true if reading this
+/// (workspace-relative) path is forbidden regardless of autonomy level.
+pub fn is_blocked_read(rel: &str) -> bool {
+    const BLOCKED_PREFIXES: &[&str] = &[
+        ".git/",
+        ".venv/",
+        ".tox/",
+        "target/",
+        "node_modules/",
+        "__pycache__/",
+        ".pytest_cache/",
+        ".mypy_cache/",
+        ".ruff_cache/",
+        "dist/",
+        "build/",
+    ];
+    BLOCKED_PREFIXES.iter().any(|p| rel.starts_with(p))
+}
+
+/// Check the v0 hardcoded writable allow-list. Workspace-relative paths.
+pub fn is_writable_path(rel: &str, session: &SessionId) -> bool {
+    // Each entry is either a literal file or a directory prefix.
+    if rel == "data/README.md" || rel == "pyproject.toml" || rel == ".gitignore" {
+        return true;
+    }
+    let session_prefix = format!("notebooks/{}/", session.as_str());
+    const WRITABLE_PREFIXES: &[&str] = &["src/", "experiments/", "tests/"];
+    if WRITABLE_PREFIXES.iter().any(|p| rel.starts_with(p)) {
+        return true;
+    }
+    if rel.starts_with(&session_prefix) {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use ulid::Ulid;
+
+    fn tmpdir() -> PathBuf {
+        let mut p = env::temp_dir();
+        p.push(format!("skope-paths-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn canonicalize_accepts_in_root_file() {
+        let root = tmpdir();
+        let f = root.join("a.txt");
+        std::fs::write(&f, b"hi").unwrap();
+        let got = canonicalize_within(&root, Path::new("a.txt")).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(got, canonical_root.join("a.txt"));
+    }
+
+    #[test]
+    fn canonicalize_rejects_dotdot() {
+        let root = tmpdir();
+        std::fs::create_dir_all(root.join("inner")).unwrap();
+        let err = canonicalize_within(&root, Path::new("../escape")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("escapes workspace root"),
+            "got {err:#}"
+        );
+    }
+
+    #[test]
+    fn canonicalize_handles_missing_tail() {
+        let root = tmpdir();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let got = canonicalize_within(&root, Path::new("a/b/c/d.txt")).unwrap();
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(got, canonical_root.join("a/b/c/d.txt"));
+    }
+
+    #[test]
+    fn is_blocked_read_matches_prefixes() {
+        assert!(is_blocked_read(".git/HEAD"));
+        assert!(is_blocked_read("node_modules/x/index.js"));
+        assert!(is_blocked_read("target/debug/foo"));
+        assert!(!is_blocked_read("src/main.rs"));
+        assert!(!is_blocked_read("README.md"));
+    }
+
+    #[test]
+    fn is_writable_matches_allow_list() {
+        let session = SessionId::parse("2026-05-24-143012-bright-fox").unwrap();
+        assert!(is_writable_path("src/main.rs", &session));
+        assert!(is_writable_path("experiments/baseline.py", &session));
+        assert!(is_writable_path("tests/x.rs", &session));
+        assert!(is_writable_path("data/README.md", &session));
+        assert!(is_writable_path("pyproject.toml", &session));
+        assert!(is_writable_path(".gitignore", &session));
+        assert!(is_writable_path(
+            "notebooks/2026-05-24-143012-bright-fox/scratch.py",
+            &session
+        ));
+        assert!(!is_writable_path("data/secret.csv", &session));
+        assert!(!is_writable_path("foo.txt", &session));
+        assert!(!is_writable_path("notebooks/other-session/x.py", &session));
+    }
+}

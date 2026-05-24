@@ -59,6 +59,9 @@ impl EntryKind {
             EntryKind::PermissionRequest { .. } => "permission_request",
             EntryKind::PermissionDecision { .. } => "permission_decision",
             EntryKind::AutonomyChanged { .. } => "autonomy_changed",
+            EntryKind::FileRead { .. } => "file_read",
+            EntryKind::Glob { .. } => "glob",
+            EntryKind::Grep { .. } => "grep",
         }
     }
 }
@@ -166,6 +169,36 @@ pub enum EntryKind {
     AutonomyChanged {
         from: String,
         to: String,
+    },
+    /// A file was read by the agent. Records the path and how much was
+    /// returned; full content is not stored on the entry (the model gets
+    /// it via the tool result XML, the durable copy is the file itself).
+    FileRead {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_start: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range_end: Option<usize>,
+        total_lines: usize,
+        returned_lines: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+    },
+    /// A glob walk over the workspace.
+    Glob {
+        pattern: String,
+        matches: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
+    },
+    /// A regex search across the workspace.
+    Grep {
+        pattern: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        matches: usize,
+        #[serde(default, skip_serializing_if = "is_false")]
+        truncated: bool,
     },
 }
 

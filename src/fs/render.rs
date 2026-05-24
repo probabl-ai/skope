@@ -8,6 +8,9 @@
 
 use std::fmt::Write;
 
+use crate::files::glob::GlobResult;
+use crate::files::grep::GrepResult;
+use crate::files::read::ReadResult;
 use crate::fs::notebook::{
     ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PermissionDecisionKind,
     PlanStep, ResultValue,
@@ -270,6 +273,68 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 escape_attr(to)
             );
         }
+        EntryKind::FileRead {
+            path,
+            range_start,
+            range_end,
+            total_lines,
+            returned_lines,
+            truncated,
+        } => {
+            let mut tag = format!(
+                "<file_read id=\"{}\" path=\"{}\" total_lines=\"{}\" returned_lines=\"{}\"",
+                escape_attr(&entry.id),
+                escape_attr(path),
+                total_lines,
+                returned_lines,
+            );
+            if let (Some(s), Some(e)) = (range_start, range_end) {
+                let _ = write!(tag, " range_start=\"{s}\" range_end=\"{e}\"");
+            }
+            if *truncated {
+                tag.push_str(" truncated=\"true\"");
+            }
+            tag.push_str("/>\n");
+            out.push_str(&tag);
+        }
+        EntryKind::Glob {
+            pattern,
+            matches,
+            truncated,
+        } => {
+            let mut tag = format!(
+                "<glob id=\"{}\" pattern=\"{}\" matches=\"{}\"",
+                escape_attr(&entry.id),
+                escape_attr(pattern),
+                matches
+            );
+            if *truncated {
+                tag.push_str(" truncated=\"true\"");
+            }
+            tag.push_str("/>\n");
+            out.push_str(&tag);
+        }
+        EntryKind::Grep {
+            pattern,
+            path,
+            matches,
+            truncated,
+        } => {
+            let mut tag = format!(
+                "<grep id=\"{}\" pattern=\"{}\" matches=\"{}\"",
+                escape_attr(&entry.id),
+                escape_attr(pattern),
+                matches
+            );
+            if let Some(p) = path {
+                let _ = write!(tag, " path=\"{}\"", escape_attr(p));
+            }
+            if *truncated {
+                tag.push_str(" truncated=\"true\"");
+            }
+            tag.push_str("/>\n");
+            out.push_str(&tag);
+        }
     }
 }
 
@@ -430,6 +495,76 @@ fn permission_decision_label(d: PermissionDecisionKind) -> &'static str {
         PermissionDecisionKind::AllowAlways => "allow_always",
         PermissionDecisionKind::Deny => "deny",
     }
+}
+
+/// Render a `read` tool result as XML for the LLM tool_result payload.
+pub fn render_read(r: &ReadResult) -> String {
+    let mut out = String::new();
+    let mut tag = format!(
+        "<read path=\"{}\" total_lines=\"{}\" returned_lines=\"{}\"",
+        escape_attr(&r.path_relative),
+        r.total_lines,
+        r.returned_lines
+    );
+    if r.truncated {
+        tag.push_str(" truncated=\"true\"");
+    }
+    tag.push_str(">\n");
+    out.push_str(&tag);
+    out.push_str(&escape_text(&r.content));
+    if !r.content.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("</read>\n");
+    out
+}
+
+/// Render a `glob` tool result.
+pub fn render_glob(r: &GlobResult) -> String {
+    let mut out = String::new();
+    let mut tag = format!(
+        "<glob pattern=\"{}\" matches=\"{}\"",
+        escape_attr(&r.pattern),
+        r.matches.len()
+    );
+    if r.truncated {
+        tag.push_str(" truncated=\"true\"");
+    }
+    tag.push_str(">\n");
+    out.push_str(&tag);
+    for m in &r.matches {
+        out.push_str("  <path>");
+        out.push_str(&escape_text(m));
+        out.push_str("</path>\n");
+    }
+    out.push_str("</glob>\n");
+    out
+}
+
+/// Render a `grep` tool result.
+pub fn render_grep(r: &GrepResult) -> String {
+    let mut out = String::new();
+    let mut tag = format!(
+        "<grep pattern=\"{}\" matches=\"{}\"",
+        escape_attr(&r.pattern),
+        r.matches.len()
+    );
+    if r.truncated {
+        tag.push_str(" truncated=\"true\"");
+    }
+    tag.push_str(">\n");
+    out.push_str(&tag);
+    for m in &r.matches {
+        let _ = writeln!(
+            out,
+            "  <match path=\"{}\" line=\"{}\">{}</match>",
+            escape_attr(&m.path),
+            m.line_number,
+            escape_text(&m.line)
+        );
+    }
+    out.push_str("</grep>\n");
+    out
 }
 
 fn escape_attr(s: &str) -> String {

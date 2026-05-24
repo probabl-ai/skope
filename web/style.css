@@ -262,6 +262,16 @@ main {
 
 .entry.autonomy-changed .type { color: var(--agent); }
 
+.entry.file-read .type,
+.entry.file-glob .type,
+.entry.file-grep .type {
+  color: var(--accent);
+}
+.file-summary {
+  font-size: 13px;
+  margin: 2px 0;
+}
+
 footer {
   border-top: 1px solid var(--line);
   background: #fff;

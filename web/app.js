@@ -326,6 +326,71 @@ const renderAutonomyChanged = (entry) => {
   return li;
 };
 
+const renderFileRead = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-read";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("read", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const path = document.createElement("strong");
+  path.textContent = entry.path;
+  summary.appendChild(path);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  let metaText = ` · ${entry.returned_lines}/${entry.total_lines} lines`;
+  if (entry.range_start && entry.range_end) {
+    metaText += ` · range ${entry.range_start}-${entry.range_end}`;
+  }
+  if (entry.truncated) metaText += " · truncated";
+  meta.textContent = metaText;
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  return li;
+};
+
+const renderGlob = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-glob";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("glob", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const pat = document.createElement("strong");
+  pat.textContent = entry.pattern;
+  summary.appendChild(pat);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent =
+    ` · ${entry.matches} match${entry.matches === 1 ? "" : "es"}` +
+    (entry.truncated ? " · truncated" : "");
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  return li;
+};
+
+const renderGrep = (entry) => {
+  const li = document.createElement("li");
+  li.className = "entry file-grep";
+  li.id = entryCardId(entry.id);
+  li.appendChild(makeHeader("grep", entry.ts, entry.id));
+  const summary = document.createElement("div");
+  summary.className = "file-summary";
+  const pat = document.createElement("strong");
+  pat.textContent = entry.pattern;
+  summary.appendChild(pat);
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  let metaText = "";
+  if (entry.path) metaText += ` · in ${entry.path}`;
+  metaText += ` · ${entry.matches} match${entry.matches === 1 ? "" : "es"}`;
+  if (entry.truncated) metaText += " · truncated";
+  meta.textContent = metaText;
+  summary.appendChild(meta);
+  li.appendChild(summary);
+  return li;
+};
+
 const renderDoomLoop = (entry) => {
   const li = document.createElement("li");
   li.className = "entry doom-loop";
@@ -590,6 +655,24 @@ const renderEntry = (entry) => {
     }
     case "doom_loop": {
       entriesEl.appendChild(renderDoomLoop(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "file_read": {
+      entriesEl.appendChild(renderFileRead(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "glob": {
+      entriesEl.appendChild(renderGlob(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "grep": {
+      entriesEl.appendChild(renderGrep(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

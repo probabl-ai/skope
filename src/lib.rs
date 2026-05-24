@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod core;
+pub mod files;
 pub mod fs;
 pub mod kernel;
 pub mod permissions;
