@@ -1,5 +1,13 @@
-use anyhow::Result;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
+
+use skope::fs::session::{SessionId, WorkspacePaths};
+use skope::fs::state::{acquire, bootstrap, LockFile};
+use skope::transport::server;
 
 /// skope — LLM-native sandboxed notebook with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -13,22 +21,92 @@ struct Cli {
 enum Command {
     /// Print version and exit.
     Version,
+    /// Run the per-workspace daemon (UDS WebSocket server).
+    Daemon(DaemonArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct DaemonArgs {
+    /// Workspace root. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Reuse an existing session by id (must already exist under
+    /// `notebooks/<id>/`). Defaults to a fresh session.
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
+    #[arg(long)]
+    debug: bool,
 }
 
 fn main() -> Result<()> {
-    init_tracing();
-
     let cli = Cli::parse();
     match cli.command {
         Some(Command::Version) | None => {
+            init_tracing(false);
             println!("skope {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(Command::Daemon(args)) => {
+            init_tracing(args.debug);
+            run_daemon(args)
         }
     }
-    Ok(())
 }
 
-fn init_tracing() {
-    use tracing_subscriber::{fmt, EnvFilter};
-    let filter = EnvFilter::try_from_env("SKOPE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt().with_env_filter(filter).with_target(false).init();
+fn init_tracing(debug: bool) {
+    let default = if debug { "debug" } else { "info" };
+    let filter = EnvFilter::try_from_env("SKOPE_LOG").unwrap_or_else(|_| EnvFilter::new(default));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .init();
+}
+
+fn run_daemon(args: DaemonArgs) -> Result<()> {
+    let workspace_root = match args.workspace {
+        Some(p) => p,
+        None => std::env::current_dir().context("get current dir")?,
+    };
+    let paths = WorkspacePaths::new(workspace_root);
+    info!(workspace = %paths.root().display(), "bootstrapping workspace");
+    bootstrap(&paths)?;
+
+    let session = match args.session {
+        Some(raw) => SessionId::parse(&raw)
+            .context("invalid --session id (expected YYYY-MM-DD-HHMMSS-<slug>)")?,
+        None => SessionId::new_now()?,
+    };
+    // Ensure the per-session directory exists.
+    std::fs::create_dir_all(paths.session_dir(&session))
+        .with_context(|| format!("create session dir for {session}"))?;
+    info!(session = %session, "session ready");
+
+    let sock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    info!(sock = %sock.display(), "lock acquired");
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+
+    let server_paths = paths.clone();
+    let result = runtime.block_on(async move {
+        let shutdown = async {
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                error!(error = %e, "failed to install ctrl_c handler");
+            }
+        };
+        server::run(server_paths, session, sock, shutdown).await
+    });
+
+    // Always try to remove the lock — even if the server errored — so the
+    // next invocation isn't blocked by our stale entry.
+    if let Err(e) = LockFile::remove(&paths) {
+        error!(error = %e, "remove lock failed");
+    }
+    info!("daemon stopped");
+    result
 }
