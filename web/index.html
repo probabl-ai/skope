@@ -31,7 +31,6 @@
           <button type="button" class="drawer-tab" data-tab="debug" aria-selected="false">debug</button>
         </nav>
         <span id="drawer-summary" class="muted"></span>
-        <button type="button" id="debug-clear" class="header-btn" hidden>clear</button>
         <button type="button" id="drawer-close" class="header-btn">×</button>
       </div>
       <div id="overview-body" class="drawer-body" hidden></div>
@@ -39,7 +38,7 @@
     </aside>
 
     <footer>
-      <form id="composer">
+      <form id="composer" autocomplete="off">
         <div class="mode-row">
           <div class="mode-toggle" role="tablist">
             <button type="button" class="mode active" data-mode="ask" aria-selected="true">ask</button>
@@ -49,10 +48,16 @@
         </div>
         <textarea
           id="input"
+          name="prompt"
           rows="6"
           placeholder="Ask the agent…  ⌘/Ctrl+Enter to send"
           autocomplete="off"
+          autocorrect="off"
+          autocapitalize="off"
           spellcheck="false"
+          data-form-type="other"
+          data-1p-ignore
+          data-lpignore="true"
         ></textarea>
         <div class="composer-row">
           <button type="submit" id="run">send</button>

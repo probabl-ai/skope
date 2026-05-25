@@ -409,11 +409,11 @@ body.drawer-open main { padding-right: 14px; }
   max-width: 50vw;
   background: #fff;
   border-left: 1px solid var(--line);
-  display: flex;
   flex-direction: column;
   z-index: 10;
   box-shadow: -2px 0 8px rgba(0, 0, 0, 0.04);
 }
+#drawer[hidden] { display: none; }
 
 .drawer-head {
   display: flex;
@@ -452,19 +452,18 @@ body.drawer-open main { padding-right: 14px; }
 .drawer-body {
   flex: 1;
   overflow-y: auto;
+  display: none;
+  flex-direction: column;
 }
+.drawer-body.active { display: flex; }
 
 #debug-list {
   padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
   gap: 8px;
 }
 
 #overview-body {
   padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
   gap: 14px;
 }
 
@@ -592,4 +591,4 @@ body.drawer-open main { padding-right: 14px; }
   font-size: 11px;
 }
 
-body.drawer-open #drawer { display: flex; }
+body.drawer-open #drawer:not([hidden]) { display: flex; }

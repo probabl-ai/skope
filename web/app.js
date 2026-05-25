@@ -19,7 +19,6 @@ const drawerTabs = document.querySelectorAll("button.drawer-tab");
 const drawerSummaryEl = document.getElementById("drawer-summary");
 const drawerCloseBtn = document.getElementById("drawer-close");
 const debugListEl = document.getElementById("debug-list");
-const debugClearBtn = document.getElementById("debug-clear");
 const overviewBodyEl = document.getElementById("overview-body");
 
 let socket = null;
@@ -58,21 +57,28 @@ let drawerTab = "overview";
 const updateDrawerSummary = () => {
   if (drawerTab === "debug") {
     drawerSummaryEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
-    debugClearBtn.hidden = false;
   } else {
     const filesN = filesTouched.size;
     drawerSummaryEl.textContent = `${filesN} file${filesN === 1 ? "" : "s"}`;
-    debugClearBtn.hidden = true;
   }
 };
 
 const applyDrawer = () => {
   document.body.classList.toggle("drawer-open", drawerOpen);
   drawerEl.hidden = !drawerOpen;
-  overviewBodyEl.hidden = !(drawerOpen && drawerTab === "overview");
-  debugListEl.hidden = !(drawerOpen && drawerTab === "debug");
-  overviewToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "overview");
-  debugToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "debug");
+  overviewBodyEl.classList.toggle(
+    "active",
+    drawerOpen && drawerTab === "overview",
+  );
+  debugListEl.classList.toggle("active", drawerOpen && drawerTab === "debug");
+  overviewToggleBtn.classList.toggle(
+    "active",
+    drawerOpen && drawerTab === "overview",
+  );
+  debugToggleBtn.classList.toggle(
+    "active",
+    drawerOpen && drawerTab === "debug",
+  );
   for (const btn of drawerTabs) {
     const active = drawerOpen && btn.dataset.tab === drawerTab;
     btn.classList.toggle("active", active);
@@ -109,13 +115,6 @@ for (const btn of drawerTabs) {
     applyDrawer();
   });
 }
-debugClearBtn.addEventListener("click", () => {
-  debugPairs.clear();
-  debugCallCount = 0;
-  debugListEl.replaceChildren();
-  updateDrawerSummary();
-});
-
 try {
   const savedTab = localStorage.getItem("skope.drawer.tab");
   if (savedTab === "overview" || savedTab === "debug") drawerTab = savedTab;
