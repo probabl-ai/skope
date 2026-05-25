@@ -101,6 +101,10 @@ where
                         let ev = Event::PlanUpdated { plan, warnings };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::BacklogUpdated { backlog, warnings }) => {
+                        let ev = Event::BacklogUpdated { backlog, warnings };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
                     }

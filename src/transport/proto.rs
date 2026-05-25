@@ -96,6 +96,7 @@ impl Event {
             Event::PermissionResolved { .. } => "permission_resolved",
             Event::AutonomyChanged { .. } => "autonomy_changed",
             Event::PlanUpdated { .. } => "plan_updated",
+            Event::BacklogUpdated { .. } => "backlog_updated",
         }
     }
 }
@@ -114,6 +115,11 @@ pub enum Event {
         plan: Option<crate::plans::Plan>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         plan_warnings: Vec<crate::plans::PlanWarning>,
+        /// Current workspace backlog (if any).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backlog: Option<crate::backlog::Backlog>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backlog_warnings: Vec<crate::backlog::BacklogWarning>,
     },
     NotebookEntry {
         entry: Box<Entry>,
@@ -206,6 +212,12 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<crate::plans::PlanWarning>,
     },
+    /// The workspace backlog was (re)written. Full snapshot broadcast.
+    BacklogUpdated {
+        backlog: crate::backlog::Backlog,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<crate::backlog::BacklogWarning>,
+    },
 }
 
 #[cfg(test)]
@@ -244,6 +256,8 @@ mod tests {
                 version: "0.0.1".into(),
                 plan: None,
                 plan_warnings: Vec::new(),
+                backlog: None,
+                backlog_warnings: Vec::new(),
             },
             Event::Subscribed {
                 from: None,

@@ -5,6 +5,7 @@
 //! (see `src/main.rs`).
 
 pub mod agent;
+pub mod backlog;
 pub mod core;
 pub mod files;
 pub mod fs;

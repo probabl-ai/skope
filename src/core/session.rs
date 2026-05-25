@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
 
 use crate::agent::Provider;
+use crate::backlog::BacklogStore;
 use crate::files::ReadCache;
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
@@ -96,6 +97,11 @@ pub enum LiveEvent {
         plan: crate::plans::Plan,
         warnings: Vec<crate::plans::PlanWarning>,
     },
+    /// The backlog has been (re)written. UIs reload the backlog view.
+    BacklogUpdated {
+        backlog: crate::backlog::Backlog,
+        warnings: Vec<crate::backlog::BacklogWarning>,
+    },
 }
 
 struct Inner {
@@ -118,6 +124,7 @@ struct Inner {
     snapshots: Arc<Snapshots>,
     plan_store: Arc<PlanStore>,
     plan_version: AtomicU64,
+    backlog_store: Arc<BacklogStore>,
 }
 
 impl SessionHandle {
@@ -141,6 +148,8 @@ impl SessionHandle {
             Ok((p, _)) if !p.steps.is_empty() || !p.goal.is_empty() => 1,
             _ => 0,
         };
+        let backlog_store = Arc::new(BacklogStore::at(workspace.backlog_file()));
+        let _ = backlog_store.load();
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
@@ -162,6 +171,7 @@ impl SessionHandle {
                 snapshots,
                 plan_store,
                 plan_version: AtomicU64::new(initial_version),
+                backlog_store,
             }),
         })
     }
@@ -180,6 +190,10 @@ impl SessionHandle {
 
     pub fn plan_store(&self) -> &Arc<PlanStore> {
         &self.inner.plan_store
+    }
+
+    pub fn backlog_store(&self) -> &Arc<BacklogStore> {
+        &self.inner.backlog_store
     }
 
     /// Bump the plan version counter and return the new value. Used by

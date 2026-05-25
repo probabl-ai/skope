@@ -45,12 +45,18 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
                 }
                 _ => (None, Vec::new()),
             };
+            let (backlog, backlog_warnings) = match state.backlog_store().current() {
+                Ok((b, w)) if !b.items.is_empty() || !w.is_empty() => (Some(b), w),
+                _ => (None, Vec::new()),
+            };
             OpOutcome::Send(vec![Event::Welcome {
                 session_id: state.session_id().to_string(),
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 plan,
                 plan_warnings,
+                backlog,
+                backlog_warnings,
             }])
         }
         Op::Subscribe { from } => subscribe(state, from),

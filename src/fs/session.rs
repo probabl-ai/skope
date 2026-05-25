@@ -106,6 +106,12 @@ impl WorkspacePaths {
     pub fn plan_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("plan.md")
     }
+
+    /// Workspace-scoped backlog file. Lives at the workspace root so it
+    /// ships in git diffs alongside source. See `design/17-backlog.md`.
+    pub fn backlog_file(&self) -> PathBuf {
+        self.root.join("backlog.md")
+    }
 }
 
 fn generate_slug() -> String {

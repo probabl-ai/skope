@@ -8,6 +8,7 @@
 //! re-bootstraps from `notebook.jsonl`. This matches `design/04`.
 
 pub mod anthropic;
+pub mod backlog_tool;
 pub mod context;
 pub mod doom;
 pub mod plan_tool;

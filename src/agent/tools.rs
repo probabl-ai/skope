@@ -129,6 +129,7 @@ struct MoveInput {
 pub fn registry() -> Vec<ToolSpec> {
     vec![
         crate::agent::plan_tool::spec(),
+        crate::agent::backlog_tool::spec(),
         ToolSpec {
             name: "cell_run".into(),
             description: "Run a Python cell in the user's notebook session. The kernel is persistent: variables and imports survive across calls. Returns stdout, stderr, the value of the last expression (preview + structured introspection), and the cell's duration. Set require_approval=true if you want the user to confirm this specific cell before running.".into(),
@@ -434,6 +435,7 @@ impl ToolOutcome {
 pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result<ToolOutcome> {
     match name {
         "plan" => crate::agent::plan_tool::dispatch(state, input).await,
+        "backlog" => crate::agent::backlog_tool::dispatch(state, input).await,
         "cell_run" => run_cell_tool(state, input).await,
         "read" => run_read_tool(state, input).await,
         "glob" => run_glob_tool(state, input).await,
