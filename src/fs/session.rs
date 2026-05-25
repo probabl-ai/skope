@@ -102,6 +102,10 @@ impl WorkspacePaths {
     pub fn notebook_file(&self, id: &SessionId) -> PathBuf {
         self.session_dir(id).join("notebook.jsonl")
     }
+
+    pub fn plan_file(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("plan.md")
+    }
 }
 
 fn generate_slug() -> String {

@@ -10,5 +10,6 @@ pub mod files;
 pub mod fs;
 pub mod kernel;
 pub mod permissions;
+pub mod plans;
 pub mod snapshots;
 pub mod transport;
