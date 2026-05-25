@@ -1,11 +1,21 @@
 //! `plan` tool — the five-op surface on top of `plans::PlanStore`.
 //!
-//! See `design/16-planning.md`. The tool takes a discriminated input
-//! (`op: "set" | "update_status" | "add_backlog" | "promote_backlog" |
-//! "archive"`), mutates the on-disk `plan.md`, appends a notebook
+//! See `design/16-planning.md`. The tool takes one of five ops
+//! (`set` | `update_status` | `add_backlog` | `promote_backlog` |
+//! `archive`), mutates the on-disk `plan.md`, appends a notebook
 //! entry, and broadcasts a `PlanUpdated` live event.
 //!
-//! Permission semantics (design §"Gate matrix"):
+//! ### Why a flat struct, not a tagged enum
+//!
+//! Anthropic's tool API rejects `oneOf` / `anyOf` / `allOf` at the
+//! top level of an input schema. A `#[serde(tag = "op")]` Rust enum
+//! is exactly what schemars renders as a top-level `oneOf`, so we
+//! flatten the input into one struct with an `op: PlanOp` enum and
+//! all per-op fields as `Option<T>`. The dispatcher validates which
+//! fields are required for each `op` and returns
+//! `ToolError::BadInput` when one is missing.
+//!
+//! ### Gate matrix
 //!
 //! | op                | L2            | L3   |
 //! | ----------------- | ------------- | ---- |
@@ -31,49 +41,80 @@ use crate::plans::{BacklogItem, Plan, PlanStep, PlanStoreError, StepStatus};
 
 // --- inputs -------------------------------------------------------------
 
+/// Discriminator for the five plan ops. Serialised as a snake_case
+/// string; renders as a flat string-enum in the schema (no oneOf).
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanOp {
+    Set,
+    UpdateStatus,
+    AddBacklog,
+    PromoteBacklog,
+    Archive,
+}
+
+/// Flat input. Each `op` value uses a different subset of the
+/// per-op fields; the dispatcher enforces that the right fields are
+/// present per op. Keeping everything optional at the schema level
+/// avoids any `oneOf`/`anyOf`/`allOf` at the top level (Anthropic
+/// rejects those) while preserving the discriminated-op surface
+/// the agent already understands.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum PlanInput {
-    /// Create or replace the entire plan. The first `set` creates the
-    /// file; subsequent `set` calls archive the previous plan in the
-    /// notebook and write the new one.
-    Set {
-        /// One sentence describing what success looks like.
-        goal: String,
-        /// Ordered list of plan steps.
-        steps: Vec<StepInput>,
-    },
-    /// Transition one step. `result` is required when status=done;
-    /// `reason` is required when status=abandoned.
-    UpdateStatus {
-        step_id: String,
-        status: String,
-        #[serde(default)]
-        result: Option<String>,
-        #[serde(default)]
-        refs: Option<Vec<String>>,
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    /// Append a backlog item.
-    AddBacklog {
-        item: String,
-        #[serde(default)]
-        source: Option<String>,
-    },
-    /// Turn an existing backlog entry into a new `planned` step.
-    PromoteBacklog {
-        backlog_id: String,
-        /// New step id (e.g. `04_log_target`). Must be unique.
-        step_id: String,
-        question: String,
-        method: String,
-        #[serde(default)]
-        risks: Option<String>,
-    },
-    /// Archive the current plan. `reason` is one of "completed",
-    /// "replaced", "user_requested" (free-form accepted, surfaced as-is).
-    Archive { reason: String },
+#[serde(deny_unknown_fields)]
+pub struct PlanInput {
+    /// Which plan operation to perform. Required.
+    pub op: PlanOp,
+
+    // --- per-op fields, all optional at the schema level ---
+    /// `set` only: one sentence describing what success looks like.
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// `set` only: ordered list of plan steps.
+    #[serde(default)]
+    pub steps: Option<Vec<StepInput>>,
+
+    /// `update_status` / `promote_backlog`: the step id to act on.
+    #[serde(default)]
+    pub step_id: Option<String>,
+    /// `update_status` only: new status
+    /// (`planned` / `approved` / `in_progress` / `done` / `abandoned`).
+    #[serde(default)]
+    pub status: Option<String>,
+    /// `update_status` only: required when `status="done"`. One-line
+    /// headline of what the step produced.
+    #[serde(default)]
+    pub result: Option<String>,
+    /// `update_status` only: notebook entry ULIDs that produced the
+    /// result.
+    #[serde(default)]
+    pub refs: Option<Vec<String>>,
+
+    /// `add_backlog`: the backlog item text.
+    #[serde(default)]
+    pub item: Option<String>,
+    /// `add_backlog` only: where the idea came from (free-form).
+    #[serde(default)]
+    pub source: Option<String>,
+
+    /// `promote_backlog` only: the `B<N>` id of the backlog row.
+    #[serde(default)]
+    pub backlog_id: Option<String>,
+    /// `promote_backlog` only: question for the new step.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// `promote_backlog` only: method for the new step.
+    #[serde(default)]
+    pub method: Option<String>,
+    /// `promote_backlog` only: optional risks.
+    #[serde(default)]
+    pub risks: Option<String>,
+
+    /// `update_status(abandoned)` / `archive`: reason text.
+    /// - `abandoned`: required, why the step is being dropped.
+    /// - `archive`: required, one of "completed", "replaced",
+    ///   "user_requested" (free-form accepted, surfaced as-is).
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -90,12 +131,20 @@ pub struct StepInput {
     pub risks: Option<String>,
 }
 
+/// Pull a required `Option<T>` field out of `PlanInput`, returning a
+/// well-shaped `ToolError::BadInput` if it's missing.
+fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
+    field.ok_or_else(|| ToolError::BadInput {
+        message: format!("plan.{op}: `{name}` is required"),
+    })
+}
+
 // --- registry entry -----------------------------------------------------
 
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "plan".into(),
-        description: "Manage the session plan in `plan.md`. Five operations: `set` (create or replace the whole plan), `update_status` (transition one step), `add_backlog` (queue an idea), `promote_backlog` (turn a backlog item into a planned step), `archive` (close the current plan). The first call before any write/multi-cell work must be `set`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). At L2 the `set`, `promote_backlog`, and `archive` ops prompt the user for approval; status updates and backlog adds are auto-approved.".into(),
+        description: "Manage the session plan in `plan.md`. One required field `op` (string) selects which operation to perform; the other fields are op-specific.\n\nOps and their required fields:\n- `set` — create or replace the whole plan. Requires `goal` (string) and `steps` (array of {id, question, method, risks?}).\n- `update_status` — transition one step. Requires `step_id` and `status` (one of `planned` | `approved` | `in_progress` | `done` | `abandoned`). `result` is required when `status=\"done\"`; `reason` is required when `status=\"abandoned\"`. `refs` (array of notebook entry ULIDs) is optional.\n- `add_backlog` — queue an idea. Requires `item`; `source` is optional.\n- `promote_backlog` — turn a backlog item into a planned step. Requires `backlog_id`, `step_id`, `question`, `method`; `risks` optional.\n- `archive` — close the current plan. Requires `reason` (e.g. \"completed\", \"replaced\", \"user_requested\").\n\nThe first call before any write/multi-cell work must be `set`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). At L2 the `set`, `promote_backlog`, and `archive` ops prompt the user for approval; status updates and backlog adds are auto-approved.".into(),
         input_schema: schema::<PlanInput>(),
     }
 }
@@ -103,7 +152,7 @@ pub fn spec() -> ToolSpec {
 // --- dispatch -----------------------------------------------------------
 
 pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome> {
-    let parsed: PlanInput = match serde_json::from_value(input.clone()) {
+    let parsed: PlanInput = match serde_json::from_value(input) {
         Ok(p) => p,
         Err(e) => {
             return Ok(ToolOutcome::err(
@@ -114,24 +163,78 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
             ));
         }
     };
-    match parsed {
-        PlanInput::Set { goal, steps } => run_set(state, goal, steps).await,
-        PlanInput::UpdateStatus {
-            step_id,
-            status,
-            result,
-            refs,
-            reason,
-        } => run_update_status(state, step_id, status, result, refs, reason).await,
-        PlanInput::AddBacklog { item, source } => run_add_backlog(state, item, source).await,
-        PlanInput::PromoteBacklog {
-            backlog_id,
-            step_id,
-            question,
-            method,
-            risks,
-        } => run_promote_backlog(state, backlog_id, step_id, question, method, risks).await,
-        PlanInput::Archive { reason } => run_archive(state, reason).await,
+    let PlanInput {
+        op,
+        goal,
+        steps,
+        step_id,
+        status,
+        result,
+        refs,
+        item,
+        source,
+        backlog_id,
+        question,
+        method,
+        risks,
+        reason,
+    } = parsed;
+    match op {
+        PlanOp::Set => {
+            let goal = match req(goal, "set", "goal") {
+                Ok(g) => g,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::set::?".into())),
+            };
+            let steps = match req(steps, "set", "steps") {
+                Ok(s) => s,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::set::?".into())),
+            };
+            run_set(state, goal, steps).await
+        }
+        PlanOp::UpdateStatus => {
+            let step_id = match req(step_id, "update_status", "step_id") {
+                Ok(s) => s,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::update_status::?".into())),
+            };
+            let status = match req(status, "update_status", "status") {
+                Ok(s) => s,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::update_status::?".into())),
+            };
+            run_update_status(state, step_id, status, result, refs, reason).await
+        }
+        PlanOp::AddBacklog => {
+            let item = match req(item, "add_backlog", "item") {
+                Ok(i) => i,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::add_backlog::?".into())),
+            };
+            run_add_backlog(state, item, source).await
+        }
+        PlanOp::PromoteBacklog => {
+            let backlog_id = match req(backlog_id, "promote_backlog", "backlog_id") {
+                Ok(b) => b,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::promote_backlog::?".into())),
+            };
+            let step_id = match req(step_id, "promote_backlog", "step_id") {
+                Ok(s) => s,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::promote_backlog::?".into())),
+            };
+            let question = match req(question, "promote_backlog", "question") {
+                Ok(q) => q,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::promote_backlog::?".into())),
+            };
+            let method = match req(method, "promote_backlog", "method") {
+                Ok(m) => m,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::promote_backlog::?".into())),
+            };
+            run_promote_backlog(state, backlog_id, step_id, question, method, risks).await
+        }
+        PlanOp::Archive => {
+            let reason = match req(reason, "archive", "reason") {
+                Ok(r) => r,
+                Err(e) => return Ok(ToolOutcome::err(e, "plan::archive::?".into())),
+            };
+            run_archive(state, reason).await
+        }
     }
 }
 
@@ -604,19 +707,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_is_one_of_with_op_discriminator() {
+    fn schema_is_flat_object_with_op_discriminator() {
+        // Anthropic rejects oneOf/anyOf/allOf at the top level. Our
+        // PlanInput must therefore be a flat object whose `op` field
+        // is the discriminator. This test guards the regression.
         let s = spec();
-        let obj = s.input_schema.as_object().unwrap();
-        let one_of = obj.get("oneOf").and_then(|v| v.as_array()).unwrap();
-        assert_eq!(one_of.len(), 5, "five ops");
-        // Each branch is an object with an `op` enum constant.
-        for branch in one_of {
-            let bobj = branch.as_object().unwrap();
-            let props = bobj.get("properties").and_then(|v| v.as_object()).unwrap();
-            let op_prop = props.get("op").and_then(|v| v.as_object()).unwrap();
-            let enum_vals = op_prop.get("enum").and_then(|v| v.as_array()).unwrap();
-            assert_eq!(enum_vals.len(), 1, "op enum is a single value");
+        let obj = s.input_schema.as_object().expect("schema is object");
+        assert_eq!(
+            obj.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "plan schema must have type=object at the root",
+        );
+        assert!(
+            !obj.contains_key("oneOf"),
+            "plan schema must not have a top-level oneOf",
+        );
+        assert!(
+            !obj.contains_key("anyOf"),
+            "plan schema must not have a top-level anyOf",
+        );
+        assert!(
+            !obj.contains_key("allOf"),
+            "plan schema must not have a top-level allOf",
+        );
+        let props = obj
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .expect("plan schema must have properties");
+        let op_prop = props
+            .get("op")
+            .and_then(|v| v.as_object())
+            .expect("plan schema must have an `op` property");
+        let enum_vals = op_prop
+            .get("enum")
+            .and_then(|v| v.as_array())
+            .expect("op must be an enum of the five op names");
+        let names: Vec<&str> = enum_vals.iter().filter_map(|v| v.as_str()).collect();
+        for expected in [
+            "set",
+            "update_status",
+            "add_backlog",
+            "promote_backlog",
+            "archive",
+        ] {
+            assert!(
+                names.contains(&expected),
+                "op enum missing `{expected}`: {names:?}",
+            );
         }
+        let required = obj
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        assert!(required.contains(&"op"), "op must be required");
     }
 
     #[test]
@@ -627,14 +771,11 @@ mod tests {
             "steps": [{"id": "01_a", "question": "q", "method": "m"}]
         });
         let parsed: PlanInput = serde_json::from_value(v).unwrap();
-        match parsed {
-            PlanInput::Set { goal, steps } => {
-                assert_eq!(goal, "x");
-                assert_eq!(steps.len(), 1);
-                assert_eq!(steps[0].id, "01_a");
-            }
-            _ => panic!("expected Set"),
-        }
+        assert_eq!(parsed.op, PlanOp::Set);
+        assert_eq!(parsed.goal.as_deref(), Some("x"));
+        let steps = parsed.steps.expect("steps");
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].id, "01_a");
     }
 
     #[test]
@@ -646,26 +787,24 @@ mod tests {
             "result": "shipped"
         });
         let parsed: PlanInput = serde_json::from_value(v).unwrap();
-        match parsed {
-            PlanInput::UpdateStatus {
-                step_id,
-                status,
-                result,
-                ..
-            } => {
-                assert_eq!(step_id, "01_a");
-                assert_eq!(status, "done");
-                assert_eq!(result.as_deref(), Some("shipped"));
-            }
-            _ => panic!("expected UpdateStatus"),
-        }
+        assert_eq!(parsed.op, PlanOp::UpdateStatus);
+        assert_eq!(parsed.step_id.as_deref(), Some("01_a"));
+        assert_eq!(parsed.status.as_deref(), Some("done"));
+        assert_eq!(parsed.result.as_deref(), Some("shipped"));
     }
 
     #[test]
-    fn input_archive_requires_reason() {
-        let v = serde_json::json!({ "op": "archive" });
+    fn input_unknown_field_is_rejected() {
+        // deny_unknown_fields means typos surface as BadInput, not
+        // silently dropped data.
+        let v = serde_json::json!({
+            "op": "set",
+            "goal": "x",
+            "steps": [],
+            "frobnicate": true
+        });
         let err = serde_json::from_value::<PlanInput>(v).unwrap_err();
-        assert!(err.to_string().contains("reason"), "{err}");
+        assert!(err.to_string().contains("frobnicate"), "{err}");
     }
 
     #[test]
@@ -678,6 +817,15 @@ mod tests {
             "method": "?"
         });
         let parsed: PlanInput = serde_json::from_value(v).unwrap();
-        assert!(matches!(parsed, PlanInput::PromoteBacklog { .. }));
+        assert_eq!(parsed.op, PlanOp::PromoteBacklog);
+        assert_eq!(parsed.backlog_id.as_deref(), Some("B1"));
+    }
+
+    #[test]
+    fn input_archive_with_reason_round_trips() {
+        let v = serde_json::json!({ "op": "archive", "reason": "completed" });
+        let parsed: PlanInput = serde_json::from_value(v).unwrap();
+        assert_eq!(parsed.op, PlanOp::Archive);
+        assert_eq!(parsed.reason.as_deref(), Some("completed"));
     }
 }

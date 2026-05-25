@@ -1071,11 +1071,15 @@ mod tests {
     }
 
     #[test]
-    fn plan_schema_has_object_root_with_one_of() {
-        // Regression test: the plan tool's input is a tagged enum that
-        // schemars emits as a bare oneOf. Without the schema() helper's
-        // post-processing, Anthropic rejects it with HTTP 400
-        // `tools.0.custom.input_schema.type: Field required`.
+    fn plan_schema_has_no_top_level_union() {
+        // Regression test against two real bugs seen in the wild:
+        // 1. `tools.0.custom.input_schema.type: Field required` — fixed
+        //    by schema()'s "force type=object at the root" patch.
+        // 2. `input_schema does not support oneOf, allOf, or anyOf at the
+        //    top level` — fixed by flattening PlanInput from a tagged
+        //    enum to a struct with `op: PlanOp` + per-op Option fields.
+        // Both must stay fixed: the plan schema must be a plain object
+        // with `type=object`, `properties`, and no top-level union keys.
         let spec = registry().into_iter().find(|s| s.name == "plan").unwrap();
         let obj = spec.input_schema.as_object().unwrap();
         assert_eq!(
@@ -1083,11 +1087,16 @@ mod tests {
             Some("object"),
             "plan schema must have type=object at the root",
         );
-        let one_of = obj
-            .get("oneOf")
-            .and_then(|v| v.as_array())
-            .expect("plan schema body should be a oneOf");
-        assert!(!one_of.is_empty(), "plan oneOf should not be empty");
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(
+                !obj.contains_key(forbidden),
+                "plan schema must not have a top-level {forbidden}",
+            );
+        }
+        assert!(
+            obj.get("properties").is_some(),
+            "plan schema must have a properties block",
+        );
     }
 
     #[test]
