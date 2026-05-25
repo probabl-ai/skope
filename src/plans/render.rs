@@ -1,8 +1,7 @@
 //! Deterministic markdown writer for `plan.md`.
 //!
 //! The contract: parsing the output of `render(p)` reproduces a `Plan`
-//! semantically equal to `p` (modulo non-content fields like
-//! `history_raw`).
+//! semantically equal to `p`.
 
 use crate::plans::types::{Plan, PlanStep, StepStatus};
 
@@ -13,25 +12,6 @@ pub fn render(plan: &Plan) -> String {
     render_status(plan, &mut out);
     out.push('\n');
     render_steps(plan, &mut out);
-
-    if !plan.backlog.is_empty() {
-        out.push('\n');
-        out.push_str("## Backlog\n");
-        for b in &plan.backlog {
-            if b.source.is_empty() {
-                out.push_str(&format!("- {}: {}\n", b.id, b.item));
-            } else {
-                out.push_str(&format!("- {}: {} — {}\n", b.id, b.item, b.source));
-            }
-        }
-    }
-
-    if !plan.history_raw.is_empty() {
-        out.push('\n');
-        out.push_str("## History\n");
-        out.push_str(plan.history_raw.trim_end());
-        out.push('\n');
-    }
 
     out
 }
@@ -49,6 +29,14 @@ fn render_status(plan: &Plan, out: &mut String) {
     }
     if !plan.approved_at.is_empty() {
         out.push_str(&format!("- Approved: {}\n", plan.approved_at));
+    }
+    if plan.finished {
+        let summary = if plan.finish_summary.is_empty() {
+            "—".to_string()
+        } else {
+            plan.finish_summary.clone()
+        };
+        out.push_str(&format!("- Finished: {summary}\n"));
     }
     let active = plan
         .active_step()
@@ -107,7 +95,7 @@ fn placeholder(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::plans::parse::parse;
-    use crate::plans::types::{BacklogItem, PlanStep, StepStatus};
+    use crate::plans::types::{PlanStep, StepStatus};
 
     #[test]
     fn round_trips_canonical_plan() {
@@ -137,18 +125,39 @@ mod tests {
                     reason: String::new(),
                 },
             ],
-            backlog: vec![BacklogItem {
-                id: "B1".into(),
-                item: "log target".into(),
-                source: "diagnostic".into(),
-            }],
-            history_raw: String::new(),
+            finished: false,
+            finish_summary: String::new(),
         };
 
         let md = render(&plan);
         let res = parse(&md);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
         assert_eq!(res.plan, plan);
+    }
+
+    #[test]
+    fn round_trips_finished_plan() {
+        let plan = Plan {
+            goal: "baseline".into(),
+            steps: vec![PlanStep {
+                id: "01_a".into(),
+                status: StepStatus::Done,
+                question: "q".into(),
+                method: "m".into(),
+                risks: "—".into(),
+                result: "r".into(),
+                refs: vec!["01H".into()],
+                reason: String::new(),
+            }],
+            finished: true,
+            finish_summary: "all done, AUC 0.82".into(),
+            ..Default::default()
+        };
+        let md = render(&plan);
+        let res = parse(&md);
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+        assert!(res.plan.finished);
+        assert_eq!(res.plan.finish_summary, "all done, AUC 0.82");
     }
 
     #[test]

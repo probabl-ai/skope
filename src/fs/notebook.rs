@@ -66,11 +66,11 @@ impl EntryKind {
             EntryKind::FileEdited { .. } => "file_edited",
             EntryKind::FileDeleted { .. } => "file_deleted",
             EntryKind::FileMoved { .. } => "file_moved",
-            EntryKind::PlanSet { .. } => "plan_set",
-            EntryKind::PlanStatusUpdate { .. } => "plan_status_update",
-            EntryKind::PlanBacklogAdded { .. } => "plan_backlog_added",
-            EntryKind::PlanBacklogPromoted { .. } => "plan_backlog_promoted",
-            EntryKind::PlanArchived { .. } => "plan_archived",
+            EntryKind::PlanCreated { .. } => "plan_created",
+            EntryKind::PlanUpdated { .. } => "plan_updated",
+            EntryKind::PlanFinished { .. } => "plan_finished",
+            EntryKind::BacklogAdded { .. } => "backlog_added",
+            EntryKind::BacklogDropped { .. } => "backlog_dropped",
         }
     }
 }
@@ -256,19 +256,19 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
     },
-    /// `plan(op="set")` — the agent (re)issued the whole plan. The full
+    /// `plan(op="create")` — the agent (re)issued the whole plan. The full
     /// step contents live on disk in `plan.md`; the entry stores a
     /// short summary so the audit log is readable on its own.
-    PlanSet {
+    PlanCreated {
         goal: String,
         step_count: usize,
-        /// Monotonic per-session version: 1 for first set, 2 for next, ...
+        /// Monotonic per-session version: 1 for first create, 2 for next…
         version: u32,
         #[serde(default, skip_serializing_if = "is_false")]
         replaced_previous: bool,
     },
-    /// `plan(op="update_status")` — one step transitioned.
-    PlanStatusUpdate {
+    /// `plan(op="update")` — one step transitioned.
+    PlanUpdated {
         step_id: String,
         from: String,
         to: String,
@@ -279,22 +279,23 @@ pub enum EntryKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// `plan(op="add_backlog")` — a backlog item was appended.
-    PlanBacklogAdded {
+    /// `plan(op="finish")` — current plan was finished with the agent's
+    /// summary. The user confirmed the summary at L2 (or auto at L3).
+    PlanFinished {
+        summary: String,
+    },
+    /// `backlog(op="add")` — a workspace-level backlog item was created
+    /// during this session. Audit trail of which session added it.
+    BacklogAdded {
         id: String,
         item: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
-    /// `plan(op="promote_backlog")` — a backlog item became a step.
-    PlanBacklogPromoted {
-        backlog_id: String,
-        step_id: String,
-        item: String,
-    },
-    /// `plan(op="archive")` — current plan is archived (complete,
-    /// replaced, or user-requested).
-    PlanArchived {
+    /// `backlog(op="drop")` — a backlog item was tombstoned (moved from
+    /// Open to Dropped) during this session.
+    BacklogDropped {
+        id: String,
         reason: String,
     },
 }

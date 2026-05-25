@@ -64,16 +64,11 @@ pub struct PlanStep {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BacklogItem {
-    /// Stable `B<N>` index, monotonic.
-    pub id: String,
-    pub item: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source: String,
-}
-
 /// The full plan as the agent and UI see it.
+///
+/// Per `design/16-planning.md` v2: plan carries only commitments
+/// (Status + Steps). Free-floating ideas live in a separate workspace
+/// artifact; see `design/17-backlog.md` and `src/backlog/`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub goal: String,
@@ -85,12 +80,17 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub approved_at: String,
     pub steps: Vec<PlanStep>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub backlog: Vec<BacklogItem>,
-    /// Free-form narrative the parser saw under `## History` (kept
-    /// verbatim so the writer round-trips ragged input).
+    /// True once `plan.finish` has been called (or the plan auto-idled
+    /// with all steps `done|abandoned`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub finished: bool,
+    /// One-line summary the agent supplied at `plan.finish`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub history_raw: String,
+    pub finish_summary: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 impl Plan {
@@ -135,18 +135,6 @@ impl Plan {
 
     pub fn step_mut(&mut self, id: &str) -> Option<&mut PlanStep> {
         self.steps.iter_mut().find(|s| s.id == id)
-    }
-
-    /// Next free `B<N>` index for a new backlog item. Stable: doesn't
-    /// renumber on removal.
-    pub fn next_backlog_id(&self) -> String {
-        let max = self
-            .backlog
-            .iter()
-            .filter_map(|b| b.id.strip_prefix('B').and_then(|n| n.parse::<u32>().ok()))
-            .max()
-            .unwrap_or(0);
-        format!("B{}", max + 1)
     }
 }
 

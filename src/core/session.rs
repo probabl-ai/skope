@@ -183,7 +183,7 @@ impl SessionHandle {
     }
 
     /// Bump the plan version counter and return the new value. Used by
-    /// `plan(op="set")` to stamp `PlanSet { version }` entries.
+    /// `plan(op="create")` to stamp `PlanCreated { version }` entries.
     pub fn next_plan_version(&self) -> u32 {
         let next = self.inner.plan_version.fetch_add(1, Ordering::SeqCst) + 1;
         next as u32

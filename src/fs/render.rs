@@ -433,7 +433,7 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             out.push_str("</file_moved>\n");
         }
-        EntryKind::PlanSet {
+        EntryKind::PlanCreated {
             goal,
             step_count,
             version,
@@ -446,7 +446,7 @@ fn write_entry(out: &mut String, entry: &Entry) {
             };
             let _ = writeln!(
                 out,
-                "<plan_set id=\"{}\" version=\"{}\" steps=\"{}\"{replaced}>",
+                "<plan_created id=\"{}\" version=\"{}\" steps=\"{}\"{replaced}>",
                 escape_attr(&entry.id),
                 version,
                 step_count,
@@ -454,9 +454,9 @@ fn write_entry(out: &mut String, entry: &Entry) {
             out.push_str("  <goal>");
             out.push_str(&escape_text(goal));
             out.push_str("</goal>\n");
-            out.push_str("</plan_set>\n");
+            out.push_str("</plan_created>\n");
         }
-        EntryKind::PlanStatusUpdate {
+        EntryKind::PlanUpdated {
             step_id,
             from,
             to,
@@ -466,7 +466,7 @@ fn write_entry(out: &mut String, entry: &Entry) {
         } => {
             let _ = writeln!(
                 out,
-                "<plan_status_update id=\"{}\" step=\"{}\" from=\"{}\" to=\"{}\">",
+                "<plan_updated id=\"{}\" step=\"{}\" from=\"{}\" to=\"{}\">",
                 escape_attr(&entry.id),
                 escape_attr(step_id),
                 escape_attr(from),
@@ -485,13 +485,20 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 out.push_str(&escape_text(r));
                 out.push_str("</reason>\n");
             }
-            out.push_str("</plan_status_update>\n");
+            out.push_str("</plan_updated>\n");
         }
-        EntryKind::PlanBacklogAdded { id, item, source } => {
+        EntryKind::PlanFinished { summary } => {
+            let _ = writeln!(out, "<plan_finished id=\"{}\">", escape_attr(&entry.id));
+            out.push_str("  <summary>");
+            out.push_str(&escape_text(summary));
+            out.push_str("</summary>\n");
+            out.push_str("</plan_finished>\n");
+        }
+        EntryKind::BacklogAdded { id, item, source } => {
             let src = source.as_deref().unwrap_or("");
             let _ = writeln!(
                 out,
-                "<plan_backlog_added id=\"{}\" item_id=\"{}\" source=\"{}\">",
+                "<backlog_added id=\"{}\" item_id=\"{}\" source=\"{}\">",
                 escape_attr(&entry.id),
                 escape_attr(id),
                 escape_attr(src),
@@ -499,32 +506,19 @@ fn write_entry(out: &mut String, entry: &Entry) {
             out.push_str("  <item>");
             out.push_str(&escape_text(item));
             out.push_str("</item>\n");
-            out.push_str("</plan_backlog_added>\n");
+            out.push_str("</backlog_added>\n");
         }
-        EntryKind::PlanBacklogPromoted {
-            backlog_id,
-            step_id,
-            item,
-        } => {
+        EntryKind::BacklogDropped { id, reason } => {
             let _ = writeln!(
                 out,
-                "<plan_backlog_promoted id=\"{}\" backlog_id=\"{}\" step_id=\"{}\">",
+                "<backlog_dropped id=\"{}\" item_id=\"{}\">",
                 escape_attr(&entry.id),
-                escape_attr(backlog_id),
-                escape_attr(step_id),
+                escape_attr(id),
             );
-            out.push_str("  <item>");
-            out.push_str(&escape_text(item));
-            out.push_str("</item>\n");
-            out.push_str("</plan_backlog_promoted>\n");
-        }
-        EntryKind::PlanArchived { reason } => {
-            let _ = writeln!(
-                out,
-                "<plan_archived id=\"{}\" reason=\"{}\"/>",
-                escape_attr(&entry.id),
-                escape_attr(reason),
-            );
+            out.push_str("  <reason>");
+            out.push_str(&escape_text(reason));
+            out.push_str("</reason>\n");
+            out.push_str("</backlog_dropped>\n");
         }
     }
 }
@@ -921,15 +915,15 @@ mod tests {
     }
 
     #[test]
-    fn renders_plan_set_with_goal_and_version() {
-        let e = entry(EntryKind::PlanSet {
+    fn renders_plan_created_with_goal_and_version() {
+        let e = entry(EntryKind::PlanCreated {
             goal: "find baseline".into(),
             step_count: 3,
             version: 2,
             replaced_previous: true,
         });
         let xml = render_entry(&e);
-        assert!(xml.contains("<plan_set"), "{xml}");
+        assert!(xml.contains("<plan_created"), "{xml}");
         assert!(xml.contains("version=\"2\""), "{xml}");
         assert!(xml.contains("steps=\"3\""), "{xml}");
         assert!(xml.contains("replaced=\"true\""), "{xml}");
@@ -937,8 +931,8 @@ mod tests {
     }
 
     #[test]
-    fn renders_plan_status_update_with_refs() {
-        let e = entry(EntryKind::PlanStatusUpdate {
+    fn renders_plan_updated_with_refs() {
+        let e = entry(EntryKind::PlanUpdated {
             step_id: "01_a".into(),
             from: "in_progress".into(),
             to: "done".into(),
@@ -947,6 +941,7 @@ mod tests {
             reason: None,
         });
         let xml = render_entry(&e);
+        assert!(xml.contains("<plan_updated"), "{xml}");
         assert!(xml.contains("step=\"01_a\""), "{xml}");
         assert!(xml.contains("from=\"in_progress\" to=\"done\""), "{xml}");
         assert!(xml.contains("<result>50k rows</result>"), "{xml}");
@@ -954,42 +949,54 @@ mod tests {
     }
 
     #[test]
-    fn renders_plan_backlog_promoted() {
-        let e = entry(EntryKind::PlanBacklogPromoted {
-            backlog_id: "B2".into(),
-            step_id: "03_log_target".into(),
-            item: "log-transform target".into(),
+    fn renders_plan_finished_with_summary() {
+        let e = entry(EntryKind::PlanFinished {
+            summary: "baseline AUC 0.82".into(),
         });
         let xml = render_entry(&e);
-        assert!(xml.contains("backlog_id=\"B2\""), "{xml}");
-        assert!(xml.contains("step_id=\"03_log_target\""), "{xml}");
-        assert!(xml.contains("<item>log-transform target</item>"), "{xml}");
+        assert!(xml.contains("<plan_finished"), "{xml}");
+        assert!(
+            xml.contains("<summary>baseline AUC 0.82</summary>"),
+            "{xml}"
+        );
     }
 
     #[test]
-    fn renders_plan_archived() {
-        let e = entry(EntryKind::PlanArchived {
-            reason: "completed".into(),
+    fn renders_backlog_added_and_dropped() {
+        let added = entry(EntryKind::BacklogAdded {
+            id: "B1".into(),
+            item: "log target".into(),
+            source: Some("diagnostic".into()),
         });
-        let xml = render_entry(&e);
-        assert!(xml.contains("<plan_archived"), "{xml}");
-        assert!(xml.contains("reason=\"completed\""), "{xml}");
+        let xml = render_entry(&added);
+        assert!(xml.contains("<backlog_added"), "{xml}");
+        assert!(xml.contains("item_id=\"B1\""), "{xml}");
+        assert!(xml.contains("source=\"diagnostic\""), "{xml}");
+
+        let dropped = entry(EntryKind::BacklogDropped {
+            id: "B1".into(),
+            reason: "superseded".into(),
+        });
+        let xml = render_entry(&dropped);
+        assert!(xml.contains("<backlog_dropped"), "{xml}");
+        assert!(xml.contains("item_id=\"B1\""), "{xml}");
+        assert!(xml.contains("<reason>superseded</reason>"), "{xml}");
     }
 
     #[test]
-    fn type_name_covers_new_plan_variants() {
+    fn type_name_covers_new_plan_and_backlog_variants() {
         let cases = [
             (
-                EntryKind::PlanSet {
+                EntryKind::PlanCreated {
                     goal: "g".into(),
                     step_count: 1,
                     version: 1,
                     replaced_previous: false,
                 },
-                "plan_set",
+                "plan_created",
             ),
             (
-                EntryKind::PlanStatusUpdate {
+                EntryKind::PlanUpdated {
                     step_id: "01".into(),
                     from: "planned".into(),
                     to: "approved".into(),
@@ -997,29 +1004,28 @@ mod tests {
                     refs: Vec::new(),
                     reason: None,
                 },
-                "plan_status_update",
+                "plan_updated",
             ),
             (
-                EntryKind::PlanBacklogAdded {
+                EntryKind::PlanFinished {
+                    summary: "s".into(),
+                },
+                "plan_finished",
+            ),
+            (
+                EntryKind::BacklogAdded {
                     id: "B1".into(),
                     item: "x".into(),
                     source: None,
                 },
-                "plan_backlog_added",
+                "backlog_added",
             ),
             (
-                EntryKind::PlanBacklogPromoted {
-                    backlog_id: "B1".into(),
-                    step_id: "02".into(),
-                    item: "x".into(),
+                EntryKind::BacklogDropped {
+                    id: "B1".into(),
+                    reason: "r".into(),
                 },
-                "plan_backlog_promoted",
-            ),
-            (
-                EntryKind::PlanArchived {
-                    reason: "completed".into(),
-                },
-                "plan_archived",
+                "backlog_dropped",
             ),
         ];
         for (kind, name) in cases {

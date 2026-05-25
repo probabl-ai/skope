@@ -8,7 +8,7 @@
 //! Hand-rolled because the file format is small and we want exact
 //! control over leniency.
 
-use crate::plans::types::{BacklogItem, Plan, PlanStep, PlanWarning, StepStatus};
+use crate::plans::types::{Plan, PlanStep, PlanWarning, StepStatus};
 
 pub struct ParseResult {
     pub plan: Plan,
@@ -47,13 +47,12 @@ pub fn parse(src: &str) -> ParseResult {
         ));
     }
 
-    if let Some(backlog) = sections.get("Backlog") {
-        parse_backlog(backlog, &mut plan, &mut warnings);
-    }
-
-    if let Some(history) = sections.get("History") {
-        plan.history_raw = history.trim().to_string();
-    }
+    // Backlog and History sections are no longer part of the plan
+    // (design 16 v2: plan is pure commitments). If they appear in a
+    // hand-edited file we ignore them silently — the user is on their
+    // own re-curating those into the workspace backlog.
+    let _ = sections.get("Backlog");
+    let _ = sections.get("History");
 
     ParseResult { plan, warnings }
 }
@@ -110,6 +109,14 @@ fn parse_status(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
             "goal" => plan.goal = val,
             "created" => plan.created_at = val,
             "approved" => plan.approved_at = val,
+            "finished" => {
+                // "Finished: <ts> — <summary>" OR just "Finished: <summary>".
+                plan.finished = !val.is_empty();
+                plan.finish_summary = match val.split_once(" — ") {
+                    Some((_, summary)) => summary.trim().to_string(),
+                    None => val,
+                };
+            }
             "active step" | "progress" => {
                 // Derived fields; ignored on read so they stay in sync
                 // with the actual step list on the next render.
@@ -141,49 +148,6 @@ fn parse_steps(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
     }
     if let Some(buf) = current {
         plan.steps.push(buf.into_step(warnings));
-    }
-}
-
-fn parse_backlog(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
-    let mut next_idx: u32 = 1;
-    for raw in body.lines() {
-        let line = raw.trim();
-        let Some(rest) = line.strip_prefix("- ") else {
-            continue;
-        };
-        // Format: `B<N>: <item> — <source>` OR `<item> — <source>` OR `<item>`.
-        let (id, body) = if let Some(after) = rest.strip_prefix('B') {
-            if let Some((num, tail)) = after.split_once(':') {
-                if let Ok(n) = num.trim().parse::<u32>() {
-                    next_idx = next_idx.max(n + 1);
-                    (format!("B{n}"), tail.trim().to_string())
-                } else {
-                    (format!("B{next_idx}"), rest.to_string())
-                }
-            } else {
-                (format!("B{next_idx}"), rest.to_string())
-            }
-        } else {
-            (format!("B{next_idx}"), rest.to_string())
-        };
-        let (item, source) = match body.split_once(" — ") {
-            Some((i, s)) => (i.trim().to_string(), s.trim().to_string()),
-            None => (body.trim().to_string(), String::new()),
-        };
-        if item.is_empty() {
-            warnings.push(PlanWarning::new(
-                format!("backlog:{id}"),
-                "empty backlog item; skipped",
-            ));
-            continue;
-        }
-        next_idx = next_idx.max(
-            id.strip_prefix('B')
-                .and_then(|n| n.parse::<u32>().ok())
-                .unwrap_or(0)
-                + 1,
-        );
-        plan.backlog.push(BacklogItem { id, item, source });
     }
 }
 
@@ -373,9 +337,6 @@ mod tests {
 **Risks:** class imbalance.
 **Result:** —
 **Refs:** —
-
-## Backlog
-- B1: log-transform target — parking until baseline calibrates
 "#;
         let res = parse(src);
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
@@ -386,8 +347,6 @@ mod tests {
         assert_eq!(res.plan.steps[0].status, StepStatus::Done);
         assert_eq!(res.plan.steps[0].refs, vec!["01HQM", "01HQN"]);
         assert_eq!(res.plan.steps[1].status, StepStatus::InProgress);
-        assert_eq!(res.plan.backlog.len(), 1);
-        assert_eq!(res.plan.backlog[0].id, "B1");
     }
 
     #[test]
@@ -462,18 +421,20 @@ mod tests {
     }
 
     #[test]
-    fn next_backlog_id_skips_used() {
-        let mut p = Plan::default();
-        p.backlog.push(BacklogItem {
-            id: "B1".into(),
-            item: "a".into(),
-            source: String::new(),
-        });
-        p.backlog.push(BacklogItem {
-            id: "B3".into(),
-            item: "c".into(),
-            source: String::new(),
-        });
-        assert_eq!(p.next_backlog_id(), "B4");
+    fn parses_finished_line() {
+        let src = r#"# Plan
+## Status
+- Goal: x
+- Finished: 2026-05-25T13:00:00Z — baseline done, AUC 0.82
+## Steps
+### 01_a — done
+**Question:** q
+**Method:** m
+**Risks:** —
+**Result:** r
+"#;
+        let res = parse(src);
+        assert!(res.plan.finished);
+        assert_eq!(res.plan.finish_summary, "baseline done, AUC 0.82");
     }
 }

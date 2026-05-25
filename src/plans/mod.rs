@@ -4,9 +4,12 @@
 //! drafts it via the `plan` tool, the user approves it at L2 (auto at L3),
 //! and the agent works against it for the rest of the session.
 //!
+//! Plan is pure commitments — Status + Steps. Free-floating ideas live
+//! in a separate workspace-scoped backlog (see `src/backlog/` and
+//! `design/17-backlog.md`).
+//!
 //! Layout:
-//! - `types`: `Plan`, `PlanStep`, `StepStatus`, `BacklogItem`,
-//!   `PlanWarning`. All `Serialize` so the WS layer can broadcast them.
+//! - `types`: `Plan`, `PlanStep`, `StepStatus`, `PlanWarning`.
 //! - `parse`: lenient markdown parser. Accepts ragged input, emits
 //!   warnings for missing/coerced fields.
 //! - `render`: deterministic markdown writer. The output is the input
@@ -22,4 +25,4 @@ mod types;
 pub use parse::{parse, ParseResult};
 pub use render::render;
 pub use store::{PlanStore, PlanStoreError};
-pub use types::{BacklogItem, Plan, PlanStep, PlanWarning, StepStatus};
+pub use types::{Plan, PlanStep, PlanWarning, StepStatus};

@@ -98,7 +98,7 @@ const planSummary = () => {
 const renderPlanBody = () => {
   if (!currentPlan || (!currentPlan.goal && (currentPlan.steps || []).length === 0)) {
     planBodyEl.innerHTML =
-      '<p class="plan-empty muted">No plan yet. The agent will create one with <code>plan(op="set", ...)</code> on its first non-trivial action.</p>';
+      '<p class="plan-empty muted">No plan yet. The agent will create one with <code>plan(op="create", ...)</code> on its first non-trivial action.</p>';
     return;
   }
   const p = currentPlan;
@@ -498,35 +498,56 @@ const renderPlanEntry = (entry) => {
   li.id = entryCardId(entry.id);
   const label = (() => {
     switch (entry.type) {
-      case "plan_set":
-        return entry.replaced_previous ? "plan replaced" : "plan set";
-      case "plan_status_update":
+      case "plan_created":
+        return entry.replaced_previous ? "plan replaced" : "plan created";
+      case "plan_updated":
         return `step ${entry.step_id}: ${entry.from} → ${entry.to}`;
-      case "plan_backlog_added":
+      case "plan_finished":
+        return "plan finished";
+      case "backlog_added":
         return `backlog ${entry.id}`;
-      case "plan_backlog_promoted":
-        return `${entry.backlog_id} → step ${entry.step_id}`;
-      case "plan_archived":
-        return `plan archived (${entry.reason})`;
+      case "backlog_dropped":
+        return `backlog ${entry.id} dropped`;
       default:
         return entry.type;
     }
   })();
-  li.appendChild(makeHeader("plan", entry.ts, entry.id));
+  const headerLabel = entry.type.startsWith("backlog_") ? "backlog" : "plan";
+  li.appendChild(makeHeader(headerLabel, entry.ts, entry.id));
   const info = document.createElement("div");
   info.className = "turn-info";
   info.textContent = label;
   li.appendChild(info);
-  if (entry.type === "plan_set" && entry.goal) {
+  if (entry.type === "plan_created" && entry.goal) {
     const goal = document.createElement("div");
     goal.className = "plan-card-goal muted";
     goal.textContent = entry.goal;
     li.appendChild(goal);
   }
-  if (entry.type === "plan_status_update" && entry.result) {
+  if (entry.type === "plan_updated" && entry.result) {
     const r = document.createElement("div");
     r.className = "plan-card-result muted";
     r.textContent = entry.result;
+    li.appendChild(r);
+  }
+  if (entry.type === "plan_finished" && entry.summary) {
+    const s = document.createElement("div");
+    s.className = "plan-card-result muted";
+    s.textContent = entry.summary;
+    li.appendChild(s);
+  }
+  if (entry.type === "backlog_added" && entry.item) {
+    const item = document.createElement("div");
+    item.className = "plan-card-result muted";
+    item.textContent = entry.source
+      ? `${entry.item} — ${entry.source}`
+      : entry.item;
+    li.appendChild(item);
+  }
+  if (entry.type === "backlog_dropped" && entry.reason) {
+    const r = document.createElement("div");
+    r.className = "plan-card-result muted";
+    r.textContent = entry.reason;
     li.appendChild(r);
   }
   return li;
@@ -1226,11 +1247,11 @@ const renderEntry = (entry) => {
       scrollIfAtBottom();
       return;
     }
-    case "plan_set":
-    case "plan_status_update":
-    case "plan_backlog_added":
-    case "plan_backlog_promoted":
-    case "plan_archived": {
+    case "plan_created":
+    case "plan_updated":
+    case "plan_finished":
+    case "backlog_added":
+    case "backlog_dropped": {
       entriesEl.appendChild(renderPlanEntry(entry));
       setCount(count + 1);
       scrollIfAtBottom();
