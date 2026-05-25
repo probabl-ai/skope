@@ -17,7 +17,7 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tracing::{debug, info_span, warn, Instrument};
 
-use crate::agent::context::{build_messages, ToolCallTrace, SYSTEM_PROMPT};
+use crate::agent::context::{build_messages, inject_plan, ToolCallTrace, SYSTEM_PROMPT};
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::provider::{Message, Provider, ProviderError, ProviderEvent};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
@@ -173,7 +173,10 @@ async fn run_agent_inner(
         iterations += 1;
 
         let entries = state.read_all();
-        let messages = build_messages(&entries, &traces);
+        let mut messages = build_messages(&entries, &traces);
+        if let Ok((plan, warnings)) = state.plan_store().current() {
+            messages = inject_plan(messages, &plan, &warnings);
+        }
 
         // Stream one provider turn (with retry on transient errors).
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);

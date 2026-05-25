@@ -16,8 +16,60 @@ use std::collections::HashMap;
 use crate::agent::provider::{Message, MessageBlock, Role};
 use crate::fs::notebook::{Entry, EntryKind};
 use crate::fs::render::render_entry;
+use crate::plans::{Plan, PlanWarning};
 
 pub const SYSTEM_PROMPT: &str = include_str!("system.md");
+
+/// Append the current plan + any parser warnings to the last user
+/// message (or a new trailing user message if there isn't one). The
+/// agent reads `<current_plan>` and `<plan_warnings>` on every turn so
+/// it can pick up status and detect drift between disk and memory.
+pub fn inject_plan(
+    mut messages: Vec<Message>,
+    plan: &Plan,
+    warnings: &[PlanWarning],
+) -> Vec<Message> {
+    if plan.steps.is_empty() && plan.goal.is_empty() && warnings.is_empty() {
+        return messages;
+    }
+    let body = render_plan_block(plan, warnings);
+    let block = MessageBlock::Text { text: body };
+    match messages.last_mut() {
+        Some(m) if m.role == Role::User => {
+            m.content.push(block);
+        }
+        _ => {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            });
+        }
+    }
+    messages
+}
+
+fn render_plan_block(plan: &Plan, warnings: &[PlanWarning]) -> String {
+    let plan_md = crate::plans::render(plan);
+    let mut out = String::with_capacity(plan_md.len() + 128);
+    out.push_str("<current_plan>\n");
+    out.push_str(&plan_md);
+    if !plan_md.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("</current_plan>");
+    if !warnings.is_empty() {
+        out.push_str("\n<plan_warnings>\n");
+        for w in warnings {
+            out.push_str("- ");
+            out.push_str(&w.scope);
+            out.push_str(": ");
+            out.push_str(&w.message);
+            out.push('\n');
+        }
+        out.push_str("</plan_warnings>");
+    }
+    out
+}
 
 /// Replay metadata for a single tool dispatch performed in the active
 /// agent run. Attached to the notebook entry by id so subsequent loop
@@ -268,6 +320,77 @@ mod tests {
             msgs[2].content[0],
             MessageBlock::ToolResult { .. }
         ));
+    }
+
+    #[test]
+    fn inject_plan_appends_to_last_user_message() {
+        use crate::plans::{Plan, PlanStep, StepStatus};
+        let plan = Plan {
+            goal: "find baseline".into(),
+            steps: vec![PlanStep {
+                id: "01_a".into(),
+                status: StepStatus::Approved,
+                question: "q".into(),
+                method: "m".into(),
+                risks: "—".into(),
+                result: String::new(),
+                refs: Vec::new(),
+                reason: String::new(),
+            }],
+            ..Default::default()
+        };
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text {
+                text: "hello".into(),
+            }],
+        }];
+        let out = super::inject_plan(msgs, &plan, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, Role::User);
+        assert_eq!(out[0].content.len(), 2);
+        match &out[0].content[1] {
+            MessageBlock::Text { text } => {
+                assert!(text.contains("<current_plan>"), "got: {text}");
+                assert!(text.contains("Goal: find baseline"), "got: {text}");
+                assert!(text.contains("### 01_a"), "got: {text}");
+                assert!(!text.contains("<plan_warnings>"), "no warnings");
+            }
+            other => panic!("expected Text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inject_plan_skips_empty_plan() {
+        use crate::plans::Plan;
+        let plan = Plan::default();
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text { text: "hi".into() }],
+        }];
+        let out = super::inject_plan(msgs, &plan, &[]);
+        assert_eq!(out.len(), 1, "no extra message appended");
+        assert_eq!(out[0].content.len(), 1, "no extra block appended");
+        match &out[0].content[0] {
+            MessageBlock::Text { text } => assert_eq!(text, "hi"),
+            other => panic!("expected unchanged text block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn inject_plan_includes_warnings_block() {
+        use crate::plans::{Plan, PlanWarning};
+        let plan = Plan {
+            goal: "g".into(),
+            ..Default::default()
+        };
+        let warns = vec![PlanWarning::new("step:01_a", "missing Method")];
+        let out = super::inject_plan(vec![], &plan, &warns);
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert!(text.contains("<plan_warnings>"), "got: {text}");
+        assert!(text.contains("step:01_a: missing Method"), "got: {text}");
     }
 
     #[test]
