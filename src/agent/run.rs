@@ -56,60 +56,29 @@ fn ensure_user_last(messages: &mut Vec<Message>) {
     }
 }
 
-fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
-    match name {
-        "cell_run" => {
-            let code = input.get("code").and_then(|c| c.as_str()).unwrap_or("");
-            format!("cell_run::{}", code.trim())
-        }
-        "read" => {
-            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
-            let range = match input.get("range") {
-                Some(r) => {
-                    let s = r.get("start").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let e = r.get("end").and_then(|v| v.as_u64()).unwrap_or(0);
-                    format!("{s}-{e}")
-                }
-                None => String::new(),
-            };
-            format!("read::{path}::{range}")
-        }
-        "glob" => {
-            let pattern = input.get("pattern").and_then(|c| c.as_str()).unwrap_or("");
-            format!("glob::{pattern}")
-        }
-        "grep" => {
-            let pattern = input.get("pattern").and_then(|c| c.as_str()).unwrap_or("");
-            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
-            format!("grep::{pattern}::{path}")
-        }
-        "file_create" => {
-            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
-            format!("file_create::{path}")
-        }
-        "file_edit" => {
-            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
-            let old = input
-                .get("old_string")
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            let new = input
-                .get("new_string")
-                .and_then(|c| c.as_str())
-                .unwrap_or("");
-            format!("file_edit::{path}::{old}::{new}")
-        }
-        "file_delete" => {
-            let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
-            format!("file_delete::{path}")
-        }
-        "file_move" => {
-            let from = input.get("from").and_then(|c| c.as_str()).unwrap_or("");
-            let to = input.get("to").and_then(|c| c.as_str()).unwrap_or("");
-            format!("file_move::{from}::{to}")
-        }
-        other => format!("{other}::{input}"),
-    }
+/// Doom-loop key derived from *what came back*, not what was asked.
+///
+/// The old input-based key was easily defeated by tiny argument
+/// variations (`glob data/*` → `glob data/**` → `glob data/**/*`): the
+/// model spins on the same intent while the streak keeps resetting.
+///
+/// Keying on `(tool, outcome_tag)` catches the real failure mode:
+/// "the world isn't changing." Three consecutive globs that all return
+/// zero matches trip regardless of which pattern variant was used.
+///
+/// `outcome_tag`:
+/// - `error`     → tool returned `is_error = true`
+/// - `empty`     → glob/grep with zero matches
+/// - `ok`        → everything else
+fn doom_key_for_outcome(name: &str, outcome_content: &str, is_error: bool) -> String {
+    let tag = if is_error {
+        "error"
+    } else if matches!(name, "glob" | "grep") && outcome_content.contains("matches=\"0\"") {
+        "empty"
+    } else {
+        "ok"
+    };
+    format!("{name}::{tag}")
 }
 
 fn observe_capture(
@@ -332,32 +301,6 @@ async fn run_agent_inner(
         if is_bookkeeping {
             // Refund the iteration we charged at the top of the loop.
             iterations = iterations.saturating_sub(1);
-        } else {
-            // Doom-loop check first (cheap; before running anything).
-            let provisional_key = doom_key_for(&tool_name, &tool_input);
-            match doom.observe(&provisional_key) {
-                DoomCheck::Continue => {}
-                DoomCheck::Tripped { repeats } => {
-                    state
-                        .append(EntryKind::DoomLoop {
-                            tool: tool_name.clone(),
-                            repeats,
-                        })
-                        .await?;
-                    // Inject an instructive tool_result via a synthetic entry
-                    // so the model has feedback in its next turn. We add it as
-                    // a user_intent rather than a real tool_result because we
-                    // didn't actually call the tool. Simplest path.
-                    state
-                        .append(EntryKind::UserIntent {
-                            text: format!(
-                                "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
-                            ),
-                        })
-                        .await?;
-                    continue;
-                }
-            }
         }
 
         // Dispatch the tool. Outcome is rendered XML; the model will see it
@@ -376,12 +319,40 @@ async fn run_agent_inner(
                 continue;
             }
         };
-        // Successful (non-error) progress between calls clears the doom
-        // streak: the detector is for "stuck", not "retried twice and
-        // got it right on the third try". Bookkeeping tools never feed
-        // the detector, so no need to reset on those.
-        if !is_bookkeeping && !outcome.is_error {
-            doom.reset();
+
+        // Doom-loop check, keyed on the *outcome*, not the input. The
+        // input-keyed version is trivially defeated by argument jiggling
+        // (`glob data/*` → `glob data/**` → `glob data/**/*`) — same
+        // intent, same empty result, different key, streak resets.
+        // Outcome-keyed catches the real symptom: nothing is changing.
+        // Bookkeeping tools never feed the detector.
+        if !is_bookkeeping {
+            let key = doom_key_for_outcome(&tool_name, &outcome.content, outcome.is_error);
+            match doom.observe(&key) {
+                DoomCheck::Continue => {}
+                DoomCheck::Tripped { repeats } => {
+                    state
+                        .append(EntryKind::DoomLoop {
+                            tool: tool_name.clone(),
+                            repeats,
+                        })
+                        .await?;
+                    state
+                        .append(EntryKind::UserIntent {
+                            text: format!(
+                                "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
+                            ),
+                        })
+                        .await?;
+                    // Re-arm the detector so a fresh streak is needed
+                    // to trip again. Without this, the streak stays
+                    // latched at 3+ and every subsequent call trips
+                    // (or — if the model jiggles its key — the
+                    // detector is silently stuck pointing at a stale
+                    // streak that will never reset).
+                    doom.reset();
+                }
+            }
         }
         // For lossy-summary tools (read/glob/grep), record an in-memory
         // trace so the next iteration can rebuild the tool_use+tool_result
@@ -541,7 +512,8 @@ async fn stream_with_retry(
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_user_last, Message, MessageBlock, Role};
+    use super::{doom_key_for_outcome, ensure_user_last, Message, MessageBlock, Role};
+    use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 
     #[test]
     fn ensure_user_last_appends_when_last_is_assistant() {
@@ -577,5 +549,72 @@ mod tests {
         let mut msgs: Vec<Message> = Vec::new();
         ensure_user_last(&mut msgs);
         assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn outcome_key_collapses_empty_glob_across_patterns() {
+        // Three glob calls with different patterns, all returning zero
+        // matches, must trip doom. This is the failure mode that the
+        // old input-keyed detector missed.
+        let mut d = DoomLoopDetector::new();
+        let empty1 = "<glob pattern=\"data/*\" matches=\"0\">\n</glob>\n";
+        let empty2 = "<glob pattern=\"data/**\" matches=\"0\">\n</glob>\n";
+        let empty3 = "<glob pattern=\"src/**/*.py\" matches=\"0\">\n</glob>\n";
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("glob", empty1, false)),
+            DoomCheck::Continue
+        ));
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("glob", empty2, false)),
+            DoomCheck::Continue
+        ));
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("glob", empty3, false)),
+            DoomCheck::Tripped { repeats: 3 }
+        ));
+    }
+
+    #[test]
+    fn outcome_key_distinguishes_empty_from_nonempty_glob() {
+        // A non-empty glob between two empty ones breaks the streak —
+        // the model is making progress.
+        let mut d = DoomLoopDetector::new();
+        let empty = "<glob pattern=\"x\" matches=\"0\">\n</glob>\n";
+        let some = "<glob pattern=\"y\" matches=\"3\">\n  <path>a</path>\n</glob>\n";
+        d.observe(&doom_key_for_outcome("glob", empty, false));
+        d.observe(&doom_key_for_outcome("glob", some, false));
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("glob", empty, false)),
+            DoomCheck::Continue
+        ));
+    }
+
+    #[test]
+    fn outcome_key_uses_tool_name_so_tools_dont_cross_pollinate() {
+        // An empty glob and an empty grep should not be treated as
+        // the same key — they're different tools with different
+        // semantics.
+        let mut d = DoomLoopDetector::new();
+        let empty_glob = "<glob pattern=\"x\" matches=\"0\"></glob>";
+        let empty_grep = "<grep pattern=\"y\" matches=\"0\"></grep>";
+        d.observe(&doom_key_for_outcome("glob", empty_glob, false));
+        d.observe(&doom_key_for_outcome("grep", empty_grep, false));
+        // Two observations of *different* keys: streak should be 1.
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("grep", empty_grep, false)),
+            DoomCheck::Continue
+        ));
+    }
+
+    #[test]
+    fn outcome_key_treats_errors_as_their_own_class() {
+        let mut d = DoomLoopDetector::new();
+        let err_xml = "<tool_error type=\"not-found\"/>";
+        d.observe(&doom_key_for_outcome("read", err_xml, true));
+        d.observe(&doom_key_for_outcome("read", err_xml, true));
+        assert!(matches!(
+            d.observe(&doom_key_for_outcome("read", err_xml, true)),
+            DoomCheck::Tripped { repeats: 3 }
+        ));
     }
 }
