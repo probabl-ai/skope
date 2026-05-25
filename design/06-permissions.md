@@ -95,12 +95,13 @@ tests/**
 data/README.md
 pyproject.toml
 .gitignore
-notebooks/<session-id>/**
 ```
 
 Reads are not restricted by path (apart from a small block-list for
-`.git/**`, `.venv/**`, `target/**`, `node_modules/**`, and dotfiles
-under hidden directories).
+`.git/**`, `.skope/**`, `.venv/**`, `target/**`, `node_modules/**`,
+and dotfiles under hidden directories). `.skope/` is excluded because
+that's skope's own state: the notebook log is surfaced through the
+context builder, not through raw file reads.
 
 ## What's not a permission
 

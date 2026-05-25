@@ -1,16 +1,16 @@
 # Notebook format
 
-The notebook **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, in a visible directory.
+The notebook **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, under skope's hidden state dir.
 
 ```
-notebooks/<session-id>/notebook.jsonl
+.skope/notebooks/<session-id>/notebook.jsonl
 ```
 
 No database. Reading top to bottom reconstructs everything.
 
 ## Sessions
 
-A skope workspace can contain many sessions. Each lives in its own folder under `notebooks/`. The folder name is the session id; the canonical id format is:
+A skope workspace can contain many sessions. Each lives in its own folder under `.skope/notebooks/`. The folder name is the session id; the canonical id format is:
 
 ```
 YYYY-MM-DD-HHMMSS-<slug>
@@ -21,7 +21,7 @@ e.g. 2026-05-24-143012-bright-fox
 - **Human-readable**: the slug is a short adjective-noun pair generated at creation.
 - **Stable**: never renamed after creation; entries reference each other by id, never by path.
 
-Session folders are normal directories — committable to git, copyable, shareable.
+Session folders are normal directories — copyable if a user wants to archive one outside `.skope/`, but the default is ephemeral.
 
 ## Two views of the same data
 
@@ -127,32 +127,42 @@ The agent fetches the full bytes only if it explicitly needs them.
 
 ## Storage layout
 
-Per-workspace, all paths visible (no hidden `.skope/` directory):
+Skope owns one hidden directory at the workspace root, `.skope/`. The user's project files (`src/`, `experiments/`, `tests/`, `data/`, `pyproject.toml`, `backlog.md`, etc.) stay visible and committable; skope's internal state stays out of the way.
 
 ```
 <workspace>/
-├── notebooks/
-│   ├── 2026-05-24-143012-bright-fox/
-│   │   └── notebook.jsonl
-│   └── 2026-05-24-160155-quiet-river/
-│       └── notebook.jsonl
+├── src/                   # user code (writable: src/, experiments/, tests/)
+├── experiments/
+├── tests/
+├── data/
+├── pyproject.toml
+├── backlog.md             # workspace-scoped scratch; commit if you want
 ├── skills/                # workspace-local SKILL.md files (optional)
-├── values/                # handle-backed payloads, shared across sessions
-├── snapshots/             # per-step file snapshots (for revert)
-└── state/
-    ├── permissions.json   # persisted permission rules
-    ├── config.toml        # workspace config
-    ├── lock               # daemon pid + socket path
-    └── sock               # UDS for daemon ↔ clients
+└── .skope/                # skope internals — git-ignored
+    ├── notebooks/
+    │   ├── 2026-05-24-143012-bright-fox/
+    │   │   ├── notebook.jsonl
+    │   │   ├── plan.md
+    │   │   └── snapshots/<step_id>/   # per-step file snapshots
+    │   └── 2026-05-24-160155-quiet-river/
+    │       └── notebook.jsonl
+    ├── values/            # handle-backed payloads, shared across sessions
+    └── state/
+        ├── permissions.json   # persisted permission rules
+        ├── config.toml        # workspace config
+        ├── lock               # daemon pid + socket path
+        └── sock               # UDS for daemon ↔ clients
 ```
 
-`notebooks/` is meant to be committed when the user wants. `values/`, `snapshots/`, and `state/` are runtime state and should be ignored by git. A starter `.gitignore` rule:
+Everything under `.skope/` is runtime state and is ignored by git via a single line:
 
 ```
-/values
-/snapshots
-/state
+/.skope/
 ```
+
+If a user wants to commit a session's notebook to share it, they can copy the relevant `notebook.jsonl` out to a versioned location — but the default is "ephemeral state, off the radar."
+
+Bootstrap migrates pre-`.skope/` layouts in place: if `notebooks/`, `values/`, `state/`, or `snapshots/` exist at the workspace root, they are renamed under `.skope/` on first daemon start. Idempotent.
 
 ## Open questions
 

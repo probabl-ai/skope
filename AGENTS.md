@@ -42,19 +42,20 @@ actually diverge from this one.
   `core`: `permissions` (gate around tool calls), `files` (read /
   glob / grep / create / edit / delete / move; pure functions over a
   workspace root), `snapshots` (pre-write copies under
-  `notebooks/<session-id>/snapshots/<step_id>/`). No upward calls.
+  `.skope/notebooks/<session-id>/snapshots/<step_id>/`). No upward calls.
 - Public items get doc comments; internal helpers only when non-obvious.
 - Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test` before pushing.
 
 ## Notebook & on-disk state
 
-- `.skope/notebook.jsonl` is the source of truth; append-only.
+- `.skope/notebooks/<session-id>/notebook.jsonl` is the source of truth;
+  append-only.
 - No database in v0.
 - Big payloads go to `.skope/values/<handle>`; envelopes carry head preview +
   handle, never the full bytes.
-- Snapshots in `.skope/snapshots/` are written before every mode-B step; do
-  not bypass.
+- Snapshots in `.skope/notebooks/<session-id>/snapshots/<step_id>/` are
+  written before every mode-B step; do not bypass.
 
 ## Protocol
 

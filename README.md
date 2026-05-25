@@ -34,11 +34,11 @@ Writable allow-list (hardcoded v0):
 
 - `src/**`, `experiments/**`, `tests/**`
 - `data/README.md`, `pyproject.toml`, `.gitignore`
-- `notebooks/<session-id>/**`
 
-Anything outside this list is hard-denied (no prompt, no override). The model
-can force a prompt at any level by setting `require_approval: true` on a
-write tool call.
+Anything outside this list is hard-denied (no prompt, no override). In
+particular `.skope/` (where skope keeps its own state) is off-limits.
+The model can force a prompt at any level by setting
+`require_approval: true` on a write tool call.
 
 ## Tools (v0)
 
@@ -54,7 +54,7 @@ write tool call.
 | `file_move` | Move/rename a file; both ends must be in the allow-list. |
 
 Every write tool snapshots the prior state under
-`notebooks/<session-id>/snapshots/<step_id>/` for future revert support.
+`.skope/notebooks/<session-id>/snapshots/<step_id>/` for future revert support.
 
 ## Layout
 

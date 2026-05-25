@@ -16,7 +16,7 @@ mentions backlog.
 One file per active plan:
 
 ```
-notebooks/<session-id>/plan.md
+.skope/notebooks/<session-id>/plan.md
 ```
 
 It is **markdown, human-readable, source of truth**. The agent reads it
