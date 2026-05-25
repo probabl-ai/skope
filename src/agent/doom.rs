@@ -42,6 +42,15 @@ impl DoomLoopDetector {
             DoomCheck::Continue
         }
     }
+
+    /// Clear the streak. Called after a tool call succeeds: the detector
+    /// is meant to catch "the model is genuinely stuck", not "the model
+    /// retried twice and got it right the third time". Progress between
+    /// calls should reset the counter.
+    pub fn reset(&mut self) {
+        self.last_key = None;
+        self.streak = 0;
+    }
 }
 
 #[cfg(test)]
@@ -63,5 +72,17 @@ mod tests {
         d.observe("a");
         assert!(matches!(d.observe("b"), DoomCheck::Continue));
         assert!(matches!(d.observe("b"), DoomCheck::Continue));
+    }
+
+    #[test]
+    fn reset_clears_streak() {
+        let mut d = DoomLoopDetector::new();
+        d.observe("a");
+        d.observe("a");
+        d.reset();
+        // After reset, two more "a" must not trip — the streak counter
+        // and the last_key memory are both cleared.
+        assert!(matches!(d.observe("a"), DoomCheck::Continue));
+        assert!(matches!(d.observe("a"), DoomCheck::Continue));
     }
 }

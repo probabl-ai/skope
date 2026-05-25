@@ -25,7 +25,7 @@ use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
 use crate::fs::notebook::EntryKind;
 
-const MAX_ITERATIONS: u32 = 16;
+const MAX_ITERATIONS: u32 = 32;
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
 
@@ -91,7 +91,11 @@ fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
                 .get("old_string")
                 .and_then(|c| c.as_str())
                 .unwrap_or("");
-            format!("file_edit::{path}::{old}")
+            let new = input
+                .get("new_string")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            format!("file_edit::{path}::{old}::{new}")
         }
         "file_delete" => {
             let path = input.get("path").and_then(|c| c.as_str()).unwrap_or("");
@@ -312,29 +316,39 @@ async fn run_agent_inner(
 
         tool_calls = tool_calls.saturating_add(1);
 
-        // Doom-loop check first (cheap; before running anything).
-        let provisional_key = doom_key_for(&tool_name, &tool_input);
-        match doom.observe(&provisional_key) {
-            DoomCheck::Continue => {}
-            DoomCheck::Tripped { repeats } => {
-                state
-                    .append(EntryKind::DoomLoop {
-                        tool: tool_name.clone(),
-                        repeats,
-                    })
-                    .await?;
-                // Inject an instructive tool_result via a synthetic entry
-                // so the model has feedback in its next turn. We add it as
-                // a user_intent rather than a real tool_result because we
-                // didn't actually call the tool. Simplest path.
-                state
-                    .append(EntryKind::UserIntent {
-                        text: format!(
-                            "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
-                        ),
-                    })
-                    .await?;
-                continue;
+        // Plan and backlog are bookkeeping, not work. They are exempt
+        // from both the doom-loop detector (3× `plan(update)` in a row
+        // is normal: close N, open N+1, correct a typo) and the
+        // iteration cap (a long plan should not starve the work budget).
+        let is_bookkeeping = matches!(tool_name.as_str(), "plan" | "backlog");
+        if is_bookkeeping {
+            // Refund the iteration we charged at the top of the loop.
+            iterations = iterations.saturating_sub(1);
+        } else {
+            // Doom-loop check first (cheap; before running anything).
+            let provisional_key = doom_key_for(&tool_name, &tool_input);
+            match doom.observe(&provisional_key) {
+                DoomCheck::Continue => {}
+                DoomCheck::Tripped { repeats } => {
+                    state
+                        .append(EntryKind::DoomLoop {
+                            tool: tool_name.clone(),
+                            repeats,
+                        })
+                        .await?;
+                    // Inject an instructive tool_result via a synthetic entry
+                    // so the model has feedback in its next turn. We add it as
+                    // a user_intent rather than a real tool_result because we
+                    // didn't actually call the tool. Simplest path.
+                    state
+                        .append(EntryKind::UserIntent {
+                            text: format!(
+                                "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
+                            ),
+                        })
+                        .await?;
+                    continue;
+                }
             }
         }
 
@@ -354,6 +368,13 @@ async fn run_agent_inner(
                 continue;
             }
         };
+        // Successful (non-error) progress between calls clears the doom
+        // streak: the detector is for "stuck", not "retried twice and
+        // got it right on the third try". Bookkeeping tools never feed
+        // the detector, so no need to reset on those.
+        if !is_bookkeeping && !outcome.is_error {
+            doom.reset();
+        }
         // For lossy-summary tools (read/glob/grep), record an in-memory
         // trace so the next iteration can rebuild the tool_use+tool_result
         // pair. cell_run leaves entry_id None because the CellExec entry
