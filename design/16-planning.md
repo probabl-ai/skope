@@ -6,6 +6,11 @@ and the agent then works against. The plan is the *direction-level
 contract* between the user and the agent. Individual file/cell actions
 remain gated by the existing per-tool gate matrix on top.
 
+A plan is the *current commitment*. Free-floating ideas — things worth
+remembering but not committed to — live in a separate, workspace-scoped
+**backlog** (see `design/17-backlog.md`). The plan tool no longer
+mentions backlog.
+
 ## Artifact
 
 One file per active plan:
@@ -45,13 +50,6 @@ records every plan op for audit but is not consulted for state.
 
 ### NN_slug — <status>
 ...
-
-## Backlog
-- <item one-liner> — <source>
-
-## History
-<empty unless something was abandoned with a long reason — abandoned
-steps usually stay in Steps with status flipped>
 ```
 
 Step status enum:
@@ -66,6 +64,10 @@ Invariant: **at most one step `in_progress` at any time.**
 `refs` carries raw ULIDs (the IDs of the notebook entries that performed
 the step). UI dereferences to clickable links; the file stays
 round-trippable.
+
+There is **no Backlog or History section** in `plan.md`. Backlog has
+moved out (see `design/17-backlog.md`); History is implicit in
+`notebook.jsonl`.
 
 ## When the plan is required (the trigger rule)
 
@@ -84,29 +86,33 @@ the first call to a gated tool without a plan returns
 
 ## Tool surface
 
-One tool, one schema, five ops:
+One tool, one schema, three ops:
 
 ```
-plan(op="set",             goal, steps[])
-plan(op="update_status",   step_id, status, result?, refs?, reason?)
-plan(op="add_backlog",     item, source?)
-plan(op="promote_backlog", item_text)
-plan(op="archive",         reason)
+plan(op="create",  goal, steps[])
+plan(op="update",  step_id, status, result?, refs?, reason?)
+plan(op="finish",  summary)
 ```
+
+Renamed from the original five (`set` → `create`, `update_status` →
+`update`, `archive` → `finish`; `add_backlog` / `promote_backlog` moved
+out entirely). `finish` is the explicit "we're done" closer: it asks
+the user to confirm the plan's results (at L2) and records the summary
+to the notebook.
 
 ### Gate matrix
 
-| op                 | L2                   | L3        |
-| ------------------ | -------------------- | --------- |
-| `set`              | user approval        | auto      |
-| `update_status`    | auto                 | auto      |
-| `add_backlog`      | auto                 | auto      |
-| `promote_backlog`  | user approval        | auto      |
-| `archive`          | user approval        | auto      |
+| op       | L2            | L3   |
+| -------- | ------------- | ---- |
+| `create` | user approval | auto |
+| `update` | auto          | auto |
+| `finish` | user approval | auto |
 
-Status flips and backlog additions are bookkeeping; the user does not
-re-approve them. Direction-level changes (set, promote, archive) need a
-human at L2.
+`update` is bookkeeping; the user does not re-approve status flips.
+Direction-level changes (`create`, `finish`) require a human at L2 — and
+only with the approval card shape "Allow once / Deny", because the
+notion of `Allow session` / `Allow always` is meaningless for a
+per-plan decision.
 
 Per-action gates for write tools fire independently of plan approval —
 the plan is the *direction*; the file gate is the *detail*.
@@ -118,22 +124,24 @@ no plan
    │
    │ trigger rule fires
    ▼
-plan(set)  →  active
+plan(create)  →  active
    │
-   ├── all steps `done | abandoned`  → complete (idle)
-   ├── plan(set) again                → previous archived, new active
-   └── plan(archive)                  → archived, no active
+   ├── all steps `done | abandoned`     → idle (plan still on disk)
+   ├── plan(create) again               → previous archived, new active
+   └── plan(finish, summary)            → finished; user confirms results
 ```
 
-After complete/archive, the next non-trivial prompt re-enters via
-`plan(set)`. `complete` is a distinct UI state from `active` so the user
-knows the agent is idle-by-completion vs idle-by-stop.
+After `finish` or auto-idle, the next non-trivial prompt re-enters via
+`plan(create)`. `finished` is a distinct UI state from `active` so the
+user knows the agent has wrapped up. After `finish`, the agent SHOULD
+consult `backlog.md` (via `backlog.read`) and surface candidates for
+the next plan in chat — but never automatically calls `plan(create)`.
 
 ## Switching autonomy mid-plan
 
-- **L3 → L2** with active plan: plan stays. Future `set` /
-  `promote_backlog` / `archive` will gate; status flips still auto. The
-  plan's Status block records the autonomy change as a one-liner.
+- **L3 → L2** with active plan: plan stays. Future `create` / `finish`
+  will gate; status flips still auto. The plan's Status block records
+  the autonomy change as a one-liner.
 - **L2 → L3** with pending plan approval: the pending approval
   auto-resolves to approved on the level change.
 - Switching mid-step (status `in_progress`) never interrupts work. The
@@ -183,12 +191,14 @@ Each plan op writes one entry. Source-of-truth for plan *state* is the
 markdown; source-of-truth for the *history of changes* is the JSONL:
 
 ```
-PlanSet            { goal, step_count, version }
-PlanStatusUpdate   { step_id, from, to, result?, refs?, reason? }
-PlanBacklogAdded   { item, source? }
-PlanBacklogPromoted{ step_id, item }
-PlanArchived       { reason: "completed" | "replaced" | "user_requested" }
+PlanCreated  { goal, step_count, version, replaced_previous }
+PlanUpdated  { step_id, from, to, result?, refs?, reason? }
+PlanFinished { summary }
 ```
+
+(`PlanCreated` replaces `PlanSet`; `PlanUpdated` replaces
+`PlanStatusUpdate`; `PlanFinished` replaces `PlanArchived`. Backlog
+entries move to `design/17-backlog.md`.)
 
 ## What this is not
 
@@ -199,17 +209,16 @@ PlanArchived       { reason: "completed" | "replaced" | "user_requested" }
   into a workspace-level artifact. No back-compat between the two file
   shapes is required.
 - **It is not a strict execution contract.** The agent can deviate
-  mid-run (call `update_status` to `abandoned`, then `set` a new plan).
+  mid-run (call `update` to `abandoned`, then `create` a new plan).
   Deviation is recorded, not blocked.
+- **It is not a parking lot for ideas.** That's the backlog; see
+  `design/17-backlog.md`.
 
 ## Open questions (deferred)
 
-1. Replan provenance — when `set` replaces an active plan, do we preserve
-   the old plan's done/abandoned rows in `History`? (Lean: yes, name +
-   ULID + final result, in the new plan's `History`.)
+1. Replan provenance — when `create` replaces an active plan, do we
+   preserve the old plan's done/abandoned rows somewhere? (Lean: yes,
+   in the notebook stream via `PlanFinished` on the supersede edge.)
 2. Pretty `Refs` rendering — file uses raw ULIDs; do we also surface a
    human-readable label inline? (Lean: UI-side dereference only; the
    file stays ULID-only.)
-3. Cross-session backlog promotion — when v1's skill layer arrives, a
-   completed session backlog can become the seed for a workspace-level
-   PLAN.md.
