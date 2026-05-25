@@ -84,6 +84,103 @@ pub struct ToolCallTrace {
     pub is_error: bool,
 }
 
+/// Collapse the body of earlier `read` / `glob` / `grep` traces whose
+/// input is duplicated by a later trace in the same list. The earlier
+/// payload becomes dead weight the moment the same call is repeated
+/// against the same arguments: whatever the model is going to learn
+/// from it, it learns from the newer call. Replace the earlier body
+/// with a small stub pointing at the surviving `tool_use_id` so the
+/// model can still locate the up-to-date content.
+///
+/// Operates on `&mut` because callers thread the trace list through
+/// the multi-iteration loop and we want the savings to persist into
+/// subsequent turns, not just the current `build_messages` pass.
+///
+/// Only `read` / `glob` / `grep` are deduped. Write tools, plan, and
+/// backlog are deliberately untouched — their result XMLs are small
+/// and carry semantics (status, refs, error type) the agent may need.
+pub fn dedupe_unchanged_reads(traces: &mut [ToolCallTrace]) {
+    if traces.len() < 2 {
+        return;
+    }
+    // Walk newest-first; for each "fresh" trace, mark earlier traces
+    // with the same dedupe key as superseded. Skip already-superseded
+    // earlier ones (their key is gone) and never collapse error
+    // results (the model needs to see what failed).
+    let mut survivor_by_key: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for trace in traces.iter().rev() {
+        let Some(key) = dedupe_key(trace) else {
+            continue;
+        };
+        if trace.is_error {
+            // Errors stand on their own; they don't supersede anything
+            // and shouldn't themselves be collapsed.
+            continue;
+        }
+        survivor_by_key
+            .entry(key)
+            .or_insert_with(|| trace.tool_use_id.clone());
+    }
+    // Second pass forward: collapse any non-survivor trace whose key
+    // appears in the survivor map under a different tool_use_id.
+    for trace in traces.iter_mut() {
+        let Some(key) = dedupe_key(trace) else {
+            continue;
+        };
+        if trace.is_error {
+            continue;
+        }
+        let Some(survivor_id) = survivor_by_key.get(&key) else {
+            continue;
+        };
+        if survivor_id == &trace.tool_use_id {
+            continue;
+        }
+        trace.tool_result_xml = render_superseded_stub(&trace.tool_name, &key, survivor_id);
+    }
+}
+
+/// Stable dedupe key for a trace. `None` means "do not dedupe."
+fn dedupe_key(trace: &ToolCallTrace) -> Option<String> {
+    match trace.tool_name.as_str() {
+        "read" => {
+            let path = trace.tool_input.get("path")?.as_str()?;
+            // Range matters: read(path, range=[10,20]) and read(path)
+            // are not the same call. Include the raw range JSON if
+            // present so we don't collapse a partial read into a full
+            // one (or vice versa).
+            let range = trace
+                .tool_input
+                .get("range")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            Some(format!("read::{path}::{range}"))
+        }
+        "glob" => {
+            let pat = trace.tool_input.get("pattern")?.as_str()?;
+            Some(format!("glob::{pat}"))
+        }
+        "grep" => {
+            let pat = trace.tool_input.get("pattern")?.as_str()?;
+            let path = trace
+                .tool_input
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            Some(format!("grep::{pat}::{path}"))
+        }
+        _ => None,
+    }
+}
+
+fn render_superseded_stub(tool_name: &str, key: &str, survivor_id: &str) -> String {
+    // Stable, terse XML the model can recognise as "already shown".
+    // Tag name mirrors the rendered tool output so a quick scan still
+    // reads naturally; the `superseded_by` attribute is the contract.
+    format!("<{tool_name}_superseded by=\"{survivor_id}\" key=\"{key}\"/>")
+}
+
 /// Translate a sequence of notebook entries into provider messages.
 pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Message> {
     let mut trace_by_id: HashMap<&str, &ToolCallTrace> = HashMap::new();
@@ -448,6 +545,162 @@ mod tests {
         };
         assert!(text.contains("<plan_warnings>"), "got: {text}");
         assert!(text.contains("step:01_a: missing Method"), "got: {text}");
+    }
+
+    fn read_trace(entry_id: &str, tool_use_id: &str, path: &str, body: &str) -> ToolCallTrace {
+        ToolCallTrace {
+            entry_id: entry_id.into(),
+            tool_use_id: tool_use_id.into(),
+            tool_name: "read".into(),
+            tool_input: serde_json::json!({ "path": path }),
+            tool_result_xml: body.into(),
+            is_error: false,
+        }
+    }
+
+    #[test]
+    fn dedupe_collapses_earlier_identical_read() {
+        let mut traces = vec![
+            read_trace("e1", "toolu_r1", "src/foo.rs", "<read>OLD</read>"),
+            read_trace("e2", "toolu_r2", "src/foo.rs", "<read>NEW</read>"),
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        assert!(
+            traces[0].tool_result_xml.contains("read_superseded"),
+            "got: {}",
+            traces[0].tool_result_xml
+        );
+        assert!(traces[0].tool_result_xml.contains("by=\"toolu_r2\""));
+        assert_eq!(
+            traces[1].tool_result_xml, "<read>NEW</read>",
+            "newest left intact"
+        );
+    }
+
+    #[test]
+    fn dedupe_preserves_different_paths() {
+        let mut traces = vec![
+            read_trace("e1", "toolu_r1", "src/foo.rs", "<read>foo</read>"),
+            read_trace("e2", "toolu_r2", "src/bar.rs", "<read>bar</read>"),
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        assert_eq!(traces[0].tool_result_xml, "<read>foo</read>");
+        assert_eq!(traces[1].tool_result_xml, "<read>bar</read>");
+    }
+
+    #[test]
+    fn dedupe_keeps_range_specific_reads_separate() {
+        let mut traces = vec![
+            ToolCallTrace {
+                entry_id: "e1".into(),
+                tool_use_id: "toolu_r1".into(),
+                tool_name: "read".into(),
+                tool_input: serde_json::json!({"path": "src/foo.rs", "range": [10, 20]}),
+                tool_result_xml: "<read>slice</read>".into(),
+                is_error: false,
+            },
+            ToolCallTrace {
+                entry_id: "e2".into(),
+                tool_use_id: "toolu_r2".into(),
+                tool_name: "read".into(),
+                tool_input: serde_json::json!({"path": "src/foo.rs"}),
+                tool_result_xml: "<read>full</read>".into(),
+                is_error: false,
+            },
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        // Different range/no-range => different calls; both kept.
+        assert_eq!(traces[0].tool_result_xml, "<read>slice</read>");
+        assert_eq!(traces[1].tool_result_xml, "<read>full</read>");
+    }
+
+    #[test]
+    fn dedupe_leaves_error_results_alone() {
+        let mut traces = vec![
+            ToolCallTrace {
+                entry_id: "e1".into(),
+                tool_use_id: "toolu_r1".into(),
+                tool_name: "read".into(),
+                tool_input: serde_json::json!({"path": "src/foo.rs"}),
+                tool_result_xml: "<tool_error type=\"not-found\"/>".into(),
+                is_error: true,
+            },
+            read_trace("e2", "toolu_r2", "src/foo.rs", "<read>NEW</read>"),
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        // The errored earlier call is not collapsed; the model needs to
+        // see what failed alongside the eventual success.
+        assert!(traces[0].tool_result_xml.contains("tool_error"));
+        assert_eq!(traces[1].tool_result_xml, "<read>NEW</read>");
+    }
+
+    #[test]
+    fn dedupe_handles_glob_and_grep() {
+        let mut traces = vec![
+            ToolCallTrace {
+                entry_id: "e1".into(),
+                tool_use_id: "toolu_g1".into(),
+                tool_name: "glob".into(),
+                tool_input: serde_json::json!({"pattern": "**/*.rs"}),
+                tool_result_xml: "<glob>old</glob>".into(),
+                is_error: false,
+            },
+            ToolCallTrace {
+                entry_id: "e2".into(),
+                tool_use_id: "toolu_g2".into(),
+                tool_name: "glob".into(),
+                tool_input: serde_json::json!({"pattern": "**/*.rs"}),
+                tool_result_xml: "<glob>new</glob>".into(),
+                is_error: false,
+            },
+            ToolCallTrace {
+                entry_id: "e3".into(),
+                tool_use_id: "toolu_gr1".into(),
+                tool_name: "grep".into(),
+                tool_input: serde_json::json!({"pattern": "TODO", "path": "src"}),
+                tool_result_xml: "<grep>old</grep>".into(),
+                is_error: false,
+            },
+            ToolCallTrace {
+                entry_id: "e4".into(),
+                tool_use_id: "toolu_gr2".into(),
+                tool_name: "grep".into(),
+                tool_input: serde_json::json!({"pattern": "TODO", "path": "src"}),
+                tool_result_xml: "<grep>new</grep>".into(),
+                is_error: false,
+            },
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        assert!(traces[0].tool_result_xml.contains("glob_superseded"));
+        assert_eq!(traces[1].tool_result_xml, "<glob>new</glob>");
+        assert!(traces[2].tool_result_xml.contains("grep_superseded"));
+        assert_eq!(traces[3].tool_result_xml, "<grep>new</grep>");
+    }
+
+    #[test]
+    fn dedupe_ignores_unrelated_tools() {
+        // plan/backlog/file_edit traces must never be touched.
+        let mut traces = vec![
+            ToolCallTrace {
+                entry_id: "e1".into(),
+                tool_use_id: "toolu_p1".into(),
+                tool_name: "plan".into(),
+                tool_input: serde_json::json!({"op": "update", "step_id": "01_a"}),
+                tool_result_xml: "<plan_updated/>".into(),
+                is_error: false,
+            },
+            ToolCallTrace {
+                entry_id: "e2".into(),
+                tool_use_id: "toolu_p2".into(),
+                tool_name: "plan".into(),
+                tool_input: serde_json::json!({"op": "update", "step_id": "01_a"}),
+                tool_result_xml: "<plan_updated/>".into(),
+                is_error: false,
+            },
+        ];
+        super::dedupe_unchanged_reads(&mut traces);
+        assert_eq!(traces[0].tool_result_xml, "<plan_updated/>");
+        assert_eq!(traces[1].tool_result_xml, "<plan_updated/>");
     }
 
     #[test]

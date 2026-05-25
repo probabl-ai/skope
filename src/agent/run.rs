@@ -17,7 +17,9 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 use tracing::{debug, info_span, warn, Instrument};
 
-use crate::agent::context::{build_messages, inject_plan, ToolCallTrace, SYSTEM_PROMPT};
+use crate::agent::context::{
+    build_messages, dedupe_unchanged_reads, inject_plan, ToolCallTrace, SYSTEM_PROMPT,
+};
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
@@ -201,6 +203,12 @@ async fn run_agent_inner(
         iterations += 1;
 
         let entries = state.read_all();
+        // Collapse earlier read/glob/grep traces that are immediately
+        // superseded by a later identical call. The newer trace is
+        // what the model is going to act on; the earlier payload is
+        // dead weight. Persists across turns by mutating the trace
+        // list in place.
+        dedupe_unchanged_reads(&mut traces);
         let mut messages = build_messages(&entries, &traces);
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
