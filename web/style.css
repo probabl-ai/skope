@@ -687,3 +687,49 @@ body.drawer-open #drawer:not([hidden]) { display: flex; }
   font-size: 12px;
   margin-top: 2px;
 }
+
+/* --- backlog ---------------------------------------------------------- */
+
+#backlog-toggle.has-items {
+  font-weight: 600;
+}
+#backlog-body {
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.backlog-section h3 {
+  margin: 12px 0 6px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.backlog-section h3:first-child {
+  margin-top: 0;
+}
+.backlog-item {
+  border-left: 3px solid var(--line);
+  padding: 4px 8px 4px 10px;
+  margin: 6px 0;
+}
+.backlog-item header {
+  font-size: 12px;
+}
+.backlog-id {
+  font-weight: 600;
+  margin-right: 4px;
+}
+.backlog-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+.backlog-open { border-left-color: #6c8cd5; }
+.backlog-dropped {
+  border-left-color: #b04040;
+  opacity: 0.6;
+  text-decoration: line-through;
+}
+.backlog-dropped .backlog-meta {
+  text-decoration: none;
+}

@@ -17,6 +17,7 @@
         <button type="button" class="autonomy" data-level="L3" aria-selected="false" title="Yolo: no prompts inside the allow-list">L3</button>
       </span>
       <button type="button" id="plan-toggle" class="header-btn" title="Show current session plan">plan</button>
+      <button type="button" id="backlog-toggle" class="header-btn" title="Show workspace backlog">backlog</button>
       <button type="button" id="overview-toggle" class="header-btn" title="Show agent overview (files touched, tokens, tools)">overview</button>
       <button type="button" id="debug-toggle" class="header-btn" title="Show provider request/response debug">debug</button>
     </header>
@@ -29,6 +30,7 @@
       <div class="drawer-head">
         <nav class="drawer-tabs" role="tablist">
           <button type="button" class="drawer-tab" data-tab="plan" aria-selected="false">plan</button>
+          <button type="button" class="drawer-tab" data-tab="backlog" aria-selected="false">backlog</button>
           <button type="button" class="drawer-tab" data-tab="overview" aria-selected="false">overview</button>
           <button type="button" class="drawer-tab" data-tab="debug" aria-selected="false">debug</button>
         </nav>
@@ -36,6 +38,7 @@
         <button type="button" id="drawer-close" class="header-btn">×</button>
       </div>
       <div id="plan-body" class="drawer-body" hidden></div>
+      <div id="backlog-body" class="drawer-body" hidden></div>
       <div id="overview-body" class="drawer-body" hidden></div>
       <div id="debug-list" class="drawer-body" hidden></div>
     </aside>

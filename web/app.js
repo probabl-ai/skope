@@ -13,6 +13,7 @@ const modeButtons = document.querySelectorAll("button.mode");
 const autonomyButtons = document.querySelectorAll("button.autonomy");
 const hintEl = document.getElementById("hint");
 const planToggleBtn = document.getElementById("plan-toggle");
+const backlogToggleBtn = document.getElementById("backlog-toggle");
 const overviewToggleBtn = document.getElementById("overview-toggle");
 const debugToggleBtn = document.getElementById("debug-toggle");
 const drawerEl = document.getElementById("drawer");
@@ -22,6 +23,7 @@ const drawerCloseBtn = document.getElementById("drawer-close");
 const debugListEl = document.getElementById("debug-list");
 const overviewBodyEl = document.getElementById("overview-body");
 const planBodyEl = document.getElementById("plan-body");
+const backlogBodyEl = document.getElementById("backlog-body");
 
 let socket = null;
 let count = 0;
@@ -60,16 +62,89 @@ let drawerTab = "overview";
 // plan_updated arrives (or a fresh attach replays one).
 let currentPlan = null;
 let currentPlanWarnings = [];
+let currentBacklog = null;
+let currentBacklogWarnings = [];
 
 const updateDrawerSummary = () => {
   if (drawerTab === "debug") {
     drawerSummaryEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
   } else if (drawerTab === "plan") {
     drawerSummaryEl.textContent = planSummary();
+  } else if (drawerTab === "backlog") {
+    drawerSummaryEl.textContent = backlogSummary();
   } else {
     const filesN = filesTouched.size;
     drawerSummaryEl.textContent = `${filesN} file${filesN === 1 ? "" : "s"}`;
   }
+};
+
+const backlogSummary = () => {
+  if (!currentBacklog || (currentBacklog.items || []).length === 0) {
+    return "empty";
+  }
+  const items = currentBacklog.items;
+  const open = items.filter((i) => !i.dropped).length;
+  const dropped = items.length - open;
+  return dropped > 0 ? `${open} open · ${dropped} dropped` : `${open} open`;
+};
+
+const updateBacklogIndicator = () => {
+  const open = (currentBacklog?.items || []).filter((i) => !i.dropped).length;
+  if (open === 0) {
+    backlogToggleBtn.textContent = "backlog";
+    backlogToggleBtn.classList.remove("has-items");
+    return;
+  }
+  backlogToggleBtn.classList.add("has-items");
+  backlogToggleBtn.textContent = `backlog ${open}`;
+};
+
+const renderBacklogBody = () => {
+  if (!currentBacklog || (currentBacklog.items || []).length === 0) {
+    backlogBodyEl.innerHTML =
+      '<p class="plan-empty muted">Backlog is empty. The agent will <code>backlog.add</code> when it parks an idea.</p>';
+    return;
+  }
+  const escape = (s) =>
+    (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const open = currentBacklog.items.filter((i) => !i.dropped);
+  const dropped = currentBacklog.items.filter((i) => i.dropped);
+
+  let html = "";
+  if (open.length > 0) {
+    html += '<section class="backlog-section"><h3>Open</h3>';
+    for (const i of open) {
+      html += '<article class="backlog-item backlog-open">';
+      html += `<header><span class="backlog-id">${escape(i.id)}</span> ${escape(i.item)}</header>`;
+      if (i.source)
+        html += `<div class="backlog-meta">source: ${escape(i.source)}</div>`;
+      if (i.added)
+        html += `<div class="backlog-meta">added: ${escape(i.added)}</div>`;
+      html += "</article>";
+    }
+    html += "</section>";
+  }
+  if (dropped.length > 0) {
+    html += '<section class="backlog-section"><h3>Dropped</h3>';
+    for (const i of dropped) {
+      html += '<article class="backlog-item backlog-dropped">';
+      html += `<header><span class="backlog-id">${escape(i.id)}</span> ${escape(i.item)}</header>`;
+      if (i.reason)
+        html += `<div class="backlog-meta">reason: ${escape(i.reason)}</div>`;
+      if (i.dropped)
+        html += `<div class="backlog-meta">dropped: ${escape(i.dropped)}</div>`;
+      html += "</article>";
+    }
+    html += "</section>";
+  }
+  if (currentBacklogWarnings && currentBacklogWarnings.length) {
+    html += '<section class="plan-warnings"><h3>Warnings</h3><ul>';
+    for (const w of currentBacklogWarnings) {
+      html += `<li><code>${escape(w.scope)}</code>: ${escape(w.message)}</li>`;
+    }
+    html += "</ul></section>";
+  }
+  backlogBodyEl.innerHTML = html;
 };
 
 const updatePlanIndicator = () => {
@@ -160,12 +235,20 @@ const applyDrawer = () => {
   document.body.classList.toggle("drawer-open", drawerOpen);
   drawerEl.hidden = !drawerOpen;
   planBodyEl.classList.toggle("active", drawerOpen && drawerTab === "plan");
+  backlogBodyEl.classList.toggle(
+    "active",
+    drawerOpen && drawerTab === "backlog",
+  );
   overviewBodyEl.classList.toggle(
     "active",
     drawerOpen && drawerTab === "overview",
   );
   debugListEl.classList.toggle("active", drawerOpen && drawerTab === "debug");
   planToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "plan");
+  backlogToggleBtn.classList.toggle(
+    "active",
+    drawerOpen && drawerTab === "backlog",
+  );
   overviewToggleBtn.classList.toggle(
     "active",
     drawerOpen && drawerTab === "overview",
@@ -182,6 +265,7 @@ const applyDrawer = () => {
   updateDrawerSummary();
   if (drawerOpen && drawerTab === "overview") refreshOverview();
   if (drawerOpen && drawerTab === "plan") renderPlanBody();
+  if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
   try {
     localStorage.setItem("skope.drawer.open", drawerOpen ? "1" : "0");
     localStorage.setItem("skope.drawer.tab", drawerTab);
@@ -199,6 +283,7 @@ const openDrawer = (tab) => {
 };
 
 planToggleBtn.addEventListener("click", () => openDrawer("plan"));
+backlogToggleBtn.addEventListener("click", () => openDrawer("backlog"));
 overviewToggleBtn.addEventListener("click", () => openDrawer("overview"));
 debugToggleBtn.addEventListener("click", () => openDrawer("debug"));
 drawerCloseBtn.addEventListener("click", () => {
@@ -214,7 +299,12 @@ for (const btn of drawerTabs) {
 }
 try {
   const savedTab = localStorage.getItem("skope.drawer.tab");
-  if (savedTab === "plan" || savedTab === "overview" || savedTab === "debug") {
+  if (
+    savedTab === "plan" ||
+    savedTab === "backlog" ||
+    savedTab === "overview" ||
+    savedTab === "debug"
+  ) {
     drawerTab = savedTab;
   }
   if (localStorage.getItem("skope.drawer.open") === "1") drawerOpen = true;
@@ -1406,6 +1496,12 @@ const handleEvent = (ev) => {
         updatePlanIndicator();
         if (drawerOpen && drawerTab === "plan") renderPlanBody();
       }
+      if (ev.backlog) {
+        currentBacklog = ev.backlog;
+        currentBacklogWarnings = ev.backlog_warnings || [];
+        updateBacklogIndicator();
+        if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
+      }
       break;
     case "notebook_entry":
       renderEntry(ev.entry);
@@ -1442,6 +1538,13 @@ const handleEvent = (ev) => {
       currentPlanWarnings = ev.warnings || [];
       updatePlanIndicator();
       if (drawerOpen && drawerTab === "plan") renderPlanBody();
+      if (drawerOpen) updateDrawerSummary();
+      break;
+    case "backlog_updated":
+      currentBacklog = ev.backlog || null;
+      currentBacklogWarnings = ev.warnings || [];
+      updateBacklogIndicator();
+      if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
       if (drawerOpen) updateDrawerSummary();
       break;
     case "subscribed":
