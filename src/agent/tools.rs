@@ -448,6 +448,22 @@ fn parse<T: for<'de> Deserialize<'de>>(input: Value, tool: &str) -> Result<T, To
     })
 }
 
+/// Trigger-rule enforcement: write tools require an active plan.
+///
+/// "Active" means `plan.md` exists and contains at least one step. The
+/// other half of the trigger rule (multi-cell, ML loop) is taught via
+/// the system prompt; mechanical enforcement is limited to writes
+/// because they are the only place a plan-less mistake is destructive.
+fn require_active_plan(state: &SessionHandle, tool: &str, doom: &str) -> Option<ToolOutcome> {
+    match state.plan_store().current() {
+        Ok((plan, _)) if !plan.steps.is_empty() => None,
+        _ => Some(ToolOutcome::err(
+            ToolError::PlanRequired { tool: tool.into() },
+            doom.into(),
+        )),
+    }
+}
+
 // --- cell_run -----------------------------------------------------------
 
 async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcome> {
@@ -708,6 +724,9 @@ async fn run_create_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         Err(e) => return Ok(ToolOutcome::err(e, "file_create::?".into())),
     };
     let doom = format!("file_create::{}", parsed.path);
+    if let Some(o) = require_active_plan(state, "file_create", &doom) {
+        return Ok(o);
+    }
 
     let req = PermissionRequest {
         tool: "file_create".into(),
@@ -772,6 +791,9 @@ async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         Err(e) => return Ok(ToolOutcome::err(e, "file_edit::?".into())),
     };
     let doom = format!("file_edit::{}::{}", parsed.path, parsed.old_string);
+    if let Some(o) = require_active_plan(state, "file_edit", &doom) {
+        return Ok(o);
+    }
 
     let req = PermissionRequest {
         tool: "file_edit".into(),
@@ -849,6 +871,9 @@ async fn run_delete_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         Err(e) => return Ok(ToolOutcome::err(e, "file_delete::?".into())),
     };
     let doom = format!("file_delete::{}", parsed.path);
+    if let Some(o) = require_active_plan(state, "file_delete", &doom) {
+        return Ok(o);
+    }
 
     let req = PermissionRequest {
         tool: "file_delete".into(),
@@ -913,6 +938,9 @@ async fn run_move_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         Err(e) => return Ok(ToolOutcome::err(e, "file_move::?".into())),
     };
     let doom = format!("file_move::{}::{}", parsed.from, parsed.to);
+    if let Some(o) = require_active_plan(state, "file_move", &doom) {
+        return Ok(o);
+    }
 
     let req = PermissionRequest {
         tool: "file_move".into(),
