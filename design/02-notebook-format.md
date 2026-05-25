@@ -162,8 +162,6 @@ Everything under `.skope/` is runtime state and is ignored by git via a single l
 
 If a user wants to commit a session's notebook to share it, they can copy the relevant `notebook.jsonl` out to a versioned location — but the default is "ephemeral state, off the radar."
 
-Bootstrap migrates pre-`.skope/` layouts in place: if `notebooks/`, `values/`, `state/`, or `snapshots/` exist at the workspace root, they are renamed under `.skope/` on first daemon start. Idempotent.
-
 ## Open questions
 
 1. Rich format (versioned, schema'd) vs. naive JSONL — defer. v0 is naive JSONL; if the schema needs versioning we add a `v:` field on every entry.

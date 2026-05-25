@@ -11,19 +11,11 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use tracing::info;
 
 use crate::fs::session::WorkspacePaths;
 
 /// Ensure every expected workspace directory exists. Idempotent.
-///
-/// One-shot migration: if pre-`.skope/` top-level state dirs exist at
-/// the workspace root (`notebooks/`, `values/`, `state/`, `snapshots/`),
-/// move them under `.skope/` before creating anything. Safe to run
-/// repeatedly: the migration only fires when the old dir exists and
-/// the new one does not.
 pub fn bootstrap(paths: &WorkspacePaths) -> Result<()> {
-    migrate_legacy_layout(paths)?;
     for dir in [
         paths.skope_dir(),
         paths.notebooks_dir(),
@@ -31,41 +23,6 @@ pub fn bootstrap(paths: &WorkspacePaths) -> Result<()> {
         paths.state_dir(),
     ] {
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    }
-    Ok(())
-}
-
-/// Move legacy top-level state dirs into `.skope/`. Pre-`.skope/`
-/// workspaces had `notebooks/`, `values/`, `state/`, `snapshots/` at
-/// the workspace root. We `mv` each into the new home if (and only
-/// if) the source exists and the destination does not. No-op on
-/// fresh workspaces.
-fn migrate_legacy_layout(paths: &WorkspacePaths) -> Result<()> {
-    let root = paths.root();
-    let skope = paths.skope_dir();
-    let legacy = [
-        ("notebooks", paths.notebooks_dir()),
-        ("values", paths.values_dir()),
-        ("state", paths.state_dir()),
-        // Top-level `snapshots/` was bootstrapped historically but
-        // never written to; per-session snapshots already live under
-        // the session dir. Migrate it if present so users with a
-        // stray folder aren't confused.
-        ("snapshots", skope.join("snapshots")),
-    ];
-    let mut migrated_any = false;
-    for (name, dst) in legacy.iter() {
-        let src = root.join(name);
-        if !src.exists() || dst.exists() {
-            continue;
-        }
-        if !migrated_any {
-            fs::create_dir_all(&skope).with_context(|| format!("create {}", skope.display()))?;
-            migrated_any = true;
-        }
-        info!(from = %src.display(), to = %dst.display(), "migrate legacy state dir");
-        fs::rename(&src, dst)
-            .with_context(|| format!("migrate {} -> {}", src.display(), dst.display()))?;
     }
     Ok(())
 }
@@ -190,42 +147,6 @@ mod tests {
         assert!(ws.notebooks_dir().is_dir());
         assert!(ws.values_dir().is_dir());
         assert!(ws.state_dir().is_dir());
-    }
-
-    #[test]
-    fn bootstrap_migrates_legacy_top_level_dirs() {
-        let ws = tmp_workspace();
-        // Plant the old layout at the workspace root.
-        let root = ws.root();
-        for name in ["notebooks", "values", "state", "snapshots"] {
-            std::fs::create_dir_all(root.join(name)).unwrap();
-            std::fs::write(root.join(name).join("marker"), name).unwrap();
-        }
-        bootstrap(&ws).unwrap();
-        // New homes carry the markers; old top-level dirs are gone.
-        for name in ["notebooks", "values", "state"] {
-            assert!(!root.join(name).exists(), "{name} should have moved");
-        }
-        assert!(
-            !root.join("snapshots").exists(),
-            "snapshots should have moved"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.notebooks_dir().join("marker")).unwrap(),
-            "notebooks"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.values_dir().join("marker")).unwrap(),
-            "values"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.state_dir().join("marker")).unwrap(),
-            "state"
-        );
-        assert_eq!(
-            std::fs::read_to_string(ws.skope_dir().join("snapshots").join("marker")).unwrap(),
-            "snapshots"
-        );
     }
 
     #[test]
