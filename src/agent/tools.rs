@@ -128,6 +128,7 @@ struct MoveInput {
 /// Build the Anthropic-compatible tool registry from the typed input structs.
 pub fn registry() -> Vec<ToolSpec> {
     vec![
+        crate::agent::plan_tool::spec(),
         ToolSpec {
             name: "cell_run".into(),
             description: "Run a Python cell in the user's notebook session. The kernel is persistent: variables and imports survive across calls. Returns stdout, stderr, the value of the last expression (preview + structured introspection), and the cell's duration. Set require_approval=true if you want the user to confirm this specific cell before running.".into(),
@@ -177,7 +178,7 @@ pub fn registry() -> Vec<ToolSpec> {
 /// section with `$ref` indirection for nested structs. The Anthropic tool
 /// API wants a single self-contained object, so we ask schemars to inline
 /// subschemas and then strip the cosmetic top-level keys.
-fn schema<T: JsonSchema>() -> Value {
+pub(crate) fn schema<T: JsonSchema>() -> Value {
     let settings = SchemaSettings::draft07().with(|s| {
         s.inline_subschemas = true;
     });
@@ -246,6 +247,21 @@ pub enum ToolError {
         stage: &'static str,
         message: String,
     },
+
+    #[error("a plan is required first: call plan(op='set', goal, steps[]) before {tool}")]
+    PlanRequired { tool: String },
+
+    #[error("plan.md was modified externally; re-read the plan in the next turn")]
+    PlanStale,
+
+    #[error("plan has no step {step_id}")]
+    UnknownStep { step_id: String },
+
+    #[error("invalid plan transition: {message}")]
+    InvalidPlanTransition { message: String },
+
+    #[error("no active plan; call plan(op='set', ...) first")]
+    NoActivePlan,
 }
 
 impl ToolError {
@@ -267,6 +283,11 @@ impl ToolError {
             ToolError::NoMatch { .. } => "no-match",
             ToolError::EmptyEdit => "empty-edit",
             ToolError::ExecutionFailed { .. } => "execution-failed",
+            ToolError::PlanRequired { .. } => "plan-required",
+            ToolError::PlanStale => "plan-stale",
+            ToolError::UnknownStep { .. } => "unknown-step",
+            ToolError::InvalidPlanTransition { .. } => "invalid-plan-transition",
+            ToolError::NoActivePlan => "no-active-plan",
         }
     }
 
@@ -381,7 +402,7 @@ pub struct ToolOutcome {
 }
 
 impl ToolOutcome {
-    fn ok(content: String, doom_key: String, entry_id: Option<String>) -> Self {
+    pub(crate) fn ok(content: String, doom_key: String, entry_id: Option<String>) -> Self {
         Self {
             content,
             is_error: false,
@@ -389,7 +410,7 @@ impl ToolOutcome {
             entry_id,
         }
     }
-    fn err(err: ToolError, doom_key: String) -> Self {
+    pub(crate) fn err(err: ToolError, doom_key: String) -> Self {
         Self {
             content: err.into_xml(),
             is_error: true,
@@ -403,6 +424,7 @@ impl ToolOutcome {
 
 pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result<ToolOutcome> {
     match name {
+        "plan" => crate::agent::plan_tool::dispatch(state, input).await,
         "cell_run" => run_cell_tool(state, input).await,
         "read" => run_read_tool(state, input).await,
         "glob" => run_glob_tool(state, input).await,
@@ -956,7 +978,7 @@ async fn run_move_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
 
 // --- helpers ------------------------------------------------------------
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -972,22 +994,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schemas_for_each_tool_are_object_with_properties() {
+    fn schemas_for_each_tool_are_object_or_one_of() {
         for spec in registry() {
             let obj = spec.input_schema.as_object().unwrap_or_else(|| {
                 panic!("{} schema is not an object", spec.name);
             });
-            assert_eq!(
-                obj.get("type").and_then(|v| v.as_str()),
-                Some("object"),
-                "{} schema missing type=object",
+            let ty = obj.get("type").and_then(|v| v.as_str());
+            let has_one_of = obj.contains_key("oneOf");
+            assert!(
+                ty == Some("object") || has_one_of,
+                "{} schema is neither type=object nor oneOf",
                 spec.name,
             );
-            assert!(
-                obj.contains_key("properties"),
-                "{} no properties",
-                spec.name
-            );
+            if ty == Some("object") {
+                assert!(
+                    obj.contains_key("properties"),
+                    "{} no properties",
+                    spec.name,
+                );
+            }
             assert!(
                 !obj.contains_key("$schema"),
                 "{} schema still has $schema",

@@ -95,6 +95,7 @@ impl Event {
             Event::PermissionPending { .. } => "permission_pending",
             Event::PermissionResolved { .. } => "permission_resolved",
             Event::AutonomyChanged { .. } => "autonomy_changed",
+            Event::PlanUpdated { .. } => "plan_updated",
         }
     }
 }
@@ -190,6 +191,14 @@ pub enum Event {
     /// Broadcast after `Op::SetAutonomy` updates the session level.
     AutonomyChanged {
         level: String,
+    },
+    /// The session plan was (re)written. The full `Plan` is broadcast so
+    /// new clients (or a refreshed UI) can render without re-reading the
+    /// file. Warnings come from the lenient parser.
+    PlanUpdated {
+        plan: crate::plans::Plan,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        warnings: Vec<crate::plans::PlanWarning>,
     },
 }
 

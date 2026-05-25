@@ -10,6 +10,7 @@
 pub mod anthropic;
 pub mod context;
 pub mod doom;
+pub mod plan_tool;
 pub mod provider;
 pub mod run;
 pub mod tools;

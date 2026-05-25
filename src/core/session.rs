@@ -22,6 +22,7 @@ use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, Permission
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::kernel::KernelHandle;
 use crate::permissions::{Autonomy, Decision, Gate, GateOutcome, PermissionRequest, Prompter};
+use crate::plans::PlanStore;
 use crate::snapshots::Snapshots;
 
 const BROADCAST_CAPACITY: usize = 1024;
@@ -90,6 +91,11 @@ pub enum LiveEvent {
     AutonomyChanged {
         level: String,
     },
+    /// The plan has been (re)written on disk. UIs reload the plan tab.
+    PlanUpdated {
+        plan: crate::plans::Plan,
+        warnings: Vec<crate::plans::PlanWarning>,
+    },
 }
 
 struct Inner {
@@ -110,6 +116,8 @@ struct Inner {
     prompter: Arc<Prompter>,
     read_cache: Arc<ReadCache>,
     snapshots: Arc<Snapshots>,
+    plan_store: Arc<PlanStore>,
+    plan_version: AtomicU64,
 }
 
 impl SessionHandle {
@@ -125,6 +133,14 @@ impl SessionHandle {
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
+        let plan_path = workspace.plan_file(&session);
+        let plan_store = Arc::new(PlanStore::at(plan_path));
+        // Replay disk state so subsequent `set` calls advance the version
+        // counter correctly across daemon restarts.
+        let initial_version = match plan_store.load() {
+            Ok((p, _)) if !p.steps.is_empty() || !p.goal.is_empty() => 1,
+            _ => 0,
+        };
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
@@ -144,6 +160,8 @@ impl SessionHandle {
                 prompter: Arc::new(Prompter::new()),
                 read_cache: Arc::new(ReadCache::new()),
                 snapshots,
+                plan_store,
+                plan_version: AtomicU64::new(initial_version),
             }),
         })
     }
@@ -158,6 +176,22 @@ impl SessionHandle {
 
     pub fn snapshots(&self) -> &Arc<Snapshots> {
         &self.inner.snapshots
+    }
+
+    pub fn plan_store(&self) -> &Arc<PlanStore> {
+        &self.inner.plan_store
+    }
+
+    /// Bump the plan version counter and return the new value. Used by
+    /// `plan(op="set")` to stamp `PlanSet { version }` entries.
+    pub fn next_plan_version(&self) -> u32 {
+        let next = self.inner.plan_version.fetch_add(1, Ordering::SeqCst) + 1;
+        next as u32
+    }
+
+    /// Current plan version (without bumping).
+    pub fn plan_version(&self) -> u32 {
+        self.inner.plan_version.load(Ordering::SeqCst) as u32
     }
 
     pub fn gate(&self) -> &Gate {
