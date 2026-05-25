@@ -97,6 +97,16 @@ impl Gate {
             // Dangerous: prompt at L2, auto at L3.
             ("file_delete", Autonomy::L2) => GateOutcome::NeedsPrompt,
             ("file_delete", Autonomy::L3) => GateOutcome::Allow,
+            // Plan tool ops (design 16 §gate-matrix).
+            // Bookkeeping ops always auto-allow.
+            ("plan.update_status" | "plan.add_backlog", _) => GateOutcome::Allow,
+            // Direction-level ops prompt at L2, auto at L3.
+            ("plan.set" | "plan.promote_backlog" | "plan.archive", Autonomy::L2) => {
+                GateOutcome::NeedsPrompt
+            }
+            ("plan.set" | "plan.promote_backlog" | "plan.archive", Autonomy::L3) => {
+                GateOutcome::Allow
+            }
             // Unknown tool: deny.
             (other, _) => GateOutcome::Deny {
                 reason: format!("unknown tool: {other}"),
@@ -198,6 +208,54 @@ mod tests {
             GateOutcome::Deny { reason } => assert!(reason.contains("unknown tool")),
             other => panic!("expected deny, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn l2_plan_set_prompts() {
+        let g = fixture(Autonomy::L2);
+        assert_eq!(
+            g.check(&req("plan.set", "find baseline", false)),
+            GateOutcome::NeedsPrompt
+        );
+    }
+
+    #[test]
+    fn l3_plan_set_auto_allows() {
+        let g = fixture(Autonomy::L3);
+        assert_eq!(
+            g.check(&req("plan.set", "find baseline", false)),
+            GateOutcome::Allow
+        );
+    }
+
+    #[test]
+    fn plan_update_status_always_auto_allows() {
+        for level in [Autonomy::L2, Autonomy::L3] {
+            let g = fixture(level);
+            assert_eq!(
+                g.check(&req("plan.update_status", "01_a", false)),
+                GateOutcome::Allow,
+                "plan.update_status must auto-allow at {level:?}",
+            );
+            assert_eq!(
+                g.check(&req("plan.add_backlog", "log target", false)),
+                GateOutcome::Allow,
+                "plan.add_backlog must auto-allow at {level:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn l2_plan_promote_and_archive_prompt() {
+        let g = fixture(Autonomy::L2);
+        assert_eq!(
+            g.check(&req("plan.promote_backlog", "B1->04_log", false)),
+            GateOutcome::NeedsPrompt
+        );
+        assert_eq!(
+            g.check(&req("plan.archive", "completed", false)),
+            GateOutcome::NeedsPrompt
+        );
     }
 
     #[test]

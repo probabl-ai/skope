@@ -284,10 +284,20 @@ async fn run_set(
         }
     }
 
+    // Build a human-readable rationale so the L2 approval card shows the
+    // full plan: goal on line 1, then one line per step with its question.
+    // Without this the user only sees the goal and a step-count, which is
+    // not enough to make an informed approve/deny decision.
+    let mut rationale = format!("Goal: {goal}\n\nSteps ({}):", steps.len());
+    for (i, s) in steps.iter().enumerate() {
+        let q = s.question.trim();
+        rationale.push_str(&format!("\n  {}. {} — {q}", i + 1, s.id));
+    }
+
     let req = PermissionRequest {
         tool: "plan.set".into(),
         scope: goal.clone(),
-        rationale: Some(format!("plan: {} step(s)", steps.len())),
+        rationale: Some(rationale),
         require_approval: false,
     };
 
@@ -541,10 +551,18 @@ async fn run_promote_backlog(
 ) -> Result<ToolOutcome> {
     let doom = format!("plan::promote_backlog::{backlog_id}::{step_id}");
 
+    // Multi-line rationale so the approval card shows the full proposed
+    // step the user is being asked to approve (id, question, method).
+    let mut rationale = format!("Promote {backlog_id} → step {step_id}\n");
+    rationale.push_str(&format!("\nQuestion: {}", question.trim()));
+    rationale.push_str(&format!("\nMethod: {}", method.trim()));
+    if let Some(r) = risks.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        rationale.push_str(&format!("\nRisks: {r}"));
+    }
     let req = PermissionRequest {
         tool: "plan.promote_backlog".into(),
         scope: format!("{backlog_id} -> {step_id}"),
-        rationale: Some(question.clone()),
+        rationale: Some(rationale),
         require_approval: false,
     };
 
@@ -621,7 +639,7 @@ async fn run_archive(state: &SessionHandle, reason: String) -> Result<ToolOutcom
     let req = PermissionRequest {
         tool: "plan.archive".into(),
         scope: reason.clone(),
-        rationale: None,
+        rationale: Some(format!("Archive current plan: {reason}")),
         require_approval: false,
     };
     let state_for_action = state.clone();

@@ -224,6 +224,7 @@ main {
   margin: 4px 0;
   font-style: italic;
   color: var(--muted);
+  white-space: pre-wrap;
 }
 .perm-actions {
   display: flex;
