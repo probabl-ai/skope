@@ -433,6 +433,99 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             out.push_str("</file_moved>\n");
         }
+        EntryKind::PlanSet {
+            goal,
+            step_count,
+            version,
+            replaced_previous,
+        } => {
+            let replaced = if *replaced_previous {
+                " replaced=\"true\""
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "<plan_set id=\"{}\" version=\"{}\" steps=\"{}\"{replaced}>",
+                escape_attr(&entry.id),
+                version,
+                step_count,
+            );
+            out.push_str("  <goal>");
+            out.push_str(&escape_text(goal));
+            out.push_str("</goal>\n");
+            out.push_str("</plan_set>\n");
+        }
+        EntryKind::PlanStatusUpdate {
+            step_id,
+            from,
+            to,
+            result,
+            refs,
+            reason,
+        } => {
+            let _ = writeln!(
+                out,
+                "<plan_status_update id=\"{}\" step=\"{}\" from=\"{}\" to=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(step_id),
+                escape_attr(from),
+                escape_attr(to),
+            );
+            if let Some(r) = result {
+                out.push_str("  <result>");
+                out.push_str(&escape_text(r));
+                out.push_str("</result>\n");
+            }
+            if !refs.is_empty() {
+                let _ = writeln!(out, "  <refs>{}</refs>", escape_text(&refs.join(",")));
+            }
+            if let Some(r) = reason {
+                out.push_str("  <reason>");
+                out.push_str(&escape_text(r));
+                out.push_str("</reason>\n");
+            }
+            out.push_str("</plan_status_update>\n");
+        }
+        EntryKind::PlanBacklogAdded { id, item, source } => {
+            let src = source.as_deref().unwrap_or("");
+            let _ = writeln!(
+                out,
+                "<plan_backlog_added id=\"{}\" item_id=\"{}\" source=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(id),
+                escape_attr(src),
+            );
+            out.push_str("  <item>");
+            out.push_str(&escape_text(item));
+            out.push_str("</item>\n");
+            out.push_str("</plan_backlog_added>\n");
+        }
+        EntryKind::PlanBacklogPromoted {
+            backlog_id,
+            step_id,
+            item,
+        } => {
+            let _ = writeln!(
+                out,
+                "<plan_backlog_promoted id=\"{}\" backlog_id=\"{}\" step_id=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(backlog_id),
+                escape_attr(step_id),
+            );
+            out.push_str("  <item>");
+            out.push_str(&escape_text(item));
+            out.push_str("</item>\n");
+            out.push_str("</plan_backlog_promoted>\n");
+        }
+        EntryKind::PlanArchived { reason } => {
+            let _ = writeln!(
+                out,
+                "<plan_archived id=\"{}\" reason=\"{}\"/>",
+                escape_attr(&entry.id),
+                escape_attr(reason),
+            );
+        }
     }
 }
 
@@ -825,6 +918,113 @@ mod tests {
         let full = render_all(entries.iter());
         let stream: String = render_stream(entries.iter()).collect();
         assert_eq!(full, stream);
+    }
+
+    #[test]
+    fn renders_plan_set_with_goal_and_version() {
+        let e = entry(EntryKind::PlanSet {
+            goal: "find baseline".into(),
+            step_count: 3,
+            version: 2,
+            replaced_previous: true,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<plan_set"), "{xml}");
+        assert!(xml.contains("version=\"2\""), "{xml}");
+        assert!(xml.contains("steps=\"3\""), "{xml}");
+        assert!(xml.contains("replaced=\"true\""), "{xml}");
+        assert!(xml.contains("<goal>find baseline</goal>"), "{xml}");
+    }
+
+    #[test]
+    fn renders_plan_status_update_with_refs() {
+        let e = entry(EntryKind::PlanStatusUpdate {
+            step_id: "01_a".into(),
+            from: "in_progress".into(),
+            to: "done".into(),
+            result: Some("50k rows".into()),
+            refs: vec!["01HQM".into(), "01HQN".into()],
+            reason: None,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("step=\"01_a\""), "{xml}");
+        assert!(xml.contains("from=\"in_progress\" to=\"done\""), "{xml}");
+        assert!(xml.contains("<result>50k rows</result>"), "{xml}");
+        assert!(xml.contains("<refs>01HQM,01HQN</refs>"), "{xml}");
+    }
+
+    #[test]
+    fn renders_plan_backlog_promoted() {
+        let e = entry(EntryKind::PlanBacklogPromoted {
+            backlog_id: "B2".into(),
+            step_id: "03_log_target".into(),
+            item: "log-transform target".into(),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("backlog_id=\"B2\""), "{xml}");
+        assert!(xml.contains("step_id=\"03_log_target\""), "{xml}");
+        assert!(xml.contains("<item>log-transform target</item>"), "{xml}");
+    }
+
+    #[test]
+    fn renders_plan_archived() {
+        let e = entry(EntryKind::PlanArchived {
+            reason: "completed".into(),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<plan_archived"), "{xml}");
+        assert!(xml.contains("reason=\"completed\""), "{xml}");
+    }
+
+    #[test]
+    fn type_name_covers_new_plan_variants() {
+        let cases = [
+            (
+                EntryKind::PlanSet {
+                    goal: "g".into(),
+                    step_count: 1,
+                    version: 1,
+                    replaced_previous: false,
+                },
+                "plan_set",
+            ),
+            (
+                EntryKind::PlanStatusUpdate {
+                    step_id: "01".into(),
+                    from: "planned".into(),
+                    to: "approved".into(),
+                    result: None,
+                    refs: Vec::new(),
+                    reason: None,
+                },
+                "plan_status_update",
+            ),
+            (
+                EntryKind::PlanBacklogAdded {
+                    id: "B1".into(),
+                    item: "x".into(),
+                    source: None,
+                },
+                "plan_backlog_added",
+            ),
+            (
+                EntryKind::PlanBacklogPromoted {
+                    backlog_id: "B1".into(),
+                    step_id: "02".into(),
+                    item: "x".into(),
+                },
+                "plan_backlog_promoted",
+            ),
+            (
+                EntryKind::PlanArchived {
+                    reason: "completed".into(),
+                },
+                "plan_archived",
+            ),
+        ];
+        for (kind, name) in cases {
+            assert_eq!(kind.type_name(), name);
+        }
     }
 
     #[test]

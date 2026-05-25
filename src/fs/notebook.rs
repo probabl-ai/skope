@@ -66,6 +66,11 @@ impl EntryKind {
             EntryKind::FileEdited { .. } => "file_edited",
             EntryKind::FileDeleted { .. } => "file_deleted",
             EntryKind::FileMoved { .. } => "file_moved",
+            EntryKind::PlanSet { .. } => "plan_set",
+            EntryKind::PlanStatusUpdate { .. } => "plan_status_update",
+            EntryKind::PlanBacklogAdded { .. } => "plan_backlog_added",
+            EntryKind::PlanBacklogPromoted { .. } => "plan_backlog_promoted",
+            EntryKind::PlanArchived { .. } => "plan_archived",
         }
     }
 }
@@ -250,6 +255,47 @@ pub enum EntryKind {
         dest_snapshot_step: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
+    },
+    /// `plan(op="set")` — the agent (re)issued the whole plan. The full
+    /// step contents live on disk in `plan.md`; the entry stores a
+    /// short summary so the audit log is readable on its own.
+    PlanSet {
+        goal: String,
+        step_count: usize,
+        /// Monotonic per-session version: 1 for first set, 2 for next, ...
+        version: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        replaced_previous: bool,
+    },
+    /// `plan(op="update_status")` — one step transitioned.
+    PlanStatusUpdate {
+        step_id: String,
+        from: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        refs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// `plan(op="add_backlog")` — a backlog item was appended.
+    PlanBacklogAdded {
+        id: String,
+        item: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    /// `plan(op="promote_backlog")` — a backlog item became a step.
+    PlanBacklogPromoted {
+        backlog_id: String,
+        step_id: String,
+        item: String,
+    },
+    /// `plan(op="archive")` — current plan is archived (complete,
+    /// replaced, or user-requested).
+    PlanArchived {
+        reason: String,
     },
 }
 
