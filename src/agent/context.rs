@@ -158,7 +158,12 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             | EntryKind::FileCreated { .. }
             | EntryKind::FileEdited { .. }
             | EntryKind::FileDeleted { .. }
-            | EntryKind::FileMoved { .. } => {
+            | EntryKind::FileMoved { .. }
+            | EntryKind::PlanCreated { .. }
+            | EntryKind::PlanUpdated { .. }
+            | EntryKind::PlanFinished { .. }
+            | EntryKind::BacklogAdded { .. }
+            | EntryKind::BacklogDropped { .. } => {
                 // These tool calls store summary metadata on the notebook
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;
@@ -289,6 +294,58 @@ mod tests {
         );
         // Just the user message; AgentTurn omitted.
         assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn plan_created_rehydrates_from_trace() {
+        let entry = e(EntryKind::PlanCreated {
+            goal: "x".into(),
+            step_count: 1,
+            version: 1,
+            replaced_previous: false,
+        });
+        let trace = ToolCallTrace {
+            entry_id: entry.id.clone(),
+            tool_use_id: "toolu_plan_1".into(),
+            tool_name: "plan".into(),
+            tool_input: serde_json::json!({"op": "create", "goal": "x"}),
+            tool_result_xml: "<plan_created/>".into(),
+            is_error: false,
+        };
+        let msgs = build_messages(
+            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[trace],
+        );
+        // user, assistant(tool_use), user(tool_result)
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[1].content[0], MessageBlock::ToolUse { .. }));
+        assert!(matches!(
+            msgs[2].content[0],
+            MessageBlock::ToolResult { .. }
+        ));
+    }
+
+    #[test]
+    fn backlog_added_rehydrates_from_trace() {
+        let entry = e(EntryKind::BacklogAdded {
+            id: "B1".into(),
+            item: "x".into(),
+            source: None,
+        });
+        let trace = ToolCallTrace {
+            entry_id: entry.id.clone(),
+            tool_use_id: "toolu_b_1".into(),
+            tool_name: "backlog".into(),
+            tool_input: serde_json::json!({"op": "add", "item": "x"}),
+            tool_result_xml: "<backlog_added/>".into(),
+            is_error: false,
+        };
+        let msgs = build_messages(
+            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[trace],
+        );
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[1].content[0], MessageBlock::ToolUse { .. }));
     }
 
     #[test]

@@ -19,7 +19,7 @@ use tracing::{debug, info_span, warn, Instrument};
 
 use crate::agent::context::{build_messages, inject_plan, ToolCallTrace, SYSTEM_PROMPT};
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
-use crate::agent::provider::{Message, Provider, ProviderError, ProviderEvent};
+use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
 use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
@@ -30,6 +30,30 @@ const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
 
 /// Normalize a tool call into a stable string for the doom-loop detector.
+/// Anthropic's API rejects conversations whose final message is an
+/// assistant turn ("model does not support assistant message prefill").
+/// This can happen when:
+/// - the agent ends a turn with text-only and no plan/warnings are
+///   injected (empty plan path),
+/// - a notebook entry between iterations happens to be Assistant-typed
+///   without producing any trailing user content.
+///
+/// Safety net: if the last message is Assistant, append a one-line user
+/// "continue" message. The model picks up from there. No-op when the
+/// last message is already User (most of the time).
+fn ensure_user_last(messages: &mut Vec<Message>) {
+    if let Some(last) = messages.last() {
+        if last.role == Role::Assistant {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![MessageBlock::Text {
+                    text: "continue".into(),
+                }],
+            });
+        }
+    }
+}
+
 fn doom_key_for(name: &str, input: &serde_json::Value) -> String {
     match name {
         "cell_run" => {
@@ -177,6 +201,12 @@ async fn run_agent_inner(
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
         }
+        // Anthropic refuses requests that end with an assistant message
+        // ("This model does not support assistant message prefill").
+        // If the last message is assistant (no plan, no pending tool
+        // result, no user text since), append a no-op user turn so the
+        // model has something to respond to. Cheap; never wrong.
+        ensure_user_last(&mut messages);
 
         // Stream one provider turn (with retry on transient errors).
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
@@ -477,5 +507,46 @@ async fn stream_with_retry(
             }
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_user_last, Message, MessageBlock, Role};
+
+    #[test]
+    fn ensure_user_last_appends_when_last_is_assistant() {
+        let mut msgs = vec![
+            Message {
+                role: Role::User,
+                content: vec![MessageBlock::Text { text: "hi".into() }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::Text {
+                    text: "thinking…".into(),
+                }],
+            },
+        ];
+        ensure_user_last(&mut msgs);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2].role, Role::User);
+    }
+
+    #[test]
+    fn ensure_user_last_no_op_when_last_is_user() {
+        let mut msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text { text: "hi".into() }],
+        }];
+        ensure_user_last(&mut msgs);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn ensure_user_last_no_op_when_empty() {
+        let mut msgs: Vec<Message> = Vec::new();
+        ensure_user_last(&mut msgs);
+        assert!(msgs.is_empty());
     }
 }
