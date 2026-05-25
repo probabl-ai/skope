@@ -99,9 +99,16 @@ pub fn count_lines(s: &str) -> u32 {
 
 /// Coarse block-list for the read family. Returns true if reading this
 /// (workspace-relative) path is forbidden regardless of autonomy level.
+///
+/// `.skope/` is included: it's skope's own internal state (the
+/// notebook log, values, snapshots, lock/sock). The agent gets at
+/// notebook content via the normal context-builder, not by reading
+/// the JSONL as a file — a future render tool will surface it
+/// properly. Letting the agent grep its own log invites tail-chasing.
 pub fn is_blocked_read(rel: &str) -> bool {
     const BLOCKED_PREFIXES: &[&str] = &[
         ".git/",
+        ".skope/",
         ".venv/",
         ".tox/",
         "target/",
@@ -190,6 +197,10 @@ mod tests {
     #[test]
     fn is_blocked_read_matches_prefixes() {
         assert!(is_blocked_read(".git/HEAD"));
+        assert!(is_blocked_read(".skope/state/lock"));
+        assert!(is_blocked_read(
+            ".skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl"
+        ));
         assert!(is_blocked_read("node_modules/x/index.js"));
         assert!(is_blocked_read("target/debug/foo"));
         assert!(!is_blocked_read("src/main.rs"));

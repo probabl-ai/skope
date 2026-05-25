@@ -1,6 +1,6 @@
 //! On-disk plan store.
 //!
-//! Wraps `notebooks/<session-id>/plan.md` with:
+//! Wraps `.skope/notebooks/<session-id>/plan.md` with:
 //! - lazy load (parse on first access; cached in-memory afterward),
 //! - atomic write (`tempfile + rename`),
 //! - mtime-based stale-read detection so external edits can't be

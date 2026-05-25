@@ -79,20 +79,24 @@ impl WorkspacePaths {
         &self.root
     }
 
+    /// Root of all skope internal state. Hidden so it doesn't clutter
+    /// the user's project; ignored via a single `.gitignore` line.
+    /// Everything below — notebooks, values, state, per-session
+    /// snapshots — composes on top of this.
+    pub fn skope_dir(&self) -> PathBuf {
+        self.root.join(".skope")
+    }
+
     pub fn notebooks_dir(&self) -> PathBuf {
-        self.root.join("notebooks")
+        self.skope_dir().join("notebooks")
     }
 
     pub fn values_dir(&self) -> PathBuf {
-        self.root.join("values")
-    }
-
-    pub fn snapshots_dir(&self) -> PathBuf {
-        self.root.join("snapshots")
+        self.skope_dir().join("values")
     }
 
     pub fn state_dir(&self) -> PathBuf {
-        self.root.join("state")
+        self.skope_dir().join("state")
     }
 
     pub fn session_dir(&self, id: &SessionId) -> PathBuf {
@@ -151,18 +155,24 @@ mod tests {
     fn workspace_paths_layout() {
         let ws = WorkspacePaths::new("/tmp/ws");
         let id = SessionId::parse("2026-05-24-143012-bright-fox").unwrap();
-        assert_eq!(ws.notebooks_dir(), PathBuf::from("/tmp/ws/notebooks"));
+        assert_eq!(ws.skope_dir(), PathBuf::from("/tmp/ws/.skope"));
+        assert_eq!(
+            ws.notebooks_dir(),
+            PathBuf::from("/tmp/ws/.skope/notebooks")
+        );
         assert_eq!(
             ws.session_dir(&id),
-            PathBuf::from("/tmp/ws/notebooks/2026-05-24-143012-bright-fox")
+            PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox")
         );
         assert_eq!(
             ws.notebook_file(&id),
-            PathBuf::from("/tmp/ws/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl")
+            PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl")
         );
-        assert_eq!(ws.values_dir(), PathBuf::from("/tmp/ws/values"));
-        assert_eq!(ws.snapshots_dir(), PathBuf::from("/tmp/ws/snapshots"));
-        assert_eq!(ws.state_dir(), PathBuf::from("/tmp/ws/state"));
+        assert_eq!(ws.values_dir(), PathBuf::from("/tmp/ws/.skope/values"));
+        assert_eq!(ws.state_dir(), PathBuf::from("/tmp/ws/.skope/state"));
+        // backlog.md remains at the workspace root — it ships in git
+        // diffs alongside source.
+        assert_eq!(ws.backlog_file(), PathBuf::from("/tmp/ws/backlog.md"));
     }
 
     #[test]

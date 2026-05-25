@@ -1,12 +1,11 @@
 # Rust
 /target
 
-# Skope per-workspace runtime state (example workspaces under this repo).
-# Notebooks themselves (notebooks/) are intentionally NOT ignored — users may
-# commit sessions they want to keep.
-/values
-/snapshots
-/state
+# Skope per-workspace runtime state. Everything skope owns lives under
+# .skope/ (notebooks, values, snapshots, state, lock, sock). The user's
+# own files (src/, experiments/, tests/, data/, pyproject.toml,
+# backlog.md) stay at the workspace root and are committed normally.
+/.skope/
 
 # Frontend
 /web/node_modules
