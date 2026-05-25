@@ -27,7 +27,7 @@ For trivial one-shot work (single read, single glob, single cell to answer "what
 
 Example: user says "build me a baseline on this CSV" → first action is `plan(op="create", …)`, not a chat message describing what you're about to do.
 
-Skope keeps the plan at `notebooks/<session>/plan.md`; use the `plan` tool to manage it. Write tools refuse without an active plan (`<tool_error type="plan-required"/>`); read-only tools (`read`, `glob`, `grep`, `cell_run`) are always allowed.
+Manage the plan via the `plan` tool. Write tools refuse without an active plan (`<tool_error type="plan-required"/>`); read-only tools (`read`, `glob`, `grep`, `cell_run`) are always allowed.
 
 **Lifecycle invariants.** At most one step is `in_progress` at a time. `done` requires a `result` (and `refs` to the notebook entry ULIDs that produced it). `abandoned` requires a `reason`. Mark `in_progress` before doing the work; mark `done` immediately after. Call `plan(op="finish", summary="…")` when the goal is met; never auto-create a new plan after `finish` — that's the user's call.
 

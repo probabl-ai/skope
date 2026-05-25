@@ -124,20 +124,18 @@ pub fn is_blocked_read(rel: &str) -> bool {
 }
 
 /// Check the v0 hardcoded writable allow-list. Workspace-relative paths.
-pub fn is_writable_path(rel: &str, session: &SessionId) -> bool {
+///
+/// The session-scratch entry (`notebooks/<session>/`) was removed when
+/// skope's internal state moved under `.skope/`: that path no longer
+/// exists at the workspace root, and the agent has no business writing
+/// inside its own state dir. `experiments/` is the scratch home.
+pub fn is_writable_path(rel: &str, _session: &SessionId) -> bool {
     // Each entry is either a literal file or a directory prefix.
     if rel == "data/README.md" || rel == "pyproject.toml" || rel == ".gitignore" {
         return true;
     }
-    let session_prefix = format!("notebooks/{}/", session.as_str());
     const WRITABLE_PREFIXES: &[&str] = &["src/", "experiments/", "tests/"];
-    if WRITABLE_PREFIXES.iter().any(|p| rel.starts_with(p)) {
-        return true;
-    }
-    if rel.starts_with(&session_prefix) {
-        return true;
-    }
-    false
+    WRITABLE_PREFIXES.iter().any(|p| rel.starts_with(p))
 }
 
 #[cfg(test)]
@@ -216,12 +214,17 @@ mod tests {
         assert!(is_writable_path("data/README.md", &session));
         assert!(is_writable_path("pyproject.toml", &session));
         assert!(is_writable_path(".gitignore", &session));
-        assert!(is_writable_path(
+        assert!(!is_writable_path("data/secret.csv", &session));
+        assert!(!is_writable_path("foo.txt", &session));
+        // The old notebooks/<session>/ scratch allowance is gone:
+        // skope state lives under .skope/ and is off-limits to writes.
+        assert!(!is_writable_path(
             "notebooks/2026-05-24-143012-bright-fox/scratch.py",
             &session
         ));
-        assert!(!is_writable_path("data/secret.csv", &session));
-        assert!(!is_writable_path("foo.txt", &session));
-        assert!(!is_writable_path("notebooks/other-session/x.py", &session));
+        assert!(!is_writable_path(
+            ".skope/notebooks/2026-05-24-143012-bright-fox/scratch.py",
+            &session
+        ));
     }
 }

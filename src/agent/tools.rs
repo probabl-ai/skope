@@ -147,7 +147,7 @@ pub fn registry() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "file_create".into(),
-            description: "Create a new file in the workspace. Refuses if the file already exists (use file_edit instead). The path must be inside the writable allow-list (src/**, experiments/**, tests/**, data/README.md, pyproject.toml, .gitignore, notebooks/<session>/**). Pre-create snapshot is recorded so the action is reversible. Set require_approval=true for large/structural creations.".into(),
+            description: "Create a new file in the workspace. Refuses if the file already exists (use file_edit instead). The path must be inside the writable allow-list (src/**, experiments/**, tests/**, data/README.md, pyproject.toml, .gitignore). Pre-create snapshot is recorded so the action is reversible. Set require_approval=true for large/structural creations.".into(),
             input_schema: schema::<CreateInput>(),
         },
         ToolSpec {

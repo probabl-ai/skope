@@ -136,10 +136,11 @@ mod tests {
     }
 
     #[test]
-    fn create_in_session_notebooks_succeeds() {
+    fn create_in_experiments_succeeds() {
+        // experiments/ is the agent's scratch home now that the old
+        // notebooks/<session>/ scratch allowance is gone.
         let (root, sid, snap) = tmp_session();
-        let p = format!("notebooks/{}/scratch.py", sid.as_str());
-        let r = execute(&root, &sid, &snap, &p, "scratch\n").unwrap();
-        assert_eq!(r.path_relative, p);
+        let r = execute(&root, &sid, &snap, "experiments/01_scratch.py", "scratch\n").unwrap();
+        assert_eq!(r.path_relative, "experiments/01_scratch.py");
     }
 }
