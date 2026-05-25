@@ -178,6 +178,12 @@ pub fn registry() -> Vec<ToolSpec> {
 /// section with `$ref` indirection for nested structs. The Anthropic tool
 /// API wants a single self-contained object, so we ask schemars to inline
 /// subschemas and then strip the cosmetic top-level keys.
+///
+/// Anthropic also requires every tool's input schema to declare
+/// `type: "object"` at the root, even when the body is a `oneOf` /
+/// `anyOf` / `allOf` discriminated union (schemars emits those for
+/// `#[serde(tag = "...")]` enums without a top-level `type` field).
+/// We post-process to force the missing `type` in.
 pub(crate) fn schema<T: JsonSchema>() -> Value {
     let settings = SchemaSettings::draft07().with(|s| {
         s.inline_subschemas = true;
@@ -189,6 +195,9 @@ pub(crate) fn schema<T: JsonSchema>() -> Value {
         obj.remove("$schema");
         obj.remove("title");
         obj.remove("definitions");
+        if !obj.contains_key("type") {
+            obj.insert("type".into(), Value::String("object".into()));
+        }
     }
     v
 }
@@ -1022,25 +1031,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schemas_for_each_tool_are_object_or_one_of() {
+    fn schemas_for_each_tool_have_object_root() {
+        // Anthropic's tool API requires `type: "object"` at the root of
+        // every tool's input schema. We post-process schema<T>() to inject
+        // it when schemars omits it (e.g. for tagged-enum tool inputs that
+        // render as oneOf). The earlier "or oneOf" relaxation let a real
+        // bug through — keep this strict.
         for spec in registry() {
             let obj = spec.input_schema.as_object().unwrap_or_else(|| {
                 panic!("{} schema is not an object", spec.name);
             });
-            let ty = obj.get("type").and_then(|v| v.as_str());
-            let has_one_of = obj.contains_key("oneOf");
-            assert!(
-                ty == Some("object") || has_one_of,
-                "{} schema is neither type=object nor oneOf",
+            assert_eq!(
+                obj.get("type").and_then(|v| v.as_str()),
+                Some("object"),
+                "{} schema missing type=object at the root",
                 spec.name,
             );
-            if ty == Some("object") {
-                assert!(
-                    obj.contains_key("properties"),
-                    "{} no properties",
-                    spec.name,
-                );
-            }
+            // Either a flat object-with-properties tool, or a discriminated
+            // union (oneOf/anyOf/allOf of branches).
+            assert!(
+                obj.contains_key("properties")
+                    || obj.contains_key("oneOf")
+                    || obj.contains_key("anyOf")
+                    || obj.contains_key("allOf"),
+                "{} schema has no properties and no union body",
+                spec.name,
+            );
             assert!(
                 !obj.contains_key("$schema"),
                 "{} schema still has $schema",
@@ -1052,6 +1068,26 @@ mod tests {
                 spec.name,
             );
         }
+    }
+
+    #[test]
+    fn plan_schema_has_object_root_with_one_of() {
+        // Regression test: the plan tool's input is a tagged enum that
+        // schemars emits as a bare oneOf. Without the schema() helper's
+        // post-processing, Anthropic rejects it with HTTP 400
+        // `tools.0.custom.input_schema.type: Field required`.
+        let spec = registry().into_iter().find(|s| s.name == "plan").unwrap();
+        let obj = spec.input_schema.as_object().unwrap();
+        assert_eq!(
+            obj.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "plan schema must have type=object at the root",
+        );
+        let one_of = obj
+            .get("oneOf")
+            .and_then(|v| v.as_array())
+            .expect("plan schema body should be a oneOf");
+        assert!(!one_of.is_empty(), "plan oneOf should not be empty");
     }
 
     #[test]
