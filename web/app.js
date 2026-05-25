@@ -12,6 +12,7 @@ const composer = document.getElementById("composer");
 const modeButtons = document.querySelectorAll("button.mode");
 const autonomyButtons = document.querySelectorAll("button.autonomy");
 const hintEl = document.getElementById("hint");
+const planToggleBtn = document.getElementById("plan-toggle");
 const overviewToggleBtn = document.getElementById("overview-toggle");
 const debugToggleBtn = document.getElementById("debug-toggle");
 const drawerEl = document.getElementById("drawer");
@@ -20,6 +21,7 @@ const drawerSummaryEl = document.getElementById("drawer-summary");
 const drawerCloseBtn = document.getElementById("drawer-close");
 const debugListEl = document.getElementById("debug-list");
 const overviewBodyEl = document.getElementById("overview-body");
+const planBodyEl = document.getElementById("plan-body");
 
 let socket = null;
 let count = 0;
@@ -50,27 +52,120 @@ const metrics = {
   model: null,
 };
 
-// Drawer state: open boolean + active tab ("overview" | "debug").
+// Drawer state: open boolean + active tab ("plan" | "overview" | "debug").
 let drawerOpen = false;
 let drawerTab = "overview";
+
+// Latest plan + warnings from the daemon. `null` until the first
+// plan_updated arrives (or a fresh attach replays one).
+let currentPlan = null;
+let currentPlanWarnings = [];
 
 const updateDrawerSummary = () => {
   if (drawerTab === "debug") {
     drawerSummaryEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
+  } else if (drawerTab === "plan") {
+    drawerSummaryEl.textContent = planSummary();
   } else {
     const filesN = filesTouched.size;
     drawerSummaryEl.textContent = `${filesN} file${filesN === 1 ? "" : "s"}`;
   }
 };
 
+const updatePlanIndicator = () => {
+  if (!currentPlan || (currentPlan.steps || []).length === 0) {
+    planToggleBtn.textContent = "plan";
+    planToggleBtn.classList.remove("has-plan");
+    return;
+  }
+  planToggleBtn.classList.add("has-plan");
+  planToggleBtn.textContent = `plan ${planSummary()}`;
+};
+
+const planSummary = () => {
+  if (!currentPlan || !currentPlan.steps || currentPlan.steps.length === 0) {
+    return "no plan";
+  }
+  let done = 0,
+    inP = 0;
+  for (const s of currentPlan.steps) {
+    if (s.status === "done") done++;
+    else if (s.status === "in_progress") inP++;
+  }
+  return `${done}/${currentPlan.steps.length} done${inP ? `, ${inP} in progress` : ""}`;
+};
+
+const renderPlanBody = () => {
+  if (!currentPlan || (!currentPlan.goal && (currentPlan.steps || []).length === 0)) {
+    planBodyEl.innerHTML =
+      '<p class="plan-empty muted">No plan yet. The agent will create one with <code>plan(op="set", ...)</code> on its first non-trivial action.</p>';
+    return;
+  }
+  const p = currentPlan;
+  const escape = (s) =>
+    (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  let html = '<section class="plan-status">';
+  html += `<div class="plan-goal"><strong>Goal:</strong> ${escape(p.goal) || "—"}</div>`;
+  if (p.created_at)
+    html += `<div class="plan-meta">Created: ${escape(p.created_at)}</div>`;
+  if (p.approved_at)
+    html += `<div class="plan-meta">Approved: ${escape(p.approved_at)}</div>`;
+  html += "</section>";
+
+  if (p.steps && p.steps.length) {
+    html += '<section class="plan-steps"><h3>Steps</h3>';
+    for (const s of p.steps) {
+      const statusClass = `plan-step plan-status-${s.status}`;
+      html += `<article class="${statusClass}">`;
+      html += `<header><span class="plan-step-id">${escape(s.id)}</span> <span class="plan-step-status">${escape(s.status)}</span></header>`;
+      if (s.question)
+        html += `<div class="plan-field"><strong>Question:</strong> ${escape(s.question)}</div>`;
+      if (s.method)
+        html += `<div class="plan-field"><strong>Method:</strong> ${escape(s.method)}</div>`;
+      if (s.risks)
+        html += `<div class="plan-field"><strong>Risks:</strong> ${escape(s.risks)}</div>`;
+      if (s.result)
+        html += `<div class="plan-field"><strong>Result:</strong> ${escape(s.result)}</div>`;
+      if (s.refs && s.refs.length)
+        html += `<div class="plan-field plan-refs"><strong>Refs:</strong> ${s.refs.map(escape).join(", ")}</div>`;
+      if (s.reason)
+        html += `<div class="plan-field"><strong>Reason:</strong> ${escape(s.reason)}</div>`;
+      html += "</article>";
+    }
+    html += "</section>";
+  }
+
+  if (p.backlog && p.backlog.length) {
+    html += '<section class="plan-backlog"><h3>Backlog</h3><ul>';
+    for (const b of p.backlog) {
+      html += `<li><span class="plan-backlog-id">${escape(b.id)}</span>: ${escape(b.item)}`;
+      if (b.source) html += ` <span class="muted">— ${escape(b.source)}</span>`;
+      html += "</li>";
+    }
+    html += "</ul></section>";
+  }
+
+  if (currentPlanWarnings && currentPlanWarnings.length) {
+    html += '<section class="plan-warnings"><h3>Warnings</h3><ul>';
+    for (const w of currentPlanWarnings) {
+      html += `<li><code>${escape(w.scope)}</code>: ${escape(w.message)}</li>`;
+    }
+    html += "</ul></section>";
+  }
+
+  planBodyEl.innerHTML = html;
+};
+
 const applyDrawer = () => {
   document.body.classList.toggle("drawer-open", drawerOpen);
   drawerEl.hidden = !drawerOpen;
+  planBodyEl.classList.toggle("active", drawerOpen && drawerTab === "plan");
   overviewBodyEl.classList.toggle(
     "active",
     drawerOpen && drawerTab === "overview",
   );
   debugListEl.classList.toggle("active", drawerOpen && drawerTab === "debug");
+  planToggleBtn.classList.toggle("active", drawerOpen && drawerTab === "plan");
   overviewToggleBtn.classList.toggle(
     "active",
     drawerOpen && drawerTab === "overview",
@@ -86,6 +181,7 @@ const applyDrawer = () => {
   }
   updateDrawerSummary();
   if (drawerOpen && drawerTab === "overview") refreshOverview();
+  if (drawerOpen && drawerTab === "plan") renderPlanBody();
   try {
     localStorage.setItem("skope.drawer.open", drawerOpen ? "1" : "0");
     localStorage.setItem("skope.drawer.tab", drawerTab);
@@ -102,6 +198,7 @@ const openDrawer = (tab) => {
   applyDrawer();
 };
 
+planToggleBtn.addEventListener("click", () => openDrawer("plan"));
 overviewToggleBtn.addEventListener("click", () => openDrawer("overview"));
 debugToggleBtn.addEventListener("click", () => openDrawer("debug"));
 drawerCloseBtn.addEventListener("click", () => {
@@ -117,7 +214,9 @@ for (const btn of drawerTabs) {
 }
 try {
   const savedTab = localStorage.getItem("skope.drawer.tab");
-  if (savedTab === "overview" || savedTab === "debug") drawerTab = savedTab;
+  if (savedTab === "plan" || savedTab === "overview" || savedTab === "debug") {
+    drawerTab = savedTab;
+  }
   if (localStorage.getItem("skope.drawer.open") === "1") drawerOpen = true;
 } catch (_) {}
 // applyDrawer() is invoked at the end of the file, after refreshOverview
@@ -390,6 +489,46 @@ const renderAutonomyChanged = (entry) => {
   info.className = "turn-info";
   info.textContent = `${entry.from} → ${entry.to}`;
   li.appendChild(info);
+  return li;
+};
+
+const renderPlanEntry = (entry) => {
+  const li = document.createElement("li");
+  li.className = `entry plan plan-${entry.type}`;
+  li.id = entryCardId(entry.id);
+  const label = (() => {
+    switch (entry.type) {
+      case "plan_set":
+        return entry.replaced_previous ? "plan replaced" : "plan set";
+      case "plan_status_update":
+        return `step ${entry.step_id}: ${entry.from} → ${entry.to}`;
+      case "plan_backlog_added":
+        return `backlog ${entry.id}`;
+      case "plan_backlog_promoted":
+        return `${entry.backlog_id} → step ${entry.step_id}`;
+      case "plan_archived":
+        return `plan archived (${entry.reason})`;
+      default:
+        return entry.type;
+    }
+  })();
+  li.appendChild(makeHeader("plan", entry.ts, entry.id));
+  const info = document.createElement("div");
+  info.className = "turn-info";
+  info.textContent = label;
+  li.appendChild(info);
+  if (entry.type === "plan_set" && entry.goal) {
+    const goal = document.createElement("div");
+    goal.className = "plan-card-goal muted";
+    goal.textContent = entry.goal;
+    li.appendChild(goal);
+  }
+  if (entry.type === "plan_status_update" && entry.result) {
+    const r = document.createElement("div");
+    r.className = "plan-card-result muted";
+    r.textContent = entry.result;
+    li.appendChild(r);
+  }
   return li;
 };
 
@@ -1087,6 +1226,16 @@ const renderEntry = (entry) => {
       scrollIfAtBottom();
       return;
     }
+    case "plan_set":
+    case "plan_status_update":
+    case "plan_backlog_added":
+    case "plan_backlog_promoted":
+    case "plan_archived": {
+      entriesEl.appendChild(renderPlanEntry(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
     case "error": {
       entriesEl.appendChild(renderError(entry));
       setCount(count + 1);
@@ -1230,6 +1379,12 @@ const handleEvent = (ev) => {
   switch (ev.event) {
     case "welcome":
       sessionEl.textContent = ev.session_id;
+      if (ev.plan) {
+        currentPlan = ev.plan;
+        currentPlanWarnings = ev.plan_warnings || [];
+        updatePlanIndicator();
+        if (drawerOpen && drawerTab === "plan") renderPlanBody();
+      }
       break;
     case "notebook_entry":
       renderEntry(ev.entry);
@@ -1260,6 +1415,13 @@ const handleEvent = (ev) => {
       break;
     case "autonomy_changed":
       setAutonomy(ev.level);
+      break;
+    case "plan_updated":
+      currentPlan = ev.plan || null;
+      currentPlanWarnings = ev.warnings || [];
+      updatePlanIndicator();
+      if (drawerOpen && drawerTab === "plan") renderPlanBody();
+      if (drawerOpen) updateDrawerSummary();
       break;
     case "subscribed":
       break;

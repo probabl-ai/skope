@@ -108,6 +108,12 @@ pub enum Event {
         session_id: String,
         pid: u32,
         version: String,
+        /// Current session plan (if any). Sent on welcome so a fresh
+        /// client paints the plan tab without a round-trip.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan: Option<crate::plans::Plan>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        plan_warnings: Vec<crate::plans::PlanWarning>,
     },
     NotebookEntry {
         entry: Box<Entry>,
@@ -236,6 +242,8 @@ mod tests {
                 session_id: "s".into(),
                 pid: 1,
                 version: "0.0.1".into(),
+                plan: None,
+                plan_warnings: Vec::new(),
             },
             Event::Subscribed {
                 from: None,

@@ -592,3 +592,97 @@ body.drawer-open main { padding-right: 14px; }
 }
 
 body.drawer-open #drawer:not([hidden]) { display: flex; }
+
+/* --- plan ------------------------------------------------------------- */
+
+#plan-toggle.has-plan {
+  font-weight: 600;
+}
+
+#plan-body {
+  padding: 10px 14px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.plan-empty { font-size: 12px; }
+
+.plan-status {
+  padding: 6px 8px;
+  background: var(--code-bg);
+  border-radius: 4px;
+  margin-bottom: 10px;
+}
+.plan-goal { font-size: 13px; }
+.plan-meta {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.plan-steps h3,
+.plan-backlog h3,
+.plan-warnings h3 {
+  margin: 12px 0 6px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.plan-step {
+  border-left: 3px solid var(--line);
+  padding: 4px 8px 4px 10px;
+  margin: 6px 0;
+}
+.plan-step header {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  align-items: baseline;
+  margin-bottom: 2px;
+}
+.plan-step-id { font-weight: 600; }
+.plan-step-status {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.plan-step .plan-field {
+  margin: 2px 0;
+}
+
+.plan-status-planned   { border-left-color: #ccc; }
+.plan-status-approved  { border-left-color: #6c8cd5; }
+.plan-status-in_progress { border-left-color: #d39e00; }
+.plan-status-done      { border-left-color: #2e8b57; }
+.plan-status-abandoned { border-left-color: #b04040; opacity: 0.65; }
+
+.plan-refs code,
+.plan-warnings code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+}
+
+.plan-backlog ul,
+.plan-warnings ul {
+  margin: 0;
+  padding-left: 16px;
+}
+.plan-backlog li,
+.plan-warnings li {
+  margin: 3px 0;
+}
+.plan-backlog-id {
+  font-weight: 600;
+}
+
+/* inline plan-* notebook cards in the stream */
+.entry.plan .turn-info {
+  font-weight: 500;
+}
+.plan-card-goal,
+.plan-card-result {
+  font-size: 12px;
+  margin-top: 2px;
+}

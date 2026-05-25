@@ -16,6 +16,7 @@ use crate::permissions::{Autonomy, Decision};
 use crate::transport::proto::{Event, Op};
 
 /// Result of dispatching a single op.
+#[allow(clippy::large_enum_variant)] // Subscribe carries replay+ack, fine.
 pub enum OpOutcome {
     /// Send these events to the client.
     Send(Vec<Event>),
@@ -38,10 +39,18 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             if let Some(c) = &client {
                 debug!(client = %c, "hello");
             }
+            let (plan, plan_warnings) = match state.plan_store().current() {
+                Ok((p, w)) if !p.steps.is_empty() || !p.goal.is_empty() || !w.is_empty() => {
+                    (Some(p), w)
+                }
+                _ => (None, Vec::new()),
+            };
             OpOutcome::Send(vec![Event::Welcome {
                 session_id: state.session_id().to_string(),
                 pid: std::process::id(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                plan,
+                plan_warnings,
             }])
         }
         Op::Subscribe { from } => subscribe(state, from),
