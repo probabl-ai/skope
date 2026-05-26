@@ -19,6 +19,7 @@ anyhow = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+globset = "0.4"
 ignore = "0.4"
 libc = "0.2"
 regex = "1"

@@ -1212,6 +1212,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures-util",
+ "globset",
  "ignore",
  "libc",
  "regex",

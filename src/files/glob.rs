@@ -1,4 +1,5 @@
-//! Glob walker using the `ignore` crate.
+//! Glob walker using the `ignore` crate for traversal and `globset`
+//! for pattern matching.
 //!
 //! Respects `.gitignore`, hidden files, and the v0 read block-list.
 //! Returns workspace-relative paths sorted alphabetically. Capped at
@@ -7,6 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
 
 use crate::files::paths::{is_blocked_read, relative_display};
@@ -21,14 +23,16 @@ pub struct GlobResult {
 }
 
 /// Walk the workspace and return paths whose workspace-relative form
-/// matches `pattern`. Pattern grammar follows shell globs:
-///   - `*` matches anything except `/`.
-///   - `**` matches anything including `/`.
-///   - `?` matches a single character except `/`.
-///   - Literal characters match themselves.
+/// matches `pattern`. Pattern grammar is the shell-style globset syntax:
 ///
-/// Patterns that start with `/` are treated as anchored at the workspace
-/// root. Bare patterns are anchored too (we don't search prefixes).
+/// - `*`         matches anything except `/`
+/// - `**`        matches anything including `/`
+/// - `?`         matches a single character except `/`
+/// - `[abc]`     character class; `[a-z]` range; `[!abc]` negation
+/// - `{a,b,c}`   alternates (brace expansion)
+/// - `\`         escape the next metacharacter
+///
+/// A leading `/` is stripped (patterns are always workspace-anchored).
 pub fn execute(root: &Path, pattern: &str) -> Result<GlobResult> {
     let canonical_root =
         std::fs::canonicalize(root).with_context(|| format!("canonicalize {}", root.display()))?;
@@ -60,7 +64,7 @@ pub fn execute(root: &Path, pattern: &str) -> Result<GlobResult> {
         if is_blocked_read(&rel) {
             continue;
         }
-        if !matcher.matches(&rel) {
+        if !matcher.is_match(&rel) {
             continue;
         }
         if matches.len() >= MAX_RESULTS {
@@ -77,58 +81,18 @@ pub fn execute(root: &Path, pattern: &str) -> Result<GlobResult> {
     })
 }
 
-/// Compiled glob: a small regex-backed matcher.
-struct GlobMatcher {
-    regex: regex::Regex,
-}
-
-impl GlobMatcher {
-    fn matches(&self, path: &str) -> bool {
-        self.regex.is_match(path)
-    }
-}
-
+/// Compile a workspace-relative shell-style glob into a `globset`
+/// matcher. `literal_separator(true)` is the important flag — it makes
+/// `*` *not* cross `/`, so `src/*.rs` matches `src/main.rs` but not
+/// `src/inner/foo.rs`. `**` still spans separators.
 fn compile_pattern(pattern: &str) -> Result<GlobMatcher> {
     let trimmed = pattern.strip_prefix('/').unwrap_or(pattern);
-    let mut regex = String::from("^");
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'*' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-                    // ** matches anything (including separators). Consume
-                    // optional trailing slash so `src/**/*.rs` works as
-                    // expected.
-                    regex.push_str(".*");
-                    i += 2;
-                    if i < bytes.len() && bytes[i] == b'/' {
-                        i += 1;
-                    }
-                } else {
-                    regex.push_str("[^/]*");
-                    i += 1;
-                }
-            }
-            b'?' => {
-                regex.push_str("[^/]");
-                i += 1;
-            }
-            c @ (b'.' | b'+' | b'(' | b')' | b'^' | b'$' | b'{' | b'}' | b'|' | b'\\') => {
-                regex.push('\\');
-                regex.push(c as char);
-                i += 1;
-            }
-            c => {
-                regex.push(c as char);
-                i += 1;
-            }
-        }
-    }
-    regex.push('$');
-    let compiled =
-        regex::Regex::new(&regex).with_context(|| format!("compile glob pattern `{pattern}`"))?;
-    Ok(GlobMatcher { regex: compiled })
+    let glob = GlobBuilder::new(trimmed)
+        .literal_separator(true)
+        .backslash_escape(true)
+        .build()
+        .with_context(|| format!("compile glob pattern `{pattern}`"))?;
+    Ok(glob.compile_matcher())
 }
 
 #[cfg(test)]
@@ -176,5 +140,49 @@ mod tests {
         let r = execute(&root, "**/*").unwrap();
         assert!(r.matches.contains(&"a.md".to_string()));
         assert!(!r.matches.iter().any(|m| m.starts_with(".git/")));
+    }
+
+    #[test]
+    fn brace_expansion_matches_alternatives() {
+        // The bug that motivated the move to globset: the hand-rolled
+        // matcher treated `{md,toml}` as literal braces and returned 0.
+        let root = tmp_workspace();
+        std::fs::write(root.join("a.md"), "").unwrap();
+        std::fs::write(root.join("b.toml"), "").unwrap();
+        std::fs::write(root.join("c.txt"), "").unwrap();
+        let r = execute(&root, "**/*.{md,toml}").unwrap();
+        assert_eq!(r.matches, vec!["a.md", "b.toml"]);
+    }
+
+    #[test]
+    fn char_class_matches_set() {
+        let root = tmp_workspace();
+        std::fs::write(root.join("a.md"), "").unwrap();
+        std::fs::write(root.join("a.jd"), "").unwrap();
+        std::fs::write(root.join("a.txt"), "").unwrap();
+        let r = execute(&root, "**/*.[mj]d").unwrap();
+        assert_eq!(r.matches, vec!["a.jd", "a.md"]);
+    }
+
+    #[test]
+    fn single_star_does_not_cross_slash() {
+        // `literal_separator(true)`: `src/*.rs` matches files directly
+        // under `src/` but not under nested subdirectories. The double
+        // star still spans separators.
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join("src/inner")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "").unwrap();
+        std::fs::write(root.join("src/inner/foo.rs"), "").unwrap();
+        let r = execute(&root, "src/*.rs").unwrap();
+        assert_eq!(r.matches, vec!["src/main.rs"]);
+    }
+
+    #[test]
+    fn leading_slash_is_stripped() {
+        let root = tmp_workspace();
+        std::fs::write(root.join("a.md"), "").unwrap();
+        let r1 = execute(&root, "*.md").unwrap();
+        let r2 = execute(&root, "/*.md").unwrap();
+        assert_eq!(r1.matches, r2.matches);
     }
 }
