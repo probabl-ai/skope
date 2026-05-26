@@ -45,9 +45,12 @@ impl KernelHandle {
     /// Spawn the kernel and wait for its first `Ready` envelope.
     ///
     /// Pass the workspace root via `start_in` so the kernel inherits a
-    /// `PYTHONPATH` rooted at `<workspace>/src` when that directory
-    /// exists. `start` is a thin convenience for tests and tools that
-    /// don't care about workspace-rooted imports.
+    /// `PYTHONPATH` rooted at `<workspace>/src`. The path is included
+    /// regardless of whether the directory exists at spawn time; the
+    /// bootstrap re-checks the import cache before every cell, so
+    /// packages created mid-session are importable on the next cell.
+    /// `start` is a thin convenience for tests and tools that don't
+    /// care about workspace-rooted imports.
     pub async fn start(python: PythonPath) -> Result<Self> {
         Self::start_in(python, None).await
     }
@@ -446,6 +449,84 @@ mod tests {
             crate::kernel::proto::CellStatusWire::Ok
         ));
         assert_eq!(got.as_deref(), Some("'hello from src'"));
+        kernel.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_imports_package_created_after_start() {
+        // Regression for sessions like 2026-05-26-224033-bright-lark:
+        // the agent starts the kernel against a workspace with no `src/`,
+        // then later creates `src/<pkg>/__init__.py` and expects to be
+        // able to import it from a subsequent cell. Without the bootstrap
+        // sys.path insert + importlib.invalidate_caches() at the top of
+        // every cell, the second cell raises ModuleNotFoundError.
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        let mut root = std::env::temp_dir();
+        root.push(format!("skope-kernel-pp-late-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        // Crucially: no src/ at this point.
+        assert!(!root.join("src").exists());
+
+        let kernel = KernelHandle::start_in(python, Some(root.as_path()))
+            .await
+            .unwrap();
+        let mut sub = kernel.subscribe();
+
+        // Cell 1: create the package on disk from inside the kernel.
+        let pkg_dir = root.join("src/latepkg");
+        let mk = format!(
+            "import os\nos.makedirs({dir:?}, exist_ok=True)\nopen({init:?}, 'w').write(\"VALUE = 'late'\\n\")",
+            dir = pkg_dir.to_string_lossy(),
+            init = pkg_dir.join("__init__.py").to_string_lossy(),
+        );
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "c1".into(),
+                code: mk,
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let KernelEnvelope::Done { status, .. } = ev {
+                assert!(matches!(status, crate::kernel::proto::CellStatusWire::Ok));
+                break;
+            }
+        }
+
+        // Cell 2: import the freshly created package — no sys.path
+        // boilerplate, no manual importlib.invalidate_caches.
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "c2".into(),
+                code: "from latepkg import VALUE\nVALUE".into(),
+            })
+            .await
+            .unwrap();
+        let mut got = None;
+        let final_status = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                KernelEnvelope::Return { result, .. } => got = result.preview.clone(),
+                KernelEnvelope::Done { status, .. } => break status,
+                _ => {}
+            }
+        };
+        assert!(
+            matches!(final_status, crate::kernel::proto::CellStatusWire::Ok),
+            "expected Ok status, got {final_status:?}"
+        );
+        assert_eq!(got.as_deref(), Some("'late'"));
         kernel.shutdown().await.unwrap();
         std::fs::remove_dir_all(&root).ok();
     }

@@ -2,11 +2,26 @@
 # time via include_str! and passed to python3 as a -c argument. Not a
 # standalone .py file: never written to disk, never distributed.
 
-import sys, os, json, ast, time, traceback, base64, io
+import sys, os, json, ast, time, traceback, base64, io, importlib
 
 # Force matplotlib's non-interactive Agg backend before any user code
 # imports pyplot. This must happen before pyplot is imported anywhere.
 os.environ.setdefault("MPLBACKEND", "Agg")
+
+# Make `<workspace>/src` importable even if the directory does not exist
+# yet at kernel-start time. The Rust spawner already puts the same path
+# into PYTHONPATH, but the host's interpreter only reads PYTHONPATH once
+# at startup; doing the insert here (idempotently) keeps the contract
+# robust against future changes in how the child is launched. Combined
+# with the importlib.invalidate_caches() call at the top of every cell
+# run, this means a `src/<pkg>/` directory created mid-session becomes
+# importable on the next cell without any sys.path boilerplate.
+_SKOPE_WORKSPACE_SRC = None
+_skope_root = os.environ.get("SKOPE_WORKSPACE_ROOT")
+if _skope_root:
+    _SKOPE_WORKSPACE_SRC = os.path.join(_skope_root, "src")
+    if _SKOPE_WORKSPACE_SRC not in sys.path:
+        sys.path.insert(0, _SKOPE_WORKSPACE_SRC)
 
 # Bounded constants. Keep introspection cheap and safe.
 PREVIEW_MAX = 2048
@@ -423,6 +438,10 @@ def _run(cell_id, code):
     saved_out, saved_err = sys.stdout, sys.stderr
     sys.stdout = _Capture("stdout", cell_id)
     sys.stderr = _Capture("stderr", cell_id)
+    # Drop any cached negative import results so packages added under
+    # `<workspace>/src` since the last cell (e.g. via file_create) are
+    # discoverable on this run. Cost is microseconds.
+    importlib.invalidate_caches()
     status = "ok"
     try:
         tree = ast.parse(code, mode="exec")

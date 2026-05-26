@@ -52,10 +52,19 @@ pub fn find_python() -> Result<PythonPath, KernelStartError> {
 /// pipes via `child.stdin.take()` / `child.stdout.take()`. stderr is
 /// piped so the caller can forward it to tracing.
 ///
-/// When `workspace_root` is `Some` and a `src/` directory exists under it,
-/// that path is prepended to `PYTHONPATH` so `from <pkg>.<module> import …`
-/// works for code under `src/<pkg>/` without `sys.path.insert` boilerplate.
-/// Existing `PYTHONPATH` entries are preserved on the right of the prefix.
+/// When `workspace_root` is `Some`, `<root>/src` is prepended to
+/// `PYTHONPATH` so `from <pkg>.<module> import …` works for code under
+/// `src/<pkg>/` without `sys.path.insert` boilerplate. The path is added
+/// unconditionally — Python silently ignores `sys.path` entries that
+/// don't exist on disk, and the bootstrap re-checks the directory each
+/// cell so packages created mid-session become importable on the next
+/// cell. Existing `PYTHONPATH` entries are preserved on the right of
+/// the prefix.
+///
+/// `SKOPE_WORKSPACE_ROOT` is set so the in-process bootstrap can find
+/// the workspace independently (defence in depth — same path is also
+/// in `PYTHONPATH`, but env-var lookup is the contract the bootstrap
+/// relies on for `importlib.invalidate_caches()` between cells).
 pub fn spawn(
     python: &PythonPath,
     workspace_root: Option<&Path>,
@@ -76,8 +85,11 @@ pub fn spawn(
         // tree on shutdown without taking down our own daemon.
         .process_group(0)
         .kill_on_drop(true);
-    if let Some(pp) = build_pythonpath(workspace_root) {
-        cmd.env("PYTHONPATH", pp);
+    if let Some(root) = workspace_root {
+        if let Some(pp) = build_pythonpath(Some(root)) {
+            cmd.env("PYTHONPATH", pp);
+        }
+        cmd.env("SKOPE_WORKSPACE_ROOT", root);
     }
     cmd.spawn().map_err(|source| KernelStartError::Spawn {
         path: path.clone(),
@@ -87,17 +99,17 @@ pub fn spawn(
 
 /// Compute the `PYTHONPATH` to pass to the kernel.
 ///
-/// Returns `Some` when `<workspace_root>/src/` exists; the returned value
-/// is `<workspace_root>/src` followed by the host's existing `PYTHONPATH`
-/// (if any), joined with the platform path separator. Returns `None`
-/// otherwise — meaning we leave `PYTHONPATH` untouched and the kernel
-/// inherits whatever the parent process had.
+/// Returns `Some` whenever a workspace root is supplied; the returned
+/// value is `<workspace_root>/src` followed by the host's existing
+/// `PYTHONPATH` (if any), joined with the platform path separator. The
+/// entry is added even if `<root>/src` does not yet exist on disk —
+/// Python ignores non-existent `sys.path` entries, and the bootstrap
+/// invalidates the import cache between cells so a `src/` directory
+/// created mid-session becomes importable without restarting the
+/// kernel. Returns `None` only when `workspace_root` is `None`.
 fn build_pythonpath(workspace_root: Option<&Path>) -> Option<OsString> {
     let root = workspace_root?;
     let src = root.join("src");
-    if !src.is_dir() {
-        return None;
-    }
     let existing = std::env::var_os("PYTHONPATH");
     let mut paths: Vec<PathBuf> = vec![src];
     if let Some(ref ev) = existing {
@@ -152,9 +164,16 @@ mod tests {
     }
 
     #[test]
-    fn build_pythonpath_none_when_no_src_dir() {
+    fn build_pythonpath_includes_src_even_when_missing() {
+        // Regression: a session can start before `src/` is created. The
+        // entry must still be on PYTHONPATH so packages added later in
+        // the session are importable on the next cell.
         let tmp = tmp_workspace();
-        assert!(build_pythonpath(Some(&tmp)).is_none());
+        let src = tmp.join("src");
+        assert!(!src.exists());
+        let pp = build_pythonpath(Some(&tmp)).expect("Some");
+        let parts: Vec<PathBuf> = std::env::split_paths(&pp).collect();
+        assert_eq!(parts.first().map(|p| p.as_path()), Some(src.as_path()));
         std::fs::remove_dir_all(&tmp).ok();
     }
 
