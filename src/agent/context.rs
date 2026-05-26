@@ -20,6 +20,34 @@ use crate::plans::{Plan, PlanWarning};
 
 pub const SYSTEM_PROMPT: &str = include_str!("system.md");
 
+/// Prepend the `<env>` workspace-summary block to the very first
+/// user message. Computed once per `run_agent` invocation and reused
+/// across all turns: the workspace doesn't change underneath us, and
+/// keeping the prefix stable preserves prompt caching on the provider
+/// side.
+///
+/// No-op when `env_xml` is empty or when there is no user message to
+/// prepend to (transient state during turn assembly).
+pub fn inject_env_block(mut messages: Vec<Message>, env_xml: &str) -> Vec<Message> {
+    if env_xml.is_empty() {
+        return messages;
+    }
+    let first_user = messages.iter_mut().find(|m| m.role == Role::User);
+    let Some(msg) = first_user else {
+        return messages;
+    };
+    let prefix = format!("{env_xml}\n\n");
+    match msg.content.first_mut() {
+        Some(MessageBlock::Text { text }) => {
+            *text = format!("{prefix}{text}");
+        }
+        _ => {
+            msg.content.insert(0, MessageBlock::Text { text: prefix });
+        }
+    }
+    messages
+}
+
 /// Append the current plan + any parser warnings to the last user
 /// message (or a new trailing user message if there isn't one). The
 /// agent reads `<current_plan>` and `<plan_warnings>` on every turn so
@@ -545,6 +573,88 @@ mod tests {
         };
         assert!(text.contains("<plan_warnings>"), "got: {text}");
         assert!(text.contains("step:01_a: missing Method"), "got: {text}");
+    }
+
+    #[test]
+    fn inject_env_block_prepends_to_first_user_text() {
+        let msgs = vec![
+            Message {
+                role: Role::User,
+                content: vec![MessageBlock::Text {
+                    text: "hello".into(),
+                }],
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::Text {
+                    text: "world".into(),
+                }],
+            },
+        ];
+        let out = super::inject_env_block(msgs, "<env>X</env>");
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert!(text.starts_with("<env>X</env>"), "got: {text}");
+        assert!(text.ends_with("hello"), "got: {text}");
+        // Second message untouched.
+        let MessageBlock::Text { text } = &out[1].content[0] else {
+            panic!("expected text")
+        };
+        assert_eq!(text, "world");
+    }
+
+    #[test]
+    fn inject_env_block_noop_when_empty_xml() {
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text { text: "hi".into() }],
+        }];
+        let out = super::inject_env_block(msgs, "");
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert_eq!(text, "hi");
+    }
+
+    #[test]
+    fn inject_env_block_noop_when_no_user_message() {
+        let msgs = vec![Message {
+            role: Role::Assistant,
+            content: vec![MessageBlock::Text { text: "x".into() }],
+        }];
+        let out = super::inject_env_block(msgs, "<env>X</env>");
+        // Assistant message unmodified; no synthetic user appended.
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].role, Role::Assistant);
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert_eq!(text, "x");
+    }
+
+    #[test]
+    fn inject_env_block_skips_non_user_messages_first() {
+        // First message is assistant; the second (user) gets the env.
+        let msgs = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::Text { text: "a".into() }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![MessageBlock::Text { text: "u".into() }],
+            },
+        ];
+        let out = super::inject_env_block(msgs, "<env>X</env>");
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert_eq!(text, "a", "assistant untouched");
+        let MessageBlock::Text { text } = &out[1].content[0] else {
+            panic!("expected text")
+        };
+        assert!(text.starts_with("<env>X</env>"), "got: {text}");
     }
 
     fn read_trace(entry_id: &str, tool_use_id: &str, path: &str, body: &str) -> ToolCallTrace {

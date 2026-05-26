@@ -1,7 +1,13 @@
 //! Glob walker using the `ignore` crate for traversal and `globset`
 //! for pattern matching.
 //!
-//! Respects `.gitignore`, hidden files, and the v0 read block-list.
+//! Visibility policy: only the v0 read block-list (`.git/`, `.skope/`,
+//! `.venv/`, `target/`, build/cache dirs). Dotfiles and gitignored
+//! files are shown as-is — the user explicitly opted into seeing
+//! everything that's not tool-internal noise. The block-list at
+//! `crate::files::paths::is_blocked_read` is the single source of
+//! truth for "what's invisible regardless of intent."
+//!
 //! Returns workspace-relative paths sorted alphabetically. Capped at
 //! `MAX_RESULTS` to keep tool output bounded.
 
@@ -39,11 +45,16 @@ pub fn execute(root: &Path, pattern: &str) -> Result<GlobResult> {
     let matcher = compile_pattern(pattern)?;
     let mut matches = Vec::new();
     let mut truncated = false;
+    // Walker visibility: see module docs. We turn every ignore-crate
+    // filter OFF and rely solely on `is_blocked_read` (applied below
+    // on the workspace-relative path). This keeps "what's visible"
+    // in one place and matches the env-block walker.
     let walker = WalkBuilder::new(&canonical_root)
-        .standard_filters(true)
-        .hidden(true)
-        .git_ignore(true)
-        .git_exclude(true)
+        .standard_filters(false)
+        .hidden(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
         .require_git(false)
         .build();
     for entry in walker {
@@ -184,5 +195,58 @@ mod tests {
         let r1 = execute(&root, "*.md").unwrap();
         let r2 = execute(&root, "/*.md").unwrap();
         assert_eq!(r1.matches, r2.matches);
+    }
+
+    #[test]
+    fn includes_gitignored_files() {
+        // Pre-fix: hand-rolled gitignore filtering hid the file. Now
+        // gitignored files show up — the user explicitly asked.
+        let root = tmp_workspace();
+        std::fs::write(root.join(".gitignore"), "secret.csv\n").unwrap();
+        std::fs::write(root.join("secret.csv"), "x").unwrap();
+        std::fs::write(root.join("public.md"), "").unwrap();
+        let r = execute(&root, "**/*").unwrap();
+        assert!(
+            r.matches.contains(&"secret.csv".to_string()),
+            "got: {:?}",
+            r.matches
+        );
+        assert!(r.matches.contains(&"public.md".to_string()));
+    }
+
+    #[test]
+    fn includes_dotfiles() {
+        let root = tmp_workspace();
+        std::fs::write(root.join(".env.example"), "").unwrap();
+        std::fs::write(root.join(".python-version"), "3.12\n").unwrap();
+        let r = execute(&root, ".*").unwrap();
+        assert!(
+            r.matches.contains(&".env.example".to_string()),
+            "got: {:?}",
+            r.matches
+        );
+        assert!(r.matches.contains(&".python-version".to_string()));
+    }
+
+    #[test]
+    fn block_list_still_filters_internal_dirs() {
+        // The hidden + gitignore filters are off, but the block-list
+        // (.git/, .skope/, target/, node_modules/, .venv/, etc.) is
+        // still the safety net for tool-internal noise.
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "").unwrap();
+        std::fs::create_dir_all(root.join(".skope/state")).unwrap();
+        std::fs::write(root.join(".skope/state/lock"), "").unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::write(root.join("target/debug/x"), "").unwrap();
+        std::fs::write(root.join("keep.md"), "").unwrap();
+        let r = execute(&root, "**/*").unwrap();
+        assert!(r.matches.contains(&"keep.md".to_string()));
+        for m in &r.matches {
+            assert!(!m.starts_with(".git/"), "leaked .git: {m}");
+            assert!(!m.starts_with(".skope/"), "leaked .skope: {m}");
+            assert!(!m.starts_with("target/"), "leaked target: {m}");
+        }
     }
 }

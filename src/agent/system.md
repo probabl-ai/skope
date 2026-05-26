@@ -46,6 +46,8 @@ Drop with `backlog(op="drop", id, reason)` when an item is superseded or no long
 
 Your context is the notebook so far, rendered as XML — `<cell>` entries with stdout, stderr, `<result>`, `<introspection>`, plus `<read>` / `<glob>` / `<grep>` blocks for tool outputs. Read introspections carefully; they're designed for you.
 
+An `<env>` block at the head of the conversation lists the workspace root and its top-level entries. Consult it before searching — workspaces vary; do not assume a `data/` directory exists.
+
 Tool errors come back as `<tool_error type="..." message="..."/>` with a stable kebab-case `type`. React to the type, not the message text. Common reactions:
 
 - `stale-read` → the file changed since you `read` it; re-`read`, then redo the edit with fresh context.

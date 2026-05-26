@@ -18,9 +18,11 @@ use tokio::sync::mpsc;
 use tracing::{debug, info_span, warn, Instrument};
 
 use crate::agent::context::{
-    build_messages, dedupe_unchanged_reads, inject_plan, ToolCallTrace, SYSTEM_PROMPT,
+    build_messages, dedupe_unchanged_reads, inject_env_block, inject_plan, ToolCallTrace,
+    SYSTEM_PROMPT,
 };
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
+use crate::agent::env_block::render_env_block;
 use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
 use crate::core::session::LiveEvent;
@@ -159,6 +161,12 @@ async fn run_agent_inner(
     let mut cancelled = false;
     let mut traces: Vec<ToolCallTrace> = Vec::new();
 
+    // Snapshot the workspace's top-level entries once per run. The
+    // block is prepended to the first user message every iteration so
+    // the model always sees "here is what's around" without us paying
+    // for a fresh stat() per turn.
+    let env_block = render_env_block(state.workspace().root());
+
     'outer: loop {
         if iterations >= cfg.max_iterations {
             state
@@ -179,6 +187,7 @@ async fn run_agent_inner(
         // list in place.
         dedupe_unchanged_reads(&mut traces);
         let mut messages = build_messages(&entries, &traces);
+        messages = inject_env_block(messages, &env_block);
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
         }

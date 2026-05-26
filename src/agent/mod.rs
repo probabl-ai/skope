@@ -11,6 +11,7 @@ pub mod anthropic;
 pub mod backlog_tool;
 pub mod context;
 pub mod doom;
+pub mod env_block;
 pub mod plan_tool;
 pub mod provider;
 pub mod run;

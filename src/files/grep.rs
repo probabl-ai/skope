@@ -1,8 +1,10 @@
 //! Regex search across the workspace.
 //!
-//! Uses the `ignore` crate to skip `.git`/`target`/etc. plus our v0 read
-//! block-list. Line matches are capped at `MAX_MATCHES` and per-line at
-//! `MAX_LINE_CHARS`.
+//! Visibility policy mirrors `glob`: only the v0 read block-list at
+//! `crate::files::paths::is_blocked_read` filters paths. Dotfiles and
+//! gitignored files are searched. Keeping glob and grep in sync means
+//! "if I can list it, I can search it." Line matches are capped at
+//! `MAX_MATCHES` and per-line at `MAX_LINE_CHARS`.
 
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -44,11 +46,16 @@ pub fn execute(root: &Path, pattern: &str, path: Option<&str>) -> Result<GrepRes
         return Err(anyhow!("path does not exist: {}", scope_root.display()));
     }
 
+    // Walker visibility: every ignore-crate filter OFF; we rely on
+    // is_blocked_read below. Keeps grep and glob in lockstep so the
+    // model never sees a file via one tool that the other can't
+    // touch.
     let walker = WalkBuilder::new(&scope_root)
-        .standard_filters(true)
-        .hidden(true)
-        .git_ignore(true)
-        .git_exclude(true)
+        .standard_filters(false)
+        .hidden(false)
+        .git_ignore(false)
+        .git_exclude(false)
+        .git_global(false)
         .require_git(false)
         .build();
 
@@ -171,5 +178,38 @@ mod tests {
         let root = tmp_workspace();
         let err = execute(&root, ".", Some("../escape")).unwrap_err();
         assert!(format!("{err:#}").contains("escapes workspace"));
+    }
+
+    #[test]
+    fn searches_inside_gitignored_files() {
+        // Mirrors glob: gitignored files are searchable.
+        let root = tmp_workspace();
+        std::fs::write(root.join(".gitignore"), "secret.txt\n").unwrap();
+        std::fs::write(root.join("secret.txt"), "passwd=hunter2\n").unwrap();
+        let r = execute(&root, "hunter2", None).unwrap();
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!(r.matches[0].path, "secret.txt");
+    }
+
+    #[test]
+    fn searches_inside_dotfiles() {
+        let root = tmp_workspace();
+        std::fs::write(root.join(".env.example"), "NEEDLE=value\n").unwrap();
+        let r = execute(&root, "NEEDLE", None).unwrap();
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!(r.matches[0].path, ".env.example");
+    }
+
+    #[test]
+    fn block_list_still_filters_internal_dirs() {
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "NEEDLE_GIT=1\n").unwrap();
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/log"), "NEEDLE_TARGET=1\n").unwrap();
+        std::fs::write(root.join("keep.txt"), "NEEDLE_KEEP=1\n").unwrap();
+        let r = execute(&root, "NEEDLE_", None).unwrap();
+        assert_eq!(r.matches.len(), 1);
+        assert_eq!(r.matches[0].path, "keep.txt");
     }
 }
