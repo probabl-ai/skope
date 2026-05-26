@@ -37,7 +37,7 @@ Clients (web UI, VS Code, sub-agent) receive the raw JSONL entries via WebSocket
 
 ## Entry types (v0)
 
-All entries share `{"id", "ts", "type", ...}`. The `id` is a ULID; `ts` is RFC3339.
+Every entry has the shape `{"id", "ts", "kind": {"type", ...payload}}`. The outer envelope carries the entry-level ULID `id` and the RFC3339 `ts`; the variant-specific payload (including its own discriminator `type` and any fields, even ones named `id`) lives nested under `kind`. The two namespaces never collide.
 
 | Type | Purpose |
 |---|---|
@@ -59,13 +59,16 @@ All entries share `{"id", "ts", "type", ...}`. The `id` is a ULID; `ts` is RFC33
 ## JSONL shape (examples)
 
 ```jsonl
-{"id":"01J...","ts":"...","type":"user_intent","text":"Build a baseline on data/customers.csv"}
-{"id":"01J...","ts":"...","type":"plan_proposed","steps":[{"kind":"cell","code":"..."},{"kind":"file_author","path":"src/features.py"}]}
-{"id":"01J...","ts":"...","type":"cell_exec","cell_id":"c1","language":"python","code":"df.shape","envelope":{"status":"ok","stdout":"(10000, 12)\n","return":{"type":"tuple","preview":"(10000, 12)"},"duration_ms":7}}
-{"id":"01J...","ts":"...","type":"file_authored","path":"src/features.py","diff":"@@ -0,0 +1,12 @@\n+def normalize(df):\n+    ...","rationale":"Extract repeated transform"}
-{"id":"01J...","ts":"...","type":"skill_loaded","name":"audit-data"}
-{"id":"01J...","ts":"...","type":"approval","permission":"file.author","pattern":"src/**","decision":"allow_always"}
+{"id":"01J...","ts":"...","kind":{"type":"user_intent","text":"Build a baseline on data/customers.csv"}}
+{"id":"01J...","ts":"...","kind":{"type":"plan_proposed","steps":[{"kind":"cell","code":"..."},{"kind":"file_author","path":"src/features.py"}]}}
+{"id":"01J...","ts":"...","kind":{"type":"cell_exec","cell_id":"c1","language":"python","code":"df.shape","envelope":{"status":"ok","stdout":"(10000, 12)\n","return":{"type":"tuple","preview":"(10000, 12)"},"duration_ms":7}}}
+{"id":"01J...","ts":"...","kind":{"type":"file_authored","path":"src/features.py","diff":"@@ -0,0 +1,12 @@\n+def normalize(df):\n+    ...","rationale":"Extract repeated transform"}}
+{"id":"01J...","ts":"...","kind":{"type":"skill_loaded","name":"audit-data"}}
+{"id":"01J...","ts":"...","kind":{"type":"approval","permission":"file.author","pattern":"src/**","decision":"allow_always"}}
+{"id":"01J...","ts":"...","kind":{"type":"backlog_added","id":"B1","item":"investigate spike","source":"diagnostic"}}
 ```
+
+Note the last line: the inner `id` ("B1") is a backlog item id, independent of the entry envelope's `id` (the ULID). The nested layout keeps them separate.
 
 ## XML rendering (for the LLM)
 

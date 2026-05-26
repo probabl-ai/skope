@@ -1230,7 +1230,26 @@ const refreshOverview = () => {
   updateDrawerSummary();
 };
 
-const renderEntry = (entry) => {
+// Normalise the wire form { id, ts, kind: { type, ... } } back to the
+// flat shape the renderers expect: { id, ts, type, ... }. We keep the
+// wire nested so inner payload fields (e.g. BacklogAdded.id="B1")
+// don't collide with the envelope's id (the entry ULID).
+const flattenEntry = (raw) => {
+  if (!raw || typeof raw !== "object") return raw;
+  const { id, ts, kind } = raw;
+  if (kind == null || typeof kind !== "object") {
+    // Legacy or malformed shape — pass through.
+    return raw;
+  }
+  return { id, ts, ...kind };
+};
+
+const renderEntry = (rawEntry) => {
+  // Wire shape is { id, ts, kind: { type, ...payload } }. The renderers
+  // below were written when the payload was flattened into the entry
+  // object itself, so we re-flatten once here at the boundary and the
+  // downstream code keeps reading entry.type / entry.text / etc.
+  const entry = flattenEntry(rawEntry);
   recordMetrics(entry);
   switch (entry.type) {
     case "cell_started": {

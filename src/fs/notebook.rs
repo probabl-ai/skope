@@ -17,12 +17,14 @@ use crate::fs::session::{SessionId, WorkspacePaths};
 /// A single notebook entry.
 ///
 /// `id` is a ULID. `ts` is RFC3339. `kind` carries the variant-specific
-/// payload as a tagged sum (matches design/02).
+/// payload as a tagged sum nested under its own key — the outer
+/// envelope and inner payload sit in separate JSON objects so inner
+/// field names can never collide with the envelope's `id` / `ts`.
+/// See design/02 for the on-wire schema.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
     pub id: String,
     pub ts: String,
-    #[serde(flatten)]
     pub kind: EntryKind,
 }
 
@@ -604,6 +606,126 @@ mod tests {
                 source: Some("kernel".into()),
             })
             .unwrap(),
+            Entry::new(EntryKind::AgentTurn {
+                model: "claude-opus-4-7".into(),
+                input_tokens: Some(123),
+                output_tokens: Some(45),
+                duration_ms: 678,
+                stop_reason: Some("end_turn".into()),
+                tool_calls: Some(2),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PermissionRequest {
+                request_id: "req_01".into(),
+                tool: "file_edit".into(),
+                scope: "src/x.py".into(),
+                rationale: Some("L2 needs prompt".into()),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PermissionDecision {
+                request_id: "req_01".into(),
+                tool: "file_edit".into(),
+                scope: "src/x.py".into(),
+                decision: PermissionDecisionKind::AllowOnce,
+                actor: "user".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::AutonomyChanged {
+                from: "L2".into(),
+                to: "L3".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileRead {
+                path: "src/x.py".into(),
+                range_start: Some(1),
+                range_end: Some(50),
+                total_lines: 200,
+                returned_lines: 50,
+                truncated: true,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::Glob {
+                pattern: "**/*.rs".into(),
+                matches: 17,
+                truncated: false,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::Grep {
+                pattern: "TODO".into(),
+                path: Some("src".into()),
+                matches: 4,
+                truncated: false,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileCreated {
+                path: "src/new.py".into(),
+                bytes_written: 256,
+                snapshot_step: "01_a".into(),
+                lines_added: 10,
+                rationale: Some("scaffold".into()),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileEdited {
+                path: "src/x.py".into(),
+                bytes_before: 100,
+                bytes_after: 120,
+                snapshot_step: "01_b".into(),
+                lines_added: 5,
+                lines_removed: 2,
+                rationale: None,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileDeleted {
+                path: "src/old.py".into(),
+                bytes_removed: 50,
+                snapshot_step: "01_c".into(),
+                lines_removed: 4,
+                rationale: None,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::FileMoved {
+                from: "src/a.py".into(),
+                to: "src/b.py".into(),
+                bytes: 80,
+                snapshot_step: "01_d".into(),
+                dest_snapshot_step: "01_d_dst".into(),
+                rationale: Some("rename".into()),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PlanCreated {
+                goal: "build baseline".into(),
+                step_count: 3,
+                version: 1,
+                replaced_previous: false,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PlanUpdated {
+                step_id: "01_a".into(),
+                from: "approved".into(),
+                to: "done".into(),
+                result: Some("baseline auc=0.82".into()),
+                refs: vec!["01KS...".into()],
+                reason: None,
+            })
+            .unwrap(),
+            Entry::new(EntryKind::PlanFinished {
+                summary: "all done".into(),
+            })
+            .unwrap(),
+            // The variant that motivated this fix: its inner `id` field
+            // would have collided with the outer `Entry.id` under the
+            // old `#[serde(flatten)]` encoding.
+            Entry::new(EntryKind::BacklogAdded {
+                id: "B1".into(),
+                item: "investigate spike".into(),
+                source: Some("diagnostic from 01_eda".into()),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::BacklogDropped {
+                id: "B1".into(),
+                reason: "folded into plan 02".into(),
+            })
+            .unwrap(),
         ];
 
         for e in &entries {
@@ -612,6 +734,34 @@ mod tests {
 
         let read = read_all(&path).unwrap();
         assert_eq!(read, entries);
+    }
+
+    /// Direct regression test for the field-collision bug. With the old
+    /// `#[serde(flatten)]` Entry, this case wrote two `"id"` keys to the
+    /// wire and round-trip-deserialized into a different struct. The
+    /// nested `kind` form keeps the inner `id` cleanly separated.
+    #[test]
+    fn backlog_added_roundtrip_preserves_both_ids() {
+        let original = Entry {
+            id: "01KSHT317KFQT7M90SY3K769N8".into(),
+            ts: "2026-05-26T09:33:10.259722Z".into(),
+            kind: EntryKind::BacklogAdded {
+                id: "B1".into(),
+                item: "x".into(),
+                source: None,
+            },
+        };
+        let json = serde_json::to_string(&original).unwrap();
+        let parsed: Entry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, original);
+        // Wire must carry both ids without collision: the outer at the
+        // top level, the inner under `kind`.
+        assert!(
+            json.contains("\"id\":\"01KSHT317KFQT7M90SY3K769N8\""),
+            "json: {json}"
+        );
+        assert!(json.contains("\"kind\":"), "json: {json}");
+        assert!(json.contains("\"id\":\"B1\""), "json: {json}");
     }
 
     #[test]
@@ -638,7 +788,7 @@ mod tests {
         let path = dir.join("notebook.jsonl");
         std::fs::write(
             &path,
-            "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"type\":\"agent_text\",\"text\":\"hi\"}\n\n",
+            "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"kind\":{\"type\":\"agent_text\",\"text\":\"hi\"}}\n\n",
         )
         .unwrap();
         let read = read_all(&path).unwrap();
@@ -651,7 +801,7 @@ mod tests {
         let path = dir.join("notebook.jsonl");
         // First line is a valid entry; second line is garbage so we can assert
         // the error message points at line 2.
-        let valid = "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"type\":\"agent_text\",\"text\":\"hi\"}\n";
+        let valid = "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"kind\":{\"type\":\"agent_text\",\"text\":\"hi\"}}\n";
         std::fs::write(&path, format!("{valid}not-json\n")).unwrap();
         let err = read_all(&path).unwrap_err();
         let msg = format!("{err:#}");
