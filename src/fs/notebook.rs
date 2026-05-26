@@ -73,8 +73,25 @@ impl EntryKind {
             EntryKind::PlanFinished { .. } => "plan_finished",
             EntryKind::BacklogAdded { .. } => "backlog_added",
             EntryKind::BacklogDropped { .. } => "backlog_dropped",
+            EntryKind::GitCommit { .. } => "git_commit",
+            EntryKind::GitCommitFailed { .. } => "git_commit_failed",
+            EntryKind::TurnBudgetReset { .. } => "turn_budget_reset",
+            EntryKind::TurnBudgetExhausted { .. } => "turn_budget_exhausted",
+            EntryKind::BacklogRead { .. } => "backlog_read",
         }
     }
+}
+
+/// Sub-kind of `GitCommit` entries, distinguishing the trigger that
+/// produced the commit. See `design/18-git-integration.md`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitCommitKind {
+    /// Pre-step sync commit (working tree was dirty at
+    /// `Approved → InProgress`).
+    Sync,
+    /// Post-step commit (`InProgress → Done` produced a non-empty diff).
+    Step,
 }
 
 /// Variant-specific payload. The `type` discriminator on the wire matches the
@@ -153,6 +170,13 @@ pub enum EntryKind {
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_calls: Option<u32>,
+        /// Number of tool dispatches in this turn that returned
+        /// `is_error = true` — i.e. cells that raised, file ops that
+        /// failed, malformed tool input coerced to `{}` that then
+        /// missed required fields, plan/permission denials. Omitted
+        /// when zero so older notebooks deserialize unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_errors: Option<u32>,
     },
     /// Recorded when the gate emits `NeedsPrompt`: a tool wants to do
     /// something that requires user approval. The `request_id` is the
@@ -299,6 +323,61 @@ pub enum EntryKind {
     BacklogDropped {
         id: String,
         reason: String,
+    },
+    /// `backlog(op="read")` — audit row for a backlog read. The backlog
+    /// file itself is the durable record; this entry exists so every
+    /// tool call has a primary notebook entry (see
+    /// `design/22-turn-budget.md`). Stores counts only.
+    BacklogRead {
+        open: usize,
+        dropped: usize,
+    },
+    /// A plan-driven git commit was successfully recorded.
+    /// `step_id` is the plan step that triggered it (always set in v0
+    /// because all commits are plan-driven).
+    GitCommit {
+        sha: String,
+        short_sha: String,
+        kind: GitCommitKind,
+        step_id: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
+    /// A plan-driven commit failed (typically because pre-commit hooks
+    /// rejected the change after restage-once). The step transition is
+    /// abandoned by the plan tool; this entry surfaces the failure to
+    /// the agent on its next turn.
+    GitCommitFailed {
+        kind: GitCommitKind,
+        step_id: String,
+        /// Short reason (e.g. "pre-commit hooks failed").
+        reason: String,
+        /// Captured stdout/stderr from the hook run, when available.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        details: String,
+    },
+    /// The agent loop hit its per-budget iteration cap and was soft-reset.
+    /// The model is told (via the rendered XML on the next turn) so it
+    /// can adjust strategy. See `design/22-turn-budget.md`.
+    TurnBudgetReset {
+        /// Tool iterations consumed during this budget window (always
+        /// equal to the per-window cap at the moment the entry is
+        /// written).
+        iterations_used: u32,
+        /// Resets still available after this one is consumed.
+        resets_remaining: u32,
+    },
+    /// The agent loop hit its iteration cap with no resets left and was
+    /// terminated. **Not** an error — the run stopped because the
+    /// configured budget was fully spent. UI surfaces this as an
+    /// informational stop, not a failure.
+    TurnBudgetExhausted {
+        /// Total iterations consumed across all budget windows
+        /// (resets * cap + current_window_used).
+        total_iterations: u32,
+        /// Number of soft resets that happened before the final stop.
+        resets_used: u32,
     },
 }
 
@@ -613,6 +692,7 @@ mod tests {
                 duration_ms: 678,
                 stop_reason: Some("end_turn".into()),
                 tool_calls: Some(2),
+                tool_errors: Some(1),
             })
             .unwrap(),
             Entry::new(EntryKind::PermissionRequest {
@@ -724,6 +804,11 @@ mod tests {
             Entry::new(EntryKind::BacklogDropped {
                 id: "B1".into(),
                 reason: "folded into plan 02".into(),
+            })
+            .unwrap(),
+            Entry::new(EntryKind::BacklogRead {
+                open: 2,
+                dropped: 1,
             })
             .unwrap(),
         ];

@@ -1,6 +1,6 @@
 //! Async owner of a running Python kernel.
 //!
-//! `KernelHandle::start` spawns the subprocess and two driver tasks:
+//! `KernelHandle::start`/`start_in` spawn the subprocess and two driver tasks:
 //! - **stdin writer**: pulls `KernelCommand`s off an mpsc and writes them
 //!   as JSON lines to the child's stdin.
 //! - **stdout reader**: reads lines from the child's stdout, parses each
@@ -10,6 +10,7 @@
 //! waits for the initial `Ready` envelope before returning (bounded by
 //! `READY_TIMEOUT`).
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,8 +43,18 @@ struct Inner {
 
 impl KernelHandle {
     /// Spawn the kernel and wait for its first `Ready` envelope.
+    ///
+    /// Pass the workspace root via `start_in` so the kernel inherits a
+    /// `PYTHONPATH` rooted at `<workspace>/src` when that directory
+    /// exists. `start` is a thin convenience for tests and tools that
+    /// don't care about workspace-rooted imports.
     pub async fn start(python: PythonPath) -> Result<Self> {
-        let mut child = process::spawn(&python).context("spawn python")?;
+        Self::start_in(python, None).await
+    }
+
+    /// Like `start`, but takes the workspace root to seed `PYTHONPATH`.
+    pub async fn start_in(python: PythonPath, workspace_root: Option<&Path>) -> Result<Self> {
+        let mut child = process::spawn(&python, workspace_root).context("spawn python")?;
         let pid = child.id().context("child has no pid")?;
         let stdin = child
             .stdin
@@ -386,5 +397,56 @@ mod tests {
             crate::kernel::proto::CellStatusWire::Error
         ));
         kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_imports_from_workspace_src_without_sys_path_boilerplate() {
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        // Build a workspace with src/spaceship/__init__.py exposing a
+        // sentinel value. The kernel must be able to `from spaceship
+        // import GREETING` without any sys.path manipulation.
+        let mut root = std::env::temp_dir();
+        root.push(format!("skope-kernel-pp-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(root.join("src/spaceship")).unwrap();
+        std::fs::write(
+            root.join("src/spaceship/__init__.py"),
+            "GREETING = 'hello from src'\n",
+        )
+        .unwrap();
+
+        let kernel = KernelHandle::start_in(python, Some(root.as_path()))
+            .await
+            .unwrap();
+        let mut sub = kernel.subscribe();
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "c1".into(),
+                code: "from spaceship import GREETING\nGREETING".into(),
+            })
+            .await
+            .unwrap();
+
+        let mut got = None;
+        let final_status = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                KernelEnvelope::Return { result, .. } => got = result.preview.clone(),
+                KernelEnvelope::Done { status, .. } => break status,
+                _ => {}
+            }
+        };
+        assert!(matches!(
+            final_status,
+            crate::kernel::proto::CellStatusWire::Ok
+        ));
+        assert_eq!(got.as_deref(), Some("'hello from src'"));
+        kernel.shutdown().await.unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 }

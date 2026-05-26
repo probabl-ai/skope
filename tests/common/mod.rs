@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use ulid::Ulid;
 
-use skope::core;
+use skope::core::{self, ProviderStatus};
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::kernel::{find_python, PythonPath};
@@ -69,6 +69,12 @@ impl Daemon {
                 tcp_addr,
                 python,
                 None, // no provider in tests
+                ProviderStatus {
+                    configured: false,
+                    ok: false,
+                    model: String::new(),
+                    error: None,
+                },
                 Autonomy::default(),
                 async {
                     let _ = rx.await;
@@ -117,6 +123,7 @@ impl Daemon {
     }
 }
 
+#[allow(dead_code)]
 pub async fn send_op<S>(ws: &mut WebSocketStream<S>, op: &Op)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -125,6 +132,7 @@ where
     ws.send(Message::Text(s)).await.unwrap();
 }
 
+#[allow(dead_code)]
 pub async fn next_event<S>(ws: &mut WebSocketStream<S>) -> skope::transport::proto::Event
 where
     S: AsyncRead + AsyncWrite + Unpin,

@@ -29,7 +29,14 @@ use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
 use crate::fs::notebook::EntryKind;
 
-const MAX_ITERATIONS: u32 = 32;
+/// Tool-iteration budget per "window". Once the loop hits this, it
+/// soft-resets (up to `MAX_RESETS` times) before terminating. See
+/// `design/22-turn-budget.md`.
+const MAX_ITERATIONS: u32 = 64;
+/// Maximum number of soft resets allowed in one `run_agent` invocation.
+/// The total ceiling on tool turns is `MAX_ITERATIONS * (MAX_RESETS + 1)`
+/// = 256 with current settings.
+const MAX_RESETS: u32 = 3;
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
 
@@ -65,14 +72,19 @@ fn ensure_user_last(messages: &mut Vec<Message>) {
 /// model spins on the same intent while the streak keeps resetting.
 ///
 /// Keying on `(tool, outcome_tag)` catches the real failure mode:
-/// "the world isn't changing." Three consecutive globs that all return
-/// zero matches trip regardless of which pattern variant was used.
+/// "the world isn't changing." Identical outcomes across consecutive
+/// calls trip the streak detector regardless of which pattern variant
+/// was used. Alternating outcomes trip the cycle detector.
 ///
 /// `outcome_tag`:
 /// - `error`     → tool returned `is_error = true`
 /// - `empty`     → glob/grep with zero matches
 /// - `ok`        → everything else
-fn doom_key_for_outcome(name: &str, outcome_content: &str, is_error: bool) -> String {
+fn doom_key_for_outcome(
+    name: &str,
+    outcome_content: &str,
+    is_error: bool,
+) -> (String, &'static str) {
     let tag = if is_error {
         "error"
     } else if matches!(name, "glob" | "grep") && outcome_content.contains("matches=\"0\"") {
@@ -80,7 +92,7 @@ fn doom_key_for_outcome(name: &str, outcome_content: &str, is_error: bool) -> St
     } else {
         "ok"
     };
-    format!("{name}::{tag}")
+    (format!("{name}::{tag}"), tag)
 }
 
 fn observe_capture(
@@ -154,11 +166,21 @@ async fn run_agent_inner(
     let tools = registry();
     let mut doom = DoomLoopDetector::new();
     let mut iterations: u32 = 0;
+    let mut resets_used: u32 = 0;
     let mut tool_calls: u32 = 0;
+    // Count of tool dispatches that returned `is_error = true`. Surfaced
+    // on the closing `AgentTurn` entry so the user (and a future agent
+    // re-reading the notebook) can see how much of a turn went into
+    // recovering from failures. No feedback to the loop — pure
+    // observation, structurally unable to drive a runaway.
+    let mut tool_errors: u32 = 0;
     let mut total_input: u32 = 0;
     let mut total_output: u32 = 0;
     let mut last_stop_reason: Option<String> = None;
     let mut cancelled = false;
+    // Traces are deliberately preserved across soft resets — a reset
+    // is "the budget for this window is spent", not "forget what you
+    // learned". `dedupe_unchanged_reads` keeps the list bounded.
     let mut traces: Vec<ToolCallTrace> = Vec::new();
 
     // Snapshot the workspace's top-level entries once per run. The
@@ -169,12 +191,53 @@ async fn run_agent_inner(
 
     'outer: loop {
         if iterations >= cfg.max_iterations {
+            // Window exhausted. Soft-reset up to MAX_RESETS times: write
+            // a notebook entry the model will see on the next turn,
+            // nudge it with a user-intent message, rearm the doom
+            // detector, zero the per-window counter, and keep looping.
+            // Past MAX_RESETS, write `TurnBudgetExhausted` (NOT an
+            // Error — the run terminated cleanly because the budget was
+            // spent) and break.
+            if resets_used < MAX_RESETS {
+                let resets_remaining = MAX_RESETS.saturating_sub(resets_used + 1);
+                state
+                    .append(EntryKind::TurnBudgetReset {
+                        iterations_used: cfg.max_iterations,
+                        resets_remaining,
+                    })
+                    .await?;
+                state
+                    .append(EntryKind::UserIntent {
+                        text: format!(
+                            "[turn budget exhausted at {} tool calls; {} reset{} remaining. Review the plan, summarize what you've done, and either finish the current step or stop. If you need more space, prefer plan/finish over continued exploration.]",
+                            cfg.max_iterations,
+                            resets_remaining,
+                            if resets_remaining == 1 { "" } else { "s" },
+                        ),
+                    })
+                    .await?;
+                state.emit_live(LiveEvent::AgentTurnBudgetReset {
+                    iterations_used: cfg.max_iterations,
+                    resets_remaining,
+                });
+                resets_used = resets_used.saturating_add(1);
+                iterations = 0;
+                doom.reset();
+                continue 'outer;
+            }
+            let total = cfg
+                .max_iterations
+                .saturating_mul(resets_used.saturating_add(1));
             state
-                .append(EntryKind::Error {
-                    message: format!("agent stopped: hit max iterations ({})", cfg.max_iterations),
-                    source: Some("agent".into()),
+                .append(EntryKind::TurnBudgetExhausted {
+                    total_iterations: total,
+                    resets_used,
                 })
                 .await?;
+            state.emit_live(LiveEvent::AgentTurnBudgetExhausted {
+                total_iterations: total,
+                resets_used,
+            });
             break;
         }
         iterations += 1;
@@ -302,15 +365,14 @@ async fn run_agent_inner(
 
         tool_calls = tool_calls.saturating_add(1);
 
-        // Plan and backlog are bookkeeping, not work. They are exempt
-        // from both the doom-loop detector (3× `plan(update)` in a row
-        // is normal: close N, open N+1, correct a typo) and the
-        // iteration cap (a long plan should not starve the work budget).
-        let is_bookkeeping = matches!(tool_name.as_str(), "plan" | "backlog");
-        if is_bookkeeping {
-            // Refund the iteration we charged at the top of the loop.
-            iterations = iterations.saturating_sub(1);
-        }
+        // No tool is exempt from the iteration cap or the doom-loop
+        // detector. Older code carved out `plan` (and previously
+        // `backlog`); both exemptions hid real bugs (the model could
+        // spin on identical reads invisibly because the entry-less
+        // backlog reads also dodged the audit log). One rule for all
+        // tools: every call costs one iteration and gets observed by
+        // the detector. Plan-bookkeeping outcomes are usually distinct
+        // enough that the detector won't trip on them in practice.
 
         // Dispatch the tool. Outcome is rendered XML; the model will see it
         // via the next iteration's build_messages.
@@ -319,6 +381,7 @@ async fn run_agent_inner(
             Ok(o) => o,
             Err(e) => {
                 warn!(error = %e, "tool dispatch failed");
+                tool_errors = tool_errors.saturating_add(1);
                 state
                     .append(EntryKind::Error {
                         message: format!("tool {tool_name} failed: {e}"),
@@ -328,39 +391,62 @@ async fn run_agent_inner(
                 continue;
             }
         };
+        if outcome.is_error {
+            tool_errors = tool_errors.saturating_add(1);
+        }
 
-        // Doom-loop check, keyed on the *outcome*, not the input. The
-        // input-keyed version is trivially defeated by argument jiggling
-        // (`glob data/*` → `glob data/**` → `glob data/**/*`) — same
-        // intent, same empty result, different key, streak resets.
-        // Outcome-keyed catches the real symptom: nothing is changing.
-        // Bookkeeping tools never feed the detector.
-        if !is_bookkeeping {
-            let key = doom_key_for_outcome(&tool_name, &outcome.content, outcome.is_error);
-            match doom.observe(&key) {
-                DoomCheck::Continue => {}
-                DoomCheck::Tripped { repeats } => {
-                    state
-                        .append(EntryKind::DoomLoop {
-                            tool: tool_name.clone(),
-                            repeats,
-                        })
-                        .await?;
-                    state
-                        .append(EntryKind::UserIntent {
-                            text: format!(
-                                "[doom-loop detected: {repeats} identical {tool_name} calls; try a different approach or stop]"
-                            ),
-                        })
-                        .await?;
-                    // Re-arm the detector so a fresh streak is needed
-                    // to trip again. Without this, the streak stays
-                    // latched at 3+ and every subsequent call trips
-                    // (or — if the model jiggles its key — the
-                    // detector is silently stuck pointing at a stale
-                    // streak that will never reset).
-                    doom.reset();
-                }
+        // Invariant: every dispatched tool writes exactly one primary
+        // notebook entry. Known tools write their typed entry
+        // (FileRead, Glob, PlanUpdated, BacklogRead, CellExec, …); the
+        // unknown-tool branch writes a generic `ToolCall`. No tool is
+        // allowed to leave the dispatcher entry-less — without an
+        // entry, a tight loop produces zero on-disk trace and is
+        // impossible to debug after the fact. The debug_assert is the
+        // structural enforcement: in dev/test it panics on regression;
+        // in release it's a no-op (the unknown-tool branch is the
+        // exhaustive catch-all). See `design/22-turn-budget.md`.
+        debug_assert!(
+            outcome.entry_id.is_some(),
+            "tool `{tool_name}` returned no notebook entry id; every dispatch must produce one entry"
+        );
+
+        // Doom-loop check, keyed on the *outcome class*, not the raw
+        // input. Catches both identical-streaks (5 in a row) and
+        // alternating cycles (ABAB, ABCABC, etc.). No tool exemptions.
+        let (key, tag) = doom_key_for_outcome(&tool_name, &outcome.content, outcome.is_error);
+        match doom.observe(&key) {
+            DoomCheck::Continue => {}
+            DoomCheck::Tripped { repeats } => {
+                state
+                    .append(EntryKind::DoomLoop {
+                        tool: tool_name.clone(),
+                        repeats,
+                    })
+                    .await?;
+                state
+                    .append(EntryKind::UserIntent {
+                        text: format!(
+                            "[repetition guard: {repeats} consecutive {tool_name} calls produced the same outcome ({tag}). Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                        ),
+                    })
+                    .await?;
+                doom.reset();
+            }
+            DoomCheck::Cycle { pattern_len } => {
+                state
+                    .append(EntryKind::DoomLoop {
+                        tool: tool_name.clone(),
+                        repeats: pattern_len as u32 * 2,
+                    })
+                    .await?;
+                state
+                    .append(EntryKind::UserIntent {
+                        text: format!(
+                            "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes. You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                        ),
+                    })
+                    .await?;
+                doom.reset();
             }
         }
         // For lossy-summary tools (read/glob/grep), record an in-memory
@@ -393,6 +479,7 @@ async fn run_agent_inner(
                 last_stop_reason
             },
             tool_calls: (tool_calls > 0).then_some(tool_calls),
+            tool_errors: (tool_errors > 0).then_some(tool_errors),
         })
         .await?;
 
@@ -524,6 +611,15 @@ mod tests {
     use super::{doom_key_for_outcome, ensure_user_last, Message, MessageBlock, Role};
     use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 
+    /// Observe `key` `n` times and return the final result.
+    fn observe_n(d: &mut DoomLoopDetector, key: &str, n: u32) -> DoomCheck {
+        let mut last = DoomCheck::Continue;
+        for _ in 0..n {
+            last = d.observe(key);
+        }
+        last
+    }
+
     #[test]
     fn ensure_user_last_appends_when_last_is_assistant() {
         let mut msgs = vec![
@@ -561,69 +657,102 @@ mod tests {
     }
 
     #[test]
+    fn outcome_key_returns_tag_alongside_key() {
+        let (_k, tag) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
+        assert_eq!(tag, "empty");
+        let (_k, tag) = doom_key_for_outcome("read", "<read>x</read>", false);
+        assert_eq!(tag, "ok");
+        let (_k, tag) = doom_key_for_outcome("read", "<tool_error/>", true);
+        assert_eq!(tag, "error");
+    }
+
+    #[test]
     fn outcome_key_collapses_empty_glob_across_patterns() {
-        // Three glob calls with different patterns, all returning zero
-        // matches, must trip doom. This is the failure mode that the
-        // old input-keyed detector missed.
+        // Five glob calls with different patterns, all returning zero
+        // matches, must trip doom (threshold 5). This is the failure
+        // mode that the old input-keyed detector missed.
         let mut d = DoomLoopDetector::new();
-        let empty1 = "<glob pattern=\"data/*\" matches=\"0\">\n</glob>\n";
-        let empty2 = "<glob pattern=\"data/**\" matches=\"0\">\n</glob>\n";
-        let empty3 = "<glob pattern=\"src/**/*.py\" matches=\"0\">\n</glob>\n";
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("glob", empty1, false)),
-            DoomCheck::Continue
-        ));
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("glob", empty2, false)),
-            DoomCheck::Continue
-        ));
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("glob", empty3, false)),
-            DoomCheck::Tripped { repeats: 3 }
-        ));
+        let payloads = [
+            "<glob pattern=\"data/*\" matches=\"0\">\n</glob>\n",
+            "<glob pattern=\"data/**\" matches=\"0\">\n</glob>\n",
+            "<glob pattern=\"src/**/*.py\" matches=\"0\">\n</glob>\n",
+            "<glob pattern=\"tests/*\" matches=\"0\">\n</glob>\n",
+            "<glob pattern=\"docs/**\" matches=\"0\">\n</glob>\n",
+        ];
+        for (i, p) in payloads.iter().enumerate() {
+            let (k, _) = doom_key_for_outcome("glob", p, false);
+            let r = d.observe(&k);
+            if i < 4 {
+                assert!(matches!(r, DoomCheck::Continue));
+            } else {
+                assert!(matches!(r, DoomCheck::Tripped { repeats: 5 }));
+            }
+        }
     }
 
     #[test]
     fn outcome_key_distinguishes_empty_from_nonempty_glob() {
-        // A non-empty glob between two empty ones breaks the streak —
-        // the model is making progress.
+        // A non-empty glob between empty ones breaks the streak.
         let mut d = DoomLoopDetector::new();
-        let empty = "<glob pattern=\"x\" matches=\"0\">\n</glob>\n";
-        let some = "<glob pattern=\"y\" matches=\"3\">\n  <path>a</path>\n</glob>\n";
-        d.observe(&doom_key_for_outcome("glob", empty, false));
-        d.observe(&doom_key_for_outcome("glob", some, false));
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("glob", empty, false)),
-            DoomCheck::Continue
-        ));
+        let (empty_k, _) =
+            doom_key_for_outcome("glob", "<glob pattern=\"x\" matches=\"0\"></glob>", false);
+        let (some_k, _) = doom_key_for_outcome(
+            "glob",
+            "<glob pattern=\"y\" matches=\"3\"><path>a</path></glob>",
+            false,
+        );
+        d.observe(&empty_k);
+        d.observe(&some_k);
+        assert!(matches!(d.observe(&empty_k), DoomCheck::Continue));
     }
 
     #[test]
     fn outcome_key_uses_tool_name_so_tools_dont_cross_pollinate() {
-        // An empty glob and an empty grep should not be treated as
-        // the same key — they're different tools with different
-        // semantics.
+        // Empty glob and empty grep are different keys.
         let mut d = DoomLoopDetector::new();
-        let empty_glob = "<glob pattern=\"x\" matches=\"0\"></glob>";
-        let empty_grep = "<grep pattern=\"y\" matches=\"0\"></grep>";
-        d.observe(&doom_key_for_outcome("glob", empty_glob, false));
-        d.observe(&doom_key_for_outcome("grep", empty_grep, false));
-        // Two observations of *different* keys: streak should be 1.
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("grep", empty_grep, false)),
-            DoomCheck::Continue
-        ));
+        let (gk, _) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
+        let (rk, _) = doom_key_for_outcome("grep", "<grep matches=\"0\"></grep>", false);
+        d.observe(&gk);
+        d.observe(&rk);
+        assert!(matches!(d.observe(&rk), DoomCheck::Continue));
     }
 
     #[test]
-    fn outcome_key_treats_errors_as_their_own_class() {
+    fn five_identical_errors_trip_the_detector() {
         let mut d = DoomLoopDetector::new();
-        let err_xml = "<tool_error type=\"not-found\"/>";
-        d.observe(&doom_key_for_outcome("read", err_xml, true));
-        d.observe(&doom_key_for_outcome("read", err_xml, true));
-        assert!(matches!(
-            d.observe(&doom_key_for_outcome("read", err_xml, true)),
-            DoomCheck::Tripped { repeats: 3 }
-        ));
+        let (k, _) = doom_key_for_outcome("read", "<tool_error type=\"not-found\"/>", true);
+        let trip = observe_n(&mut d, &k, 5);
+        assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
+    }
+
+    #[test]
+    fn five_identical_backlog_reads_trip_the_detector() {
+        // Regression: backlog used to be exempt from the doom-loop
+        // detector (and bookkeeping). The exemption is gone; identical
+        // backlog outcomes must trip just like any other tool, but at
+        // the new threshold of 5.
+        let mut d = DoomLoopDetector::new();
+        let (k, _) = doom_key_for_outcome(
+            "backlog",
+            "<backlog version=\"1\"><open></open></backlog>",
+            false,
+        );
+        let trip = observe_n(&mut d, &k, 5);
+        assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
+    }
+
+    #[test]
+    fn alternating_glob_grep_empties_trip_the_cycle_detector() {
+        // ml-intern-style cycle: read → grep → read → grep, all empty.
+        // Neither key alone hits the streak limit, but the cycle
+        // detector catches the alternation.
+        let mut d = DoomLoopDetector::new();
+        let (gk, _) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
+        let (rk, _) = doom_key_for_outcome("grep", "<grep matches=\"0\"></grep>", false);
+        d.observe(&gk);
+        d.observe(&rk);
+        d.observe(&gk);
+        let trip = d.observe(&rk);
+        assert!(matches!(trip, DoomCheck::Cycle { pattern_len: 2 }));
     }
 }

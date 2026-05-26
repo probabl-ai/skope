@@ -62,6 +62,16 @@ pub struct PlanStep {
     /// Required when status is `abandoned`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub reason: String,
+    /// Short SHA of the commit produced on `InProgress → Done`. Empty
+    /// when the step has no commit yet, or when the step produced no
+    /// file changes. See `design/18-git-integration.md`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub commit_sha: String,
+    /// Short SHA of the pre-step "sync" commit recorded on
+    /// `Approved → InProgress` when the working tree was dirty.
+    /// Empty when the tree was clean (no sync commit needed).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sync_commit_sha: String,
 }
 
 /// The full plan as the agent and UI see it.

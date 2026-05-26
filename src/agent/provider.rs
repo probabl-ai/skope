@@ -100,4 +100,23 @@ pub trait Provider: Send + Sync {
         tools: Vec<ToolSpec>,
         events: mpsc::Sender<ProviderEvent>,
     ) -> Result<(), ProviderError>;
+
+    /// Cheap, eager probe of the provider's credentials and configured
+    /// model. Called once at daemon startup so the agent does not sit
+    /// behind a long first-prompt wait to discover a bad key or a bad
+    /// model id.
+    ///
+    /// Contract:
+    /// - `Ok(())` → credentials work, model is acceptable.
+    /// - `Err(Permanent(..))` → key/model is broken; the daemon
+    ///   disables the agent for this session.
+    /// - `Err(Transient(..))` → network glitch; the daemon keeps the
+    ///   provider configured and lets the user try anyway.
+    ///
+    /// Default impl returns `Ok(())` so providers that have nothing
+    /// useful to probe (or that are added later) don't have to wire
+    /// anything in.
+    async fn validate(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
 }

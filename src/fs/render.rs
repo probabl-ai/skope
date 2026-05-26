@@ -203,6 +203,7 @@ fn write_entry(out: &mut String, entry: &Entry) {
             duration_ms,
             stop_reason,
             tool_calls,
+            tool_errors,
         } => {
             let mut header = format!(
                 "<agent_turn id=\"{}\" model=\"{}\" duration_ms=\"{}\"",
@@ -221,6 +222,9 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             if let Some(n) = tool_calls {
                 let _ = write!(header, " tool_calls=\"{n}\"");
+            }
+            if let Some(n) = tool_errors {
+                let _ = write!(header, " tool_errors=\"{n}\"");
             }
             header.push_str("/>\n");
             out.push_str(&header);
@@ -519,6 +523,96 @@ fn write_entry(out: &mut String, entry: &Entry) {
             out.push_str(&escape_text(reason));
             out.push_str("</reason>\n");
             out.push_str("</backlog_dropped>\n");
+        }
+        EntryKind::BacklogRead { open, dropped } => {
+            let _ = writeln!(
+                out,
+                "<backlog_read id=\"{}\" open=\"{}\" dropped=\"{}\"/>",
+                escape_attr(&entry.id),
+                open,
+                dropped
+            );
+        }
+        EntryKind::GitCommit {
+            sha: _,
+            short_sha,
+            kind,
+            step_id,
+            message,
+            files,
+        } => {
+            let kind_str = match kind {
+                crate::fs::notebook::GitCommitKind::Sync => "sync",
+                crate::fs::notebook::GitCommitKind::Step => "step",
+            };
+            let _ = writeln!(
+                out,
+                "<git_commit id=\"{}\" sha=\"{}\" kind=\"{}\" step=\"{}\">",
+                escape_attr(&entry.id),
+                escape_attr(short_sha),
+                kind_str,
+                escape_attr(step_id),
+            );
+            out.push_str("  <message>");
+            out.push_str(&escape_text(message));
+            out.push_str("</message>\n");
+            if !files.is_empty() {
+                out.push_str("  <files>");
+                out.push_str(&escape_text(&files.join(", ")));
+                out.push_str("</files>\n");
+            }
+            out.push_str("</git_commit>\n");
+        }
+        EntryKind::GitCommitFailed {
+            kind,
+            step_id,
+            reason,
+            details,
+        } => {
+            let kind_str = match kind {
+                crate::fs::notebook::GitCommitKind::Sync => "sync",
+                crate::fs::notebook::GitCommitKind::Step => "step",
+            };
+            let _ = writeln!(
+                out,
+                "<git_commit_failed id=\"{}\" kind=\"{}\" step=\"{}\">",
+                escape_attr(&entry.id),
+                kind_str,
+                escape_attr(step_id),
+            );
+            out.push_str("  <reason>");
+            out.push_str(&escape_text(reason));
+            out.push_str("</reason>\n");
+            if !details.is_empty() {
+                out.push_str("  <details>");
+                out.push_str(&escape_text(details));
+                out.push_str("</details>\n");
+            }
+            out.push_str("</git_commit_failed>\n");
+        }
+        EntryKind::TurnBudgetReset {
+            iterations_used,
+            resets_remaining,
+        } => {
+            let _ = writeln!(
+                out,
+                "<turn_budget_reset id=\"{}\" iterations_used=\"{}\" resets_remaining=\"{}\"/>",
+                escape_attr(&entry.id),
+                iterations_used,
+                resets_remaining
+            );
+        }
+        EntryKind::TurnBudgetExhausted {
+            total_iterations,
+            resets_used,
+        } => {
+            let _ = writeln!(
+                out,
+                "<turn_budget_exhausted id=\"{}\" total_iterations=\"{}\" resets_used=\"{}\"/>",
+                escape_attr(&entry.id),
+                total_iterations,
+                resets_used
+            );
         }
     }
 }
@@ -962,6 +1056,19 @@ mod tests {
     }
 
     #[test]
+    fn renders_backlog_read_with_counts() {
+        let e = entry(EntryKind::BacklogRead {
+            open: 3,
+            dropped: 1,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<backlog_read"), "{xml}");
+        assert!(xml.contains("open=\"3\""), "{xml}");
+        assert!(xml.contains("dropped=\"1\""), "{xml}");
+        assert!(xml.ends_with("/>\n"), "{xml}");
+    }
+
+    #[test]
     fn renders_backlog_added_and_dropped() {
         let added = entry(EntryKind::BacklogAdded {
             id: "B1".into(),
@@ -981,6 +1088,15 @@ mod tests {
         assert!(xml.contains("<backlog_dropped"), "{xml}");
         assert!(xml.contains("item_id=\"B1\""), "{xml}");
         assert!(xml.contains("<reason>superseded</reason>"), "{xml}");
+    }
+
+    #[test]
+    fn backlog_read_type_name_is_stable() {
+        let k = EntryKind::BacklogRead {
+            open: 2,
+            dropped: 0,
+        };
+        assert_eq!(k.type_name(), "backlog_read");
     }
 
     #[test]
@@ -1043,5 +1159,37 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains("path=\"src/&lt;x&gt;.py\""));
         assert!(xml.contains("a &lt; b"));
+    }
+
+    #[test]
+    fn agent_turn_renders_tool_errors_when_present() {
+        let e = entry(EntryKind::AgentTurn {
+            model: "m".into(),
+            input_tokens: None,
+            output_tokens: None,
+            duration_ms: 1,
+            stop_reason: None,
+            tool_calls: Some(7),
+            tool_errors: Some(3),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("tool_calls=\"7\""), "{xml}");
+        assert!(xml.contains("tool_errors=\"3\""), "{xml}");
+    }
+
+    #[test]
+    fn agent_turn_omits_tool_errors_when_none() {
+        let e = entry(EntryKind::AgentTurn {
+            model: "m".into(),
+            input_tokens: None,
+            output_tokens: None,
+            duration_ms: 1,
+            stop_reason: None,
+            tool_calls: Some(7),
+            tool_errors: None,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("tool_calls=\"7\""), "{xml}");
+        assert!(!xml.contains("tool_errors="), "{xml}");
     }
 }

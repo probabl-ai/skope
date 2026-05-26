@@ -250,6 +250,19 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
     } else {
         backlog.dropped().collect()
     };
+    // Audit entry: backlog reads used to be entry-less, which meant a
+    // model spinning on `backlog(op="read")` left zero notebook trace.
+    // Counts only — the backlog file is the durable record. See
+    // `design/22-turn-budget.md`.
+    let open_count = backlog.open().count();
+    let dropped_count = backlog.dropped().count();
+    let entry = state
+        .append(EntryKind::BacklogRead {
+            open: open_count,
+            dropped: dropped_count,
+        })
+        .await
+        .ok();
     let mut xml = String::new();
     xml.push_str(&format!(
         "<backlog open=\"{}\" dropped=\"{}\">",
@@ -273,7 +286,7 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
         xml.push_str("\n  </dropped>");
     }
     xml.push_str("\n</backlog>");
-    Ok(ToolOutcome::ok(xml, doom, None))
+    Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
 }
 
 fn render_item(item: &BacklogItem, out: &mut String) {

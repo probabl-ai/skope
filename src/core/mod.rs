@@ -17,11 +17,27 @@ use tracing::{error, info, info_span, warn, Instrument};
 
 use crate::agent::Provider;
 use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::git::GitRepo;
 use crate::kernel::{KernelHandle, PythonPath};
 use crate::permissions::{Autonomy, Gate, PermissionStore};
 use crate::transport::{tcp, ws};
 
 pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
+
+/// Outcome of the startup provider validation probe (`main.rs` does
+/// the probe; `core::run` broadcasts it as a `LiveEvent` once the
+/// session is ready).
+///
+/// `configured=false` → no `ANTHROPIC_API_KEY` at boot; `ok` is
+/// meaningless in that case. `configured=true` plus `ok=false` →
+/// probe failed, agent disabled for this session.
+#[derive(Debug, Clone)]
+pub struct ProviderStatus {
+    pub configured: bool,
+    pub ok: bool,
+    pub model: String,
+    pub error: Option<String>,
+}
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run<F>(
@@ -31,14 +47,24 @@ pub async fn run<F>(
     tcp_bind: SocketAddr,
     python: PythonPath,
     provider: Option<std::sync::Arc<dyn Provider>>,
+    provider_status: ProviderStatus,
     autonomy: Autonomy,
     shutdown: F,
 ) -> Result<()>
 where
     F: std::future::Future<Output = ()>,
 {
+    // Bootstrap the workspace git repo before anything else writes to
+    // disk. The repo is the durable record of plan-step commits;
+    // creating it lazily later races with file edits.
+    let git = GitRepo::new(workspace.root().to_path_buf());
+    git.ensure().context("ensure workspace git repo")?;
+    info!(root = %workspace.root().display(), "git repo ready");
+
     info!(python = %python.as_path().display(), "starting python kernel");
-    let kernel = KernelHandle::start(python).await.context("start kernel")?;
+    let kernel = KernelHandle::start_in(python, Some(workspace.root()))
+        .await
+        .context("start kernel")?;
     info!(pid = kernel.pid(), "python kernel ready");
     if let Some(p) = provider.as_ref() {
         info!(model = p.model(), "agent provider configured");
@@ -57,6 +83,17 @@ where
         provider,
         gate,
     )?;
+
+    // Broadcast the startup provider probe result as a live event so
+    // any client that connects after this point gets the agent status
+    // without waiting for the first `AgentRun`. The first subscriber
+    // can also receive a buffered copy.
+    state.emit_live(LiveEvent::AgentProviderStatus {
+        configured: provider_status.configured,
+        ok: provider_status.ok,
+        model: provider_status.model,
+        error: provider_status.error,
+    });
 
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)

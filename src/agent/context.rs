@@ -413,6 +413,7 @@ mod tests {
                     duration_ms: 1,
                     stop_reason: None,
                     tool_calls: None,
+                    tool_errors: None,
                 }),
             ],
             &[],
@@ -518,6 +519,8 @@ mod tests {
                 result: String::new(),
                 refs: Vec::new(),
                 reason: String::new(),
+                commit_sha: String::new(),
+                sync_commit_sha: String::new(),
             }],
             ..Default::default()
         };

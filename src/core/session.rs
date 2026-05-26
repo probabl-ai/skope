@@ -21,6 +21,7 @@ use crate::backlog::BacklogStore;
 use crate::files::ReadCache;
 use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::git::GitRepo;
 use crate::kernel::KernelHandle;
 use crate::permissions::{Autonomy, Decision, Gate, GateOutcome, PermissionRequest, Prompter};
 use crate::plans::PlanStore;
@@ -40,6 +41,13 @@ pub enum PermissionOutcome<T> {
     Ran(T),
     /// The action was denied (hard deny, user click, or cancelled wait).
     Denied { reason: String },
+}
+
+/// Result of `SessionHandle::cell_run`: the assembled envelope plus the
+/// id of the `cell_exec` notebook entry the run produced.
+pub struct CellRunResult {
+    pub envelope: crate::fs::notebook::CellEnvelope,
+    pub entry_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +110,27 @@ pub enum LiveEvent {
         backlog: crate::backlog::Backlog,
         warnings: Vec<crate::backlog::BacklogWarning>,
     },
+    /// Outcome of the startup provider probe. Emitted once at session
+    /// bootstrap so a client connecting after the daemon comes up can
+    /// render the agent's status badge without waiting for the first
+    /// `AgentRun`.
+    AgentProviderStatus {
+        configured: bool,
+        ok: bool,
+        model: String,
+        error: Option<String>,
+    },
+    /// The agent loop hit its per-window iteration cap and soft-reset.
+    /// See `design/22-turn-budget.md`.
+    AgentTurnBudgetReset {
+        iterations_used: u32,
+        resets_remaining: u32,
+    },
+    /// The agent loop hit the cap with no resets left and stopped.
+    AgentTurnBudgetExhausted {
+        total_iterations: u32,
+        resets_used: u32,
+    },
 }
 
 struct Inner {
@@ -125,6 +154,7 @@ struct Inner {
     plan_store: Arc<PlanStore>,
     plan_version: AtomicU64,
     backlog_store: Arc<BacklogStore>,
+    git: Arc<GitRepo>,
 }
 
 impl SessionHandle {
@@ -150,6 +180,7 @@ impl SessionHandle {
         };
         let backlog_store = Arc::new(BacklogStore::at(workspace.backlog_file()));
         let _ = backlog_store.load();
+        let git = Arc::new(GitRepo::new(workspace.root().to_path_buf()));
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
@@ -172,8 +203,13 @@ impl SessionHandle {
                 plan_store,
                 plan_version: AtomicU64::new(initial_version),
                 backlog_store,
+                git,
             }),
         })
+    }
+
+    pub fn git(&self) -> &Arc<GitRepo> {
+        &self.inner.git
     }
 
     pub fn workspace(&self) -> &WorkspacePaths {
@@ -451,15 +487,16 @@ impl SessionHandle {
     /// 4. Capture `return` / `error` envelopes.
     /// 5. On `done`, append a `cell_exec` (or `cell_aborted`) entry.
     ///
-    /// Returns the assembled envelope so callers (e.g. the agent) can use it
-    /// directly without re-reading the notebook. Returns `None` if the
-    /// kernel died mid-cell (a `cell_aborted` entry is appended).
+    /// Returns the assembled envelope **and** the id of the appended
+    /// `cell_exec` entry so callers (e.g. the agent tool dispatcher)
+    /// can carry it through `ToolOutcome.entry_id`. Returns `None` if
+    /// the kernel died mid-cell (a `cell_aborted` entry is appended).
     pub async fn cell_run(
         &self,
         cell_id: String,
         language: String,
         code: String,
-    ) -> Result<Option<crate::fs::notebook::CellEnvelope>> {
+    ) -> Result<Option<CellRunResult>> {
         use crate::fs::notebook::{CellEnvelope, CellStatus, ResultValue};
         use crate::kernel::proto::{CellStatusWire, KernelCommand, KernelEnvelope};
         use tokio::sync::broadcast::error::RecvError;
@@ -596,14 +633,18 @@ impl SessionHandle {
                         introspection,
                         displays,
                     };
-                    self.append(EntryKind::CellExec {
-                        cell_id,
-                        language,
-                        code,
-                        envelope: Box::new(envelope.clone()),
-                    })
-                    .await?;
-                    return Ok(Some(envelope));
+                    let entry = self
+                        .append(EntryKind::CellExec {
+                            cell_id,
+                            language,
+                            code,
+                            envelope: Box::new(envelope.clone()),
+                        })
+                        .await?;
+                    return Ok(Some(CellRunResult {
+                        envelope,
+                        entry_id: entry.id,
+                    }));
                 }
                 _ => {}
             }

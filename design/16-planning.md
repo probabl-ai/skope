@@ -47,6 +47,7 @@ records every plan op for audit but is not consulted for state.
 **Risks:** <what would invalidate the result>
 **Result:** <filled on `done` | "—">
 **Refs:** <comma-separated ULIDs of notebook entries that produced the result | "—">
+**Commit:** <short SHA of the step's commit | "—">
 
 ### NN_slug — <status>
 ...
@@ -213,6 +214,12 @@ entries move to `design/17-backlog.md`.)
   Deviation is recorded, not blocked.
 - **It is not a parking lot for ideas.** That's the backlog; see
   `design/17-backlog.md`.
+- **Plan calls are not free.** Every `plan(op=…)` invocation costs one
+  iteration on the agent's turn budget (see `design/22-turn-budget.md`)
+  and is observed by the doom-loop detector. Older revisions exempted
+  `plan` from both; the exemption hid bugs and was removed. Plan
+  bookkeeping outcomes are usually distinct enough that the detector
+  won't trip on legitimate replanning.
 
 ## Open questions (deferred)
 

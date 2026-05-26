@@ -50,8 +50,58 @@ pub fn render_env_block(root: &Path) -> String {
             out.push_str(" more)\n");
         }
     }
+
+    // Python import roots: the kernel adds `<workspace>/src` to
+    // PYTHONPATH automatically when it exists, so the model can
+    // `from <pkg>.<module> import …` without sys.path boilerplate.
+    // Surface this here so the agent knows what's importable without
+    // running a discovery cell.
+    if let Some(pkgs) = python_path_entries(root) {
+        out.push('\n');
+        out.push_str("  Python import roots (auto-added to sys.path):\n");
+        out.push_str("    src/\n");
+        if !pkgs.is_empty() {
+            out.push_str("  Importable packages under src/:\n");
+            for pkg in &pkgs {
+                out.push_str("    ");
+                out.push_str(pkg);
+                out.push('\n');
+            }
+        }
+    }
+
     out.push_str("</env>");
     out
+}
+
+/// Return `Some(packages)` when `<root>/src` exists. `packages` is the
+/// sorted list of direct subdirectories that look like Python packages
+/// (contain `__init__.py`). Empty list is fine — `src/` may hold loose
+/// modules. Returns `None` when there is no `src/` at all so the caller
+/// can omit the section entirely.
+fn python_path_entries(root: &Path) -> Option<Vec<String>> {
+    let src = root.join("src");
+    if !src.is_dir() {
+        return None;
+    }
+    let mut pkgs: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&src) {
+        for entry in rd.flatten() {
+            let name = match entry.file_name().to_str() {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            if src.join(&name).join("__init__.py").is_file() {
+                pkgs.push(name);
+            }
+        }
+    }
+    pkgs.sort();
+    Some(pkgs)
 }
 
 /// List `root`'s direct children, sorted, with `/` suffix for dirs.
@@ -202,5 +252,43 @@ mod tests {
         let p = PathBuf::from("/nonexistent/skope/path/that/does/not/exist");
         let out = render_env_block(&p);
         assert!(out.contains("(empty)"));
+    }
+
+    #[test]
+    fn omits_python_import_roots_when_no_src() {
+        let root = tmp_workspace();
+        std::fs::write(root.join("README.md"), "").unwrap();
+        let out = render_env_block(&root);
+        assert!(!out.contains("Python import roots"), "got: {out}");
+    }
+
+    #[test]
+    fn shows_python_import_roots_with_packages() {
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join("src/spaceship")).unwrap();
+        std::fs::write(root.join("src/spaceship/__init__.py"), "").unwrap();
+        std::fs::create_dir_all(root.join("src/utils")).unwrap();
+        std::fs::write(root.join("src/utils/__init__.py"), "").unwrap();
+        // A dir under src/ without __init__.py must NOT appear as a
+        // package (it's not importable as one).
+        std::fs::create_dir_all(root.join("src/notapkg")).unwrap();
+        let out = render_env_block(&root);
+        assert!(out.contains("Python import roots"), "got: {out}");
+        assert!(out.contains("src/"), "got: {out}");
+        assert!(out.contains("spaceship"), "got: {out}");
+        assert!(out.contains("utils"), "got: {out}");
+        // The non-package dir does still show up in top-level via
+        // src/, but should not be listed as importable.
+        assert!(!out.contains("    notapkg\n"), "got: {out}");
+    }
+
+    #[test]
+    fn shows_src_root_even_with_no_packages() {
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let out = render_env_block(&root);
+        assert!(out.contains("Python import roots"), "got: {out}");
+        assert!(out.contains("src/"), "got: {out}");
+        assert!(!out.contains("Importable packages"), "got: {out}");
     }
 }

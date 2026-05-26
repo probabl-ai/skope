@@ -6,7 +6,8 @@
 //! logs (anything Python emits before our bootstrap installs its own
 //! sys.stdout/sys.stderr wrappers, or after they're restored).
 
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result};
@@ -50,7 +51,15 @@ pub fn find_python() -> Result<PythonPath, KernelStartError> {
 /// Spawn a kernel subprocess with stdin/stdout piped. Caller takes the
 /// pipes via `child.stdin.take()` / `child.stdout.take()`. stderr is
 /// piped so the caller can forward it to tracing.
-pub fn spawn(python: &PythonPath) -> Result<Child, KernelStartError> {
+///
+/// When `workspace_root` is `Some` and a `src/` directory exists under it,
+/// that path is prepended to `PYTHONPATH` so `from <pkg>.<module> import …`
+/// works for code under `src/<pkg>/` without `sys.path.insert` boilerplate.
+/// Existing `PYTHONPATH` entries are preserved on the right of the prefix.
+pub fn spawn(
+    python: &PythonPath,
+    workspace_root: Option<&Path>,
+) -> Result<Child, KernelStartError> {
     let path = python.as_path().to_path_buf();
     let mut cmd = Command::new(&path);
     cmd.arg("-c")
@@ -67,10 +76,34 @@ pub fn spawn(python: &PythonPath) -> Result<Child, KernelStartError> {
         // tree on shutdown without taking down our own daemon.
         .process_group(0)
         .kill_on_drop(true);
+    if let Some(pp) = build_pythonpath(workspace_root) {
+        cmd.env("PYTHONPATH", pp);
+    }
     cmd.spawn().map_err(|source| KernelStartError::Spawn {
         path: path.clone(),
         source,
     })
+}
+
+/// Compute the `PYTHONPATH` to pass to the kernel.
+///
+/// Returns `Some` when `<workspace_root>/src/` exists; the returned value
+/// is `<workspace_root>/src` followed by the host's existing `PYTHONPATH`
+/// (if any), joined with the platform path separator. Returns `None`
+/// otherwise — meaning we leave `PYTHONPATH` untouched and the kernel
+/// inherits whatever the parent process had.
+fn build_pythonpath(workspace_root: Option<&Path>) -> Option<OsString> {
+    let root = workspace_root?;
+    let src = root.join("src");
+    if !src.is_dir() {
+        return None;
+    }
+    let existing = std::env::var_os("PYTHONPATH");
+    let mut paths: Vec<PathBuf> = vec![src];
+    if let Some(ref ev) = existing {
+        paths.extend(std::env::split_paths(ev));
+    }
+    std::env::join_paths(paths).ok()
 }
 
 fn which(name: &str) -> Result<PathBuf> {
@@ -111,5 +144,37 @@ mod tests {
             Err(KernelStartError::NotFound) => {}
             Err(e) => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[test]
+    fn build_pythonpath_none_when_no_workspace() {
+        assert!(build_pythonpath(None).is_none());
+    }
+
+    #[test]
+    fn build_pythonpath_none_when_no_src_dir() {
+        let tmp = tmp_workspace();
+        assert!(build_pythonpath(Some(&tmp)).is_none());
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn build_pythonpath_includes_src_when_present() {
+        let tmp = tmp_workspace();
+        let src = tmp.join("src");
+        std::fs::create_dir(&src).unwrap();
+        let pp = build_pythonpath(Some(&tmp)).expect("Some");
+        // The src path appears first; we don't probe inheritance of host
+        // PYTHONPATH here to keep the test hermetic.
+        let parts: Vec<PathBuf> = std::env::split_paths(&pp).collect();
+        assert_eq!(parts.first().map(|p| p.as_path()), Some(src.as_path()));
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    fn tmp_workspace() -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("skope-process-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        p
     }
 }

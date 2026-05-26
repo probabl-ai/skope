@@ -203,6 +203,8 @@ impl StepBuf {
         let mut result = String::new();
         let mut refs_line = String::new();
         let mut reason = String::new();
+        let mut commit_sha = String::new();
+        let mut sync_commit_sha = String::new();
 
         let body = self.lines.join("\n");
         for (key, value) in extract_fields(&body) {
@@ -213,6 +215,8 @@ impl StepBuf {
                 "result" => result = value,
                 "refs" => refs_line = value,
                 "reason" => reason = value,
+                "commit" => commit_sha = value,
+                "sync" => sync_commit_sha = value,
                 other => warnings.push(PlanWarning::new(
                     format!("step:{}", self.id),
                     format!("ignored unknown field `{other}`"),
@@ -266,6 +270,8 @@ impl StepBuf {
             result: clean_field(&result),
             refs,
             reason: clean_field(&reason),
+            commit_sha: clean_field(&commit_sha),
+            sync_commit_sha: clean_field(&sync_commit_sha),
         }
     }
 }

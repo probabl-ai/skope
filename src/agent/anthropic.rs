@@ -18,6 +18,10 @@ use crate::agent::provider::{
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
+/// Tight ceiling on the startup credential/model probe. Distinct from
+/// the streaming-call timeout so a flaky network on first run doesn't
+/// hold the daemon up for five minutes.
+const VALIDATE_TIMEOUT_SECS: u64 = 10;
 
 pub struct AnthropicProvider {
     client: Client,
@@ -92,6 +96,48 @@ struct WireTool<'a> {
 impl Provider for AnthropicProvider {
     fn model(&self) -> &str {
         &self.model
+    }
+
+    /// Validate the API key and model id with a `max_tokens: 1` probe.
+    /// Anthropic charges for the input tokens (a handful) but the call
+    /// returns in well under a second on a healthy connection.
+    async fn validate(&self) -> Result<(), ProviderError> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "max_tokens": 1,
+            "stream": false,
+            "messages": [
+                { "role": "user", "content": "ping" }
+            ],
+        });
+
+        let resp = match tokio::time::timeout(
+            std::time::Duration::from_secs(VALIDATE_TIMEOUT_SECS),
+            self.client
+                .post(API_URL)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", API_VERSION)
+                .header("content-type", "application/json")
+                .json(&body)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(classify_send_error(&e)),
+            Err(_) => {
+                return Err(ProviderError::Transient(format!(
+                    "validate timed out after {VALIDATE_TIMEOUT_SECS}s",
+                )));
+            }
+        };
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body_text = resp.text().await.unwrap_or_default();
+        Err(classify_validate_status(status, &body_text))
     }
 
     async fn stream(
@@ -401,4 +447,27 @@ fn classify_http_status(status: reqwest::StatusCode, body: &str) -> ProviderErro
     } else {
         ProviderError::Permanent(format!("HTTP {status}: {truncated}"))
     }
+}
+
+/// Classify the response to the startup validation probe. Same shape
+/// as `classify_http_status` but with a friendlier prefix when the
+/// failure looks like a bad key or bad model id, so the log line tells
+/// the user what to fix.
+fn classify_validate_status(status: reqwest::StatusCode, body: &str) -> ProviderError {
+    let truncated = if body.len() > 512 { &body[..512] } else { body };
+    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return ProviderError::Transient(format!("HTTP {status}: {truncated}"));
+    }
+    let hint = if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+    {
+        "invalid or unauthorized API key"
+    } else if status == reqwest::StatusCode::NOT_FOUND
+        || (status == reqwest::StatusCode::BAD_REQUEST && truncated.contains("model"))
+    {
+        "unknown or unsupported model id"
+    } else {
+        "validation failed"
+    };
+    ProviderError::Permanent(format!("{hint} (HTTP {status}): {truncated}"))
 }

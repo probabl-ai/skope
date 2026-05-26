@@ -36,7 +36,8 @@ use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
 use crate::core::session::{LiveEvent, PermissionOutcome};
 use crate::core::SessionHandle;
-use crate::fs::notebook::EntryKind;
+use crate::fs::notebook::{EntryKind, GitCommitKind};
+use crate::git::{commit_msg, hooks, CommitOutcome, GitRepo};
 use crate::permissions::{Autonomy, PermissionRequest};
 use crate::plans::{Plan, PlanStep, PlanStoreError, StepStatus};
 
@@ -283,6 +284,8 @@ async fn run_create(
                     result: String::new(),
                     refs: Vec::new(),
                     reason: String::new(),
+                    commit_sha: String::new(),
+                    sync_commit_sha: String::new(),
                 })
                 .collect(),
             finished: false,
@@ -387,8 +390,8 @@ async fn run_update(
         ));
     }
 
-    let from = match plan.step(&step_id) {
-        Some(s) => s.status.as_str().to_string(),
+    let (from_status, prev_step) = match plan.step(&step_id) {
+        Some(s) => (s.status, s.clone()),
         None => {
             return Ok(ToolOutcome::err(
                 ToolError::UnknownStep {
@@ -398,7 +401,12 @@ async fn run_update(
             ))
         }
     };
+    let from = from_status.as_str().to_string();
 
+    // Stage the mutated step in-memory so commit-message generation
+    // (Done case) sees the freshly-supplied result/refs/reason. We may
+    // still abort the transition below — in that case the on-disk plan
+    // remains unchanged.
     {
         let step = plan.step_mut(&step_id).unwrap();
         step.status = new_status;
@@ -410,6 +418,79 @@ async fn run_update(
         }
         if let Some(r) = &reason {
             step.reason = r.clone();
+        }
+    }
+
+    // Plan-step → git binding. Two triggers fire here; everything else
+    // is a transition with no commit side-effect. See
+    // `design/18-git-integration.md`.
+    let git = state.git().clone();
+    let mut sync_commit: Option<CommitOutcome> = None;
+    let mut step_commit: Option<CommitOutcome> = None;
+
+    let entering_in_progress = matches!(new_status, StepStatus::InProgress)
+        && !matches!(from_status, StepStatus::InProgress);
+    let leaving_to_done =
+        matches!(new_status, StepStatus::Done) && matches!(from_status, StepStatus::InProgress);
+
+    if entering_in_progress {
+        match maybe_sync_commit(&git, &step_id) {
+            Ok(outcome) => sync_commit = outcome,
+            Err(e) => {
+                return Ok(ToolOutcome::err(
+                    ToolError::ExecutionFailed {
+                        stage: "git_sync_commit",
+                        message: format!("{e:#}"),
+                    },
+                    doom,
+                ));
+            }
+        }
+        if let Some(sc) = sync_commit.as_ref() {
+            let step = plan.step_mut(&step_id).unwrap();
+            step.sync_commit_sha = sc.short_sha.clone();
+        }
+    } else if leaving_to_done {
+        let step_snapshot = plan.step(&step_id).unwrap().clone();
+        match run_step_commit(state, &git, &step_id, &step_snapshot).await {
+            StepCommitOutcome::Ok(outcome) => {
+                if let Some(c) = outcome.as_ref() {
+                    let step = plan.step_mut(&step_id).unwrap();
+                    step.commit_sha = c.short_sha.clone();
+                }
+                step_commit = outcome;
+            }
+            StepCommitOutcome::HooksFailed { details } => {
+                // Abandon the transition: do not persist the new
+                // status. Surface the failure to the agent.
+                let _ = prev_step; // unused but documents intent
+                let _ = state
+                    .append(EntryKind::GitCommitFailed {
+                        kind: GitCommitKind::Step,
+                        step_id: step_id.clone(),
+                        reason: "pre-commit hooks rejected the change".into(),
+                        details: details.clone(),
+                    })
+                    .await;
+                broadcast_plan(state);
+                return Ok(ToolOutcome::err(
+                    ToolError::InvalidPlanTransition {
+                        message: format!(
+                            "pre-commit hooks rejected the commit; step {step_id} remains in_progress. See git_commit_failed entry."
+                        ),
+                    },
+                    doom,
+                ));
+            }
+            StepCommitOutcome::CommitFailed { message } => {
+                return Ok(ToolOutcome::err(
+                    ToolError::ExecutionFailed {
+                        stage: "git_step_commit",
+                        message,
+                    },
+                    doom,
+                ));
+            }
         }
     }
 
@@ -429,6 +510,31 @@ async fn run_update(
         .await
         .ok();
 
+    if let Some(c) = sync_commit {
+        let _ = state
+            .append(EntryKind::GitCommit {
+                sha: c.sha,
+                short_sha: c.short_sha,
+                kind: GitCommitKind::Sync,
+                step_id: step_id.clone(),
+                message: c.message,
+                files: c.files,
+            })
+            .await;
+    }
+    if let Some(c) = step_commit {
+        let _ = state
+            .append(EntryKind::GitCommit {
+                sha: c.sha,
+                short_sha: c.short_sha,
+                kind: GitCommitKind::Step,
+                step_id: step_id.clone(),
+                message: c.message,
+                files: c.files,
+            })
+            .await;
+    }
+
     broadcast_plan(state);
 
     let xml = format!(
@@ -437,6 +543,101 @@ async fn run_update(
         new_status.as_str(),
     );
     Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
+}
+
+/// Outcome of `run_step_commit`: either we got a commit (or None for
+/// empty diff), or hooks rejected the change, or libgit2 failed.
+enum StepCommitOutcome {
+    Ok(Option<CommitOutcome>),
+    HooksFailed { details: String },
+    CommitFailed { message: String },
+}
+
+/// Run pre-commit hooks (with restage-once) and then commit the step's
+/// changes. Returns `Ok(None)` when the tree is clean (cell-only step
+/// with no file changes).
+async fn run_step_commit(
+    _state: &SessionHandle,
+    git: &GitRepo,
+    step_id: &str,
+    step: &PlanStep,
+) -> StepCommitOutcome {
+    let _ = step_id;
+    let root = git.root().to_path_buf();
+    // First hook pass.
+    let first = match hooks::run_once(&root) {
+        Ok(o) => o,
+        Err(e) => {
+            return StepCommitOutcome::CommitFailed {
+                message: format!("hooks: {e:#}"),
+            }
+        }
+    };
+    match first {
+        hooks::HookRunOutcome::Clean | hooks::HookRunOutcome::Skipped => {}
+        hooks::HookRunOutcome::Modified { .. } => {
+            // Re-stage and retry exactly once. The retry is allowed to
+            // pass cleanly *or* to fail; a second Modified means a
+            // formatter is unstable, which we treat as failure.
+            let retry = match hooks::run_once(&root) {
+                Ok(o) => o,
+                Err(e) => {
+                    return StepCommitOutcome::CommitFailed {
+                        message: format!("hooks (retry): {e:#}"),
+                    }
+                }
+            };
+            match retry {
+                hooks::HookRunOutcome::Clean | hooks::HookRunOutcome::Skipped => {}
+                hooks::HookRunOutcome::Modified { stdout, stderr }
+                | hooks::HookRunOutcome::Failed { stdout, stderr } => {
+                    return StepCommitOutcome::HooksFailed {
+                        details: combine_streams(&stdout, &stderr),
+                    };
+                }
+            }
+        }
+        hooks::HookRunOutcome::Failed { stdout, stderr } => {
+            return StepCommitOutcome::HooksFailed {
+                details: combine_streams(&stdout, &stderr),
+            };
+        }
+    }
+
+    let message = commit_msg::step_message(step);
+    match git.commit_all(&message) {
+        Ok(outcome) => StepCommitOutcome::Ok(outcome),
+        Err(e) => StepCommitOutcome::CommitFailed {
+            message: format!("{e:#}"),
+        },
+    }
+}
+
+/// Sync-commit on entering `in_progress`: only commits if the tree was
+/// already dirty. Returns `Ok(None)` when there was nothing to sync.
+pub(crate) fn maybe_sync_commit(
+    git: &GitRepo,
+    step_id: &str,
+) -> anyhow::Result<Option<CommitOutcome>> {
+    if !git.is_dirty()? {
+        return Ok(None);
+    }
+    let msg = commit_msg::sync_message(step_id);
+    git.commit_all(&msg)
+}
+
+fn combine_streams(stdout: &str, stderr: &str) -> String {
+    let mut s = String::new();
+    if !stdout.is_empty() {
+        s.push_str(stdout.trim_end());
+    }
+    if !stderr.is_empty() {
+        if !s.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(stderr.trim_end());
+    }
+    s
 }
 
 async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcome> {
@@ -618,5 +819,93 @@ mod tests {
         });
         let err = serde_json::from_value::<PlanInput>(v).unwrap_err();
         assert!(err.to_string().contains("frobnicate"), "{err}");
+    }
+
+    // --- git-integration unit tests -------------------------------------
+
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static GIT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fresh_repo() -> (PathBuf, GitRepo) {
+        let pid = std::process::id();
+        let n = GIT_TMP_COUNTER.fetch_add(1, AOrd::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("skope-plan-git-{pid}-{nanos}-{n}"));
+        std::fs::create_dir_all(&p).unwrap();
+        let g = GitRepo::new(p.clone());
+        g.ensure().unwrap();
+        // Absorb the baseline .gitignore so the tree is clean.
+        g.commit_all("chore: bootstrap").unwrap();
+        (p, g)
+    }
+
+    fn cleanup(p: &PathBuf) {
+        let _ = std::fs::remove_dir_all(p);
+    }
+
+    fn step(id: &str, status: StepStatus, question: &str, result: &str) -> PlanStep {
+        PlanStep {
+            id: id.into(),
+            status,
+            question: question.into(),
+            method: "m".into(),
+            risks: String::new(),
+            result: result.into(),
+            refs: Vec::new(),
+            reason: String::new(),
+            commit_sha: String::new(),
+            sync_commit_sha: String::new(),
+        }
+    }
+
+    #[test]
+    fn maybe_sync_commit_skips_clean_tree() {
+        let (p, g) = fresh_repo();
+        let out = maybe_sync_commit(&g, "01_a").unwrap();
+        assert!(out.is_none(), "clean tree → no commit");
+        cleanup(&p);
+    }
+
+    #[test]
+    fn maybe_sync_commit_captures_dirty_tree() {
+        let (p, g) = fresh_repo();
+        std::fs::write(p.join("scratch.txt"), "wip\n").unwrap();
+        let out = maybe_sync_commit(&g, "02_b").unwrap();
+        let c = out.expect("dirty tree → sync commit");
+        assert!(c.message.contains("pre 02_b"), "msg: {}", c.message);
+        assert!(!g.is_dirty().unwrap(), "post-commit clean");
+        cleanup(&p);
+    }
+
+    #[tokio::test]
+    async fn run_step_commit_clean_when_no_hooks() {
+        // No .pre-commit-config.yaml → hooks::run_once returns Skipped,
+        // we proceed to commit_all. We don't have a SessionHandle here;
+        // test the pure helpers chain directly.
+        let (p, g) = fresh_repo();
+        std::fs::write(p.join("a.py"), "print('a')\n").unwrap();
+        let s = step(
+            "03_c",
+            StepStatus::InProgress,
+            "Compute baseline AUC",
+            "AUC=0.82",
+        );
+        // Mimic what run_step_commit does end-to-end.
+        let hooks_outcome = hooks::run_once(g.root()).unwrap();
+        assert!(matches!(
+            hooks_outcome,
+            hooks::HookRunOutcome::Skipped | hooks::HookRunOutcome::Clean
+        ));
+        let msg = commit_msg::step_message(&s);
+        let c = g.commit_all(&msg).unwrap().expect("step commit");
+        assert!(c.message.starts_with("feat(03_c):") || c.message.starts_with("data(03_c):"));
+        assert!(c.message.contains("AUC=0.82"));
+        cleanup(&p);
     }
 }

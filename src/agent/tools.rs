@@ -433,24 +433,60 @@ impl ToolOutcome {
 // --- dispatch -----------------------------------------------------------
 
 pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result<ToolOutcome> {
-    match name {
-        "plan" => crate::agent::plan_tool::dispatch(state, input).await,
-        "backlog" => crate::agent::backlog_tool::dispatch(state, input).await,
-        "cell_run" => run_cell_tool(state, input).await,
-        "read" => run_read_tool(state, input).await,
-        "glob" => run_glob_tool(state, input).await,
-        "grep" => run_grep_tool(state, input).await,
-        "file_create" => run_create_tool(state, input).await,
-        "file_edit" => run_edit_tool(state, input).await,
-        "file_delete" => run_delete_tool(state, input).await,
-        "file_move" => run_move_tool(state, input).await,
-        other => Ok(ToolOutcome::err(
+    // Clone the input so we can fall back to a generic audit row if
+    // a typed dispatcher returned without attaching a notebook entry
+    // (parse error, filesystem error, append failure, permission
+    // denial — none of which currently write a typed row). Without
+    // this, `run_agent_inner` trips its `debug_assert` on
+    // `entry_id.is_none()` and the agent task panics mid-turn.
+    let raw_input = input.clone();
+    let mut outcome = match name {
+        "plan" => crate::agent::plan_tool::dispatch(state, input).await?,
+        "backlog" => crate::agent::backlog_tool::dispatch(state, input).await?,
+        "cell_run" => run_cell_tool(state, input).await?,
+        "read" => run_read_tool(state, input).await?,
+        "glob" => run_glob_tool(state, input).await?,
+        "grep" => run_grep_tool(state, input).await?,
+        "file_create" => run_create_tool(state, input).await?,
+        "file_edit" => run_edit_tool(state, input).await?,
+        "file_delete" => run_delete_tool(state, input).await?,
+        "file_move" => run_move_tool(state, input).await?,
+        // Unknown-tool catch-all. The model invented a tool name we
+        // don't know — typo, hallucinated capability, etc. Return an
+        // error to the model so it can recover. The shared
+        // entry-id-fallback below writes the audit row.
+        other => ToolOutcome::err(
             ToolError::BadInput {
                 message: format!("unknown tool: {other}"),
             },
-            format!("{other}::{input}"),
-        )),
+            format!("{other}::{raw_input}"),
+        ),
+    };
+    if outcome.entry_id.is_none() {
+        // Audit invariant (see `design/22-turn-budget.md`): every
+        // dispatched tool produces exactly one primary notebook
+        // entry. Typed dispatchers attach their own typed rows
+        // (`FileRead`, `Glob`, `CellExec`, …) on the happy path;
+        // when they short-circuit (bad input, fs error, permission
+        // denied, append failure) they hand back an entry-less
+        // outcome and we land here. Write a generic `ToolCall` row
+        // so the dispatch is still auditable, and attach its id.
+        let result_json = if outcome.is_error {
+            serde_json::json!({ "error": outcome.content })
+        } else {
+            serde_json::json!({ "content": outcome.content })
+        };
+        let entry = state
+            .append(EntryKind::ToolCall {
+                tool: name.to_string(),
+                args: raw_input,
+                result: Some(result_json),
+            })
+            .await
+            .ok();
+        outcome.entry_id = entry.map(|e| e.id);
     }
+    Ok(outcome)
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(input: Value, tool: &str) -> Result<T, ToolError> {
@@ -504,8 +540,8 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
             .await;
         state_for_action.release_cell();
 
-        let envelope = match outcome {
-            Ok(Some(env)) => env,
+        let (envelope, entry_id) = match outcome {
+            Ok(Some(r)) => (r.envelope, r.entry_id),
             Ok(None) => return Ok(ToolOutcome::err(ToolError::KernelGone, doom_for_action)),
             Err(e) => {
                 return Ok(ToolOutcome::err(
@@ -520,8 +556,11 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
 
         let is_error = matches!(envelope.status, CellStatus::Error | CellStatus::Aborted);
 
-        let entry = Entry {
-            id: cell_id.clone(),
+        // Render an XML view of the CellExec entry for the model. The
+        // entry itself has already been appended by `session.cell_run`;
+        // we just need a presentation shape here.
+        let render_only = Entry {
+            id: entry_id.clone(),
             ts: time::OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap_or_else(|_| "?".into()),
@@ -532,12 +571,12 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
                 envelope: Box::new(envelope),
             },
         };
-        let xml = render_entry(&entry);
+        let xml = render_entry(&render_only);
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
             content: xml,
             is_error,
             doom_key: doom_for_action,
-            entry_id: None,
+            entry_id: Some(entry_id),
         })
     };
 
@@ -1158,5 +1197,130 @@ mod tests {
         // Missing `code` -> BadInput, no panic.
         let e = parse::<CellRunInput>(serde_json::json!({}), "cell_run").unwrap_err();
         assert!(matches!(e, ToolError::BadInput { .. }));
+    }
+
+    // --- dispatch invariant: every call leaves a notebook entry --------
+    //
+    // Regression for the panic observed in the wild:
+    // `tool 'read' returned no notebook entry id; every dispatch must
+    // produce one entry`. Typed dispatchers short-circuit on bad
+    // input / filesystem errors / permission denials without writing
+    // a typed row; `dispatch` must paper over that with a generic
+    // `ToolCall` audit row so `run_agent_inner` never sees an
+    // entry-less outcome. See `design/22-turn-budget.md`.
+
+    use crate::core::SessionHandle;
+    use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::fs::state::bootstrap;
+    use crate::kernel::{find_python, KernelHandle};
+    use crate::permissions::{Autonomy, Gate, PermissionStore};
+    use std::env;
+    use std::sync::Arc;
+    use ulid::Ulid;
+
+    async fn tmp_state() -> Option<SessionHandle> {
+        let python = find_python().ok()?;
+        let kernel = KernelHandle::start(python).await.ok()?;
+        let mut p = env::temp_dir();
+        p.push(format!("skope-tools-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        let ws = WorkspacePaths::new(p);
+        bootstrap(&ws).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+        let store = Arc::new(PermissionStore::load(&ws).unwrap());
+        let gate = Gate::new(store, Autonomy::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate).unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_attaches_entry_id_on_read_bad_input() {
+        // Missing required `path` field — typed dispatcher returns
+        // `ToolOutcome::err(BadInput, "read::?")` with no entry id.
+        // The fallback must attach a ToolCall row.
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let outcome = dispatch(&s, "read", serde_json::json!({})).await.unwrap();
+        assert!(outcome.is_error, "expected is_error");
+        assert!(
+            outcome.entry_id.is_some(),
+            "dispatch must always attach a notebook entry id"
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_attaches_entry_id_on_read_nonexistent_path() {
+        // Valid input shape, but the file doesn't exist. The typed
+        // dispatcher reaches `read::execute`, gets an error, and
+        // returns entry-less. Fallback must fire.
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let outcome = dispatch(
+            &s,
+            "read",
+            serde_json::json!({ "path": "does/not/exist.py" }),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_error, "expected is_error");
+        assert!(
+            outcome.entry_id.is_some(),
+            "dispatch must attach an entry id even when the file is missing"
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_attaches_entry_id_on_unknown_tool() {
+        // The unknown-tool branch never touches a typed dispatcher.
+        // The shared fallback below the match attaches the entry id.
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let outcome = dispatch(&s, "no_such_tool", serde_json::json!({"x": 1}))
+            .await
+            .unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.entry_id.is_some());
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_attaches_entry_id_on_glob_bad_input() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        // `pattern` required; sending empty object triggers BadInput.
+        let outcome = dispatch(&s, "glob", serde_json::json!({})).await.unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.entry_id.is_some());
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dispatch_attaches_entry_id_on_file_create_plan_required() {
+        // No active plan in this session — file_create should be
+        // refused with PlanRequired and the fallback must still
+        // produce an audit row.
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let outcome = dispatch(
+            &s,
+            "file_create",
+            serde_json::json!({
+                "path": "new.txt",
+                "content": "x",
+                "rationale": "test",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.entry_id.is_some());
+        s.kernel().shutdown().await.ok();
     }
 }

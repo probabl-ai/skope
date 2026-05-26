@@ -9,6 +9,7 @@ pub mod backlog;
 pub mod core;
 pub mod files;
 pub mod fs;
+pub mod git;
 pub mod kernel;
 pub mod permissions;
 pub mod plans;

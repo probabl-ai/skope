@@ -81,6 +81,12 @@ fn render_step(s: &PlanStep, out: &mut String) {
     if s.status == StepStatus::Abandoned || !s.reason.is_empty() {
         out.push_str(&format!("**Reason:** {}\n", placeholder(&s.reason)));
     }
+    if !s.sync_commit_sha.is_empty() {
+        out.push_str(&format!("**Sync:** {}\n", s.sync_commit_sha));
+    }
+    if !s.commit_sha.is_empty() {
+        out.push_str(&format!("**Commit:** {}\n", s.commit_sha));
+    }
 }
 
 fn placeholder(s: &str) -> String {
@@ -113,6 +119,8 @@ mod tests {
                     result: "50k rows".into(),
                     refs: vec!["01HQM".into(), "01HQN".into()],
                     reason: String::new(),
+                    commit_sha: String::new(),
+                    sync_commit_sha: String::new(),
                 },
                 PlanStep {
                     id: "02_baseline".into(),
@@ -123,6 +131,8 @@ mod tests {
                     result: String::new(),
                     refs: Vec::new(),
                     reason: String::new(),
+                    commit_sha: String::new(),
+                    sync_commit_sha: String::new(),
                 },
             ],
             finished: false,
@@ -148,6 +158,8 @@ mod tests {
                 result: "r".into(),
                 refs: vec!["01H".into()],
                 reason: String::new(),
+                commit_sha: String::new(),
+                sync_commit_sha: String::new(),
             }],
             finished: true,
             finish_summary: "all done, AUC 0.82".into(),
@@ -158,6 +170,33 @@ mod tests {
         assert!(res.warnings.is_empty(), "{:?}", res.warnings);
         assert!(res.plan.finished);
         assert_eq!(res.plan.finish_summary, "all done, AUC 0.82");
+    }
+
+    #[test]
+    fn round_trips_commit_and_sync_fields() {
+        let plan = Plan {
+            goal: "baseline".into(),
+            steps: vec![PlanStep {
+                id: "01_a".into(),
+                status: StepStatus::Done,
+                question: "q".into(),
+                method: "m".into(),
+                risks: "—".into(),
+                result: "r".into(),
+                refs: vec!["01H".into()],
+                reason: String::new(),
+                commit_sha: "abc1234".into(),
+                sync_commit_sha: "def5678".into(),
+            }],
+            ..Default::default()
+        };
+        let md = render(&plan);
+        assert!(md.contains("**Commit:** abc1234"), "{md}");
+        assert!(md.contains("**Sync:** def5678"), "{md}");
+        let res = parse(&md);
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+        assert_eq!(res.plan.steps[0].commit_sha, "abc1234");
+        assert_eq!(res.plan.steps[0].sync_commit_sha, "def5678");
     }
 
     #[test]

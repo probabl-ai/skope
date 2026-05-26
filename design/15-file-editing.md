@@ -138,12 +138,27 @@ Per-path lock in the daemon prevents two concurrent edits to the same file. Othe
 
 ## Commit
 
-The `commit(message?)` tool runs `git commit -am <message>` in the workspace. Gated separately from edits — at L1 ask, at L2+ allow on plan completion.
+Auto-commits are driven by **plan-step transitions**, not individual
+edits. Full spec lives in `design/18-git-integration.md`; the short
+version:
 
-If `message` is omitted, the agent generates one from the plan.
+- On `Planned/Approved → InProgress`: if the working tree is dirty,
+  commit existing changes first as `chore: sync before <step-id>`.
+- On `InProgress → Done`: stage all and commit with a Conventional
+  Commits message derived from the step's `question` and `method`.
+  The resulting SHA is stored on `PlanStep.commit_sha`.
+- Outside an active plan: no auto-commits. Edits accumulate; the next
+  step's sync commit absorbs them.
+
+There is no manual commit tool. The agent commits by advancing the
+plan, never by calling a tool directly.
 
 ## Open questions
 
 1. **Patch-based vs string-replace for `file.edit`.** Patches are more structural but harder to anchor. (Lean: string-replace with conservative matching; whole-file replace for big changes.)
 2. **AST-aware edits** for Python. Cleaner than string match. (Lean: out of scope v0; consider for v1 if string-replace causes pain.)
-3. **Pre-commit hooks.** If the workspace has a `.pre-commit-config.yaml`, do we run hooks before commit? (Lean: yes, surface failures back to the agent.)
+3. **Pre-commit hooks.** Resolved: hooks run when
+   `.pre-commit-config.yaml` is present. If they rewrite tracked files,
+   the commit restages once and retries. If hooks still fail, the step
+   transitions to `Abandoned` and the failure stderr is surfaced to the
+   agent. See `design/18-git-integration.md`.

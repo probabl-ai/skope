@@ -15,13 +15,16 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [06](06-permissions.md) | Permissions | Tuple model, always-allow, cascade-reject |
 | [07](07-skills.md) | Skills | Summaries in prompt, content on demand |
 | [08](08-context-pipeline.md) | Context pipeline | Middleware chain, doom-loop, compaction |
-| [09](09-venv-and-installs.md) | Venv and installs | uv-only v0, abstracted, kernel reload on install |
+| [09](09-venv-and-installs.md) | Venv and installs | uv + pixi, abstracted, in-place site reload |
 | [10](10-skore-integration.md) | Skore integration | Project as evidential memory |
 | [11](11-vscode-integration.md) | VS Code integration | Thin extension, webview, shared venv |
 | [12](12-sub-agent-mode.md) | Sub-agent mode | Another agent as a WS client |
 | [13](13-frontend.md) | Frontend | Svelte 5 + vite, single binary |
 | [14](14-state-and-checkpoints.md) | State and checkpoints | No state ser v0, opt-in save/load v1 |
 | [15](15-file-editing.md) | File editing | Read-before-edit, atomic, conservative replacers |
+| [18](18-git-integration.md) | Git integration | Auto `git init`, plan-step commits, pre-commit hooks |
+| [19](19-provider-validation.md) | Provider validation | Startup probe of API key + model id, disable on bad |
+| [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
 
 ## What we believe
 

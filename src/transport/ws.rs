@@ -105,6 +105,18 @@ where
                         let ev = Event::BacklogUpdated { backlog, warnings };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::AgentProviderStatus { configured, ok, model, error }) => {
+                        let ev = Event::AgentProviderStatus { configured, ok, model, error };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::AgentTurnBudgetReset { iterations_used, resets_remaining }) => {
+                        let ev = Event::AgentTurnBudgetReset { iterations_used, resets_remaining };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::AgentTurnBudgetExhausted { total_iterations, resets_used }) => {
+                        let ev = Event::AgentTurnBudgetExhausted { total_iterations, resets_used };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
                     }

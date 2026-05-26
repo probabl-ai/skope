@@ -97,6 +97,9 @@ impl Event {
             Event::AutonomyChanged { .. } => "autonomy_changed",
             Event::PlanUpdated { .. } => "plan_updated",
             Event::BacklogUpdated { .. } => "backlog_updated",
+            Event::AgentProviderStatus { .. } => "agent_provider_status",
+            Event::AgentTurnBudgetReset { .. } => "agent_turn_budget_reset",
+            Event::AgentTurnBudgetExhausted { .. } => "agent_turn_budget_exhausted",
         }
     }
 }
@@ -217,6 +220,33 @@ pub enum Event {
         backlog: crate::backlog::Backlog,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         warnings: Vec<crate::backlog::BacklogWarning>,
+    },
+    /// Result of the startup credential/model probe (see
+    /// `design/19-provider-validation.md`). `configured=false` means
+    /// no `ANTHROPIC_API_KEY` was set at boot. When `configured=true`,
+    /// `ok=false` means the probe failed and the agent has been
+    /// disabled for this session; the `error` string carries the
+    /// reason for the UI to display.
+    AgentProviderStatus {
+        configured: bool,
+        ok: bool,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The agent's per-window iteration budget was exhausted and the
+    /// loop soft-reset. See `design/22-turn-budget.md`. Not an error;
+    /// UIs should render it as a neutral status badge.
+    AgentTurnBudgetReset {
+        iterations_used: u32,
+        resets_remaining: u32,
+    },
+    /// The agent loop ran out of budget windows and stopped. Not an
+    /// error; the run terminated cleanly because the configured budget
+    /// was fully spent.
+    AgentTurnBudgetExhausted {
+        total_iterations: u32,
+        resets_used: u32,
     },
 }
 
