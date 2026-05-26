@@ -1471,7 +1471,7 @@ const renderDebugPair = (key) => {
   if (fresh) {
     debugListEl.appendChild(card);
     debugCallCount++;
-    debugCountEl.textContent = `${debugCallCount} call${debugCallCount === 1 ? "" : "s"}`;
+    updateDrawerSummary();
     debugListEl.scrollTop = debugListEl.scrollHeight;
   }
   return card;
