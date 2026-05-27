@@ -17,12 +17,30 @@ use crate::transport::ws;
 const INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../../web/app.js");
 const STYLE_CSS: &[u8] = include_bytes!("../../web/style.css");
+const MARKED_JS: &[u8] = include_bytes!("../../web/vendor/marked.min.js");
+const HIGHLIGHT_JS: &[u8] = include_bytes!("../../web/vendor/highlight.min.js");
+const HIGHLIGHT_CSS: &[u8] = include_bytes!("../../web/vendor/highlight.css");
 
 const STATIC_FILES: &[(&str, &[u8], &str)] = &[
     ("/", INDEX_HTML, "text/html; charset=utf-8"),
     ("/index.html", INDEX_HTML, "text/html; charset=utf-8"),
     ("/app.js", APP_JS, "application/javascript; charset=utf-8"),
     ("/style.css", STYLE_CSS, "text/css; charset=utf-8"),
+    (
+        "/vendor/marked.min.js",
+        MARKED_JS,
+        "application/javascript; charset=utf-8",
+    ),
+    (
+        "/vendor/highlight.min.js",
+        HIGHLIGHT_JS,
+        "application/javascript; charset=utf-8",
+    ),
+    (
+        "/vendor/highlight.css",
+        HIGHLIGHT_CSS,
+        "text/css; charset=utf-8",
+    ),
 ];
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

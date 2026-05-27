@@ -1,6 +1,64 @@
 // skope viewer/composer: connects to /ws, runs cells, talks to the agent,
 // renders live + persisted notebook entries.
 
+// --- markdown ---------------------------------------------------------
+//
+// `marked` + `highlight.js` are loaded from /vendor/ before this file.
+// We render markdown into the assistant/user/reasoning bodies and into
+// the muted secondary lines of plan/backlog cards. Raw HTML in markdown
+// is HTML-escaped (no DOMPurify, but the `html` renderer override is
+// enough to neutralise <script>/<img onerror=…> from model output).
+if (typeof marked !== "undefined") {
+  marked.use({
+    gfm: true,
+    breaks: true,
+    renderer: {
+      // Block code: highlight via hljs when the language is known,
+      // fall back to plaintext otherwise. `ignoreIllegals: true`
+      // makes hljs forgiving when the language guess is wrong.
+      code(code, lang) {
+        const language =
+          typeof hljs !== "undefined" && hljs.getLanguage(lang)
+            ? lang
+            : "plaintext";
+        if (typeof hljs === "undefined") {
+          const escaped = String(code)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;");
+          return `<pre><code class="hljs language-${language}">${escaped}</code></pre>`;
+        }
+        const out = hljs.highlight(code, {
+          language,
+          ignoreIllegals: true,
+        }).value;
+        return `<pre><code class="hljs language-${language}">${out}</code></pre>`;
+      },
+      // Strip raw HTML in markdown: turn it into escaped text instead
+      // of passing it through. Cheap mitigation for untrusted model
+      // output without pulling in DOMPurify.
+      html(html) {
+        return String(html)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+      },
+    },
+  });
+}
+
+const renderMarkdown = (text) => {
+  if (text == null) return "";
+  if (typeof marked === "undefined") {
+    // Fallback: vendor failed to load. Show plain text safely.
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+  }
+  return marked.parse(String(text));
+};
+
 const statusEl = document.getElementById("status");
 const sessionEl = document.getElementById("session");
 const countEl = document.getElementById("count");
@@ -115,7 +173,7 @@ const renderBacklogBody = () => {
     html += '<section class="backlog-section"><h3>Open</h3>';
     for (const i of open) {
       html += '<article class="backlog-item backlog-open">';
-      html += `<header><span class="backlog-id">${escape(i.id)}</span> ${escape(i.item)}</header>`;
+      html += `<header><span class="backlog-id">${escape(i.id)}</span> <span class="md md-inline">${renderMarkdown(i.item)}</span></header>`;
       if (i.source)
         html += `<div class="backlog-meta">source: ${escape(i.source)}</div>`;
       if (i.added)
@@ -128,7 +186,7 @@ const renderBacklogBody = () => {
     html += '<section class="backlog-section"><h3>Dropped</h3>';
     for (const i of dropped) {
       html += '<article class="backlog-item backlog-dropped">';
-      html += `<header><span class="backlog-id">${escape(i.id)}</span> ${escape(i.item)}</header>`;
+      html += `<header><span class="backlog-id">${escape(i.id)}</span> <span class="md md-inline">${renderMarkdown(i.item)}</span></header>`;
       if (i.reason)
         html += `<div class="backlog-meta">reason: ${escape(i.reason)}</div>`;
       if (i.dropped)
@@ -180,7 +238,7 @@ const renderPlanBody = () => {
   const escape = (s) =>
     (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   let html = '<section class="plan-status">';
-  html += `<div class="plan-goal"><strong>Goal:</strong> ${escape(p.goal) || "—"}</div>`;
+  html += `<div class="plan-goal"><strong>Goal:</strong> <span class="md md-inline">${p.goal ? renderMarkdown(p.goal) : "—"}</span></div>`;
   if (p.created_at)
     html += `<div class="plan-meta">Created: ${escape(p.created_at)}</div>`;
   if (p.approved_at)
@@ -194,17 +252,17 @@ const renderPlanBody = () => {
       html += `<article class="${statusClass}">`;
       html += `<header><span class="plan-step-id">${escape(s.id)}</span> <span class="plan-step-status">${escape(s.status)}</span></header>`;
       if (s.question)
-        html += `<div class="plan-field"><strong>Question:</strong> ${escape(s.question)}</div>`;
+        html += `<div class="plan-field"><strong>Question:</strong> <span class="md md-inline">${renderMarkdown(s.question)}</span></div>`;
       if (s.method)
-        html += `<div class="plan-field"><strong>Method:</strong> ${escape(s.method)}</div>`;
+        html += `<div class="plan-field"><strong>Method:</strong> <span class="md md-inline">${renderMarkdown(s.method)}</span></div>`;
       if (s.risks)
-        html += `<div class="plan-field"><strong>Risks:</strong> ${escape(s.risks)}</div>`;
+        html += `<div class="plan-field"><strong>Risks:</strong> <span class="md md-inline">${renderMarkdown(s.risks)}</span></div>`;
       if (s.result)
-        html += `<div class="plan-field"><strong>Result:</strong> ${escape(s.result)}</div>`;
+        html += `<div class="plan-field"><strong>Result:</strong> <span class="md md-inline">${renderMarkdown(s.result)}</span></div>`;
       if (s.refs && s.refs.length)
         html += `<div class="plan-field plan-refs"><strong>Refs:</strong> ${s.refs.map(escape).join(", ")}</div>`;
       if (s.reason)
-        html += `<div class="plan-field"><strong>Reason:</strong> ${escape(s.reason)}</div>`;
+        html += `<div class="plan-field"><strong>Reason:</strong> <span class="md md-inline">${renderMarkdown(s.reason)}</span></div>`;
       html += "</article>";
     }
     html += "</section>";
@@ -213,7 +271,7 @@ const renderPlanBody = () => {
   if (p.backlog && p.backlog.length) {
     html += '<section class="plan-backlog"><h3>Backlog</h3><ul>';
     for (const b of p.backlog) {
-      html += `<li><span class="plan-backlog-id">${escape(b.id)}</span>: ${escape(b.item)}`;
+      html += `<li><span class="plan-backlog-id">${escape(b.id)}</span>: <span class="md md-inline">${renderMarkdown(b.item)}</span>`;
       if (b.source) html += ` <span class="muted">— ${escape(b.source)}</span>`;
       html += "</li>";
     }
@@ -423,8 +481,9 @@ const renderUserIntent = (entry) => {
   li.className = "entry user";
   li.id = entryCardId(entry.id);
   li.appendChild(makeHeader("user", entry.ts, entry.id));
-  const body = document.createElement("pre");
-  body.textContent = entry.text;
+  const body = document.createElement("div");
+  body.className = "md";
+  body.innerHTML = renderMarkdown(entry.text);
   li.appendChild(body);
   return li;
 };
@@ -435,8 +494,9 @@ const renderAgentText = (entry) => {
   li.id = entryCardId(entry.id);
   li.dataset.role = "agent_text";
   li.appendChild(makeHeader("agent", entry.ts, entry.id));
-  const body = document.createElement("pre");
-  body.textContent = entry.text;
+  const body = document.createElement("div");
+  body.className = "md";
+  body.innerHTML = renderMarkdown(entry.text);
   li.appendChild(body);
   return li;
 };
@@ -610,34 +670,35 @@ const renderPlanEntry = (entry) => {
   li.appendChild(info);
   if (entry.type === "plan_created" && entry.goal) {
     const goal = document.createElement("div");
-    goal.className = "plan-card-goal muted";
-    goal.textContent = entry.goal;
+    goal.className = "plan-card-goal muted md md-inline";
+    goal.innerHTML = renderMarkdown(entry.goal);
     li.appendChild(goal);
   }
   if (entry.type === "plan_updated" && entry.result) {
     const r = document.createElement("div");
-    r.className = "plan-card-result muted";
-    r.textContent = entry.result;
+    r.className = "plan-card-result muted md md-inline";
+    r.innerHTML = renderMarkdown(entry.result);
     li.appendChild(r);
   }
   if (entry.type === "plan_finished" && entry.summary) {
     const s = document.createElement("div");
-    s.className = "plan-card-result muted";
-    s.textContent = entry.summary;
+    s.className = "plan-card-result muted md md-inline";
+    s.innerHTML = renderMarkdown(entry.summary);
     li.appendChild(s);
   }
   if (entry.type === "backlog_added" && entry.item) {
     const item = document.createElement("div");
-    item.className = "plan-card-result muted";
-    item.textContent = entry.source
+    item.className = "plan-card-result muted md md-inline";
+    const text = entry.source
       ? `${entry.item} — ${entry.source}`
       : entry.item;
+    item.innerHTML = renderMarkdown(text);
     li.appendChild(item);
   }
   if (entry.type === "backlog_dropped" && entry.reason) {
     const r = document.createElement("div");
-    r.className = "plan-card-result muted";
-    r.textContent = entry.reason;
+    r.className = "plan-card-result muted md md-inline";
+    r.innerHTML = renderMarkdown(entry.reason);
     li.appendChild(r);
   }
   return li;
@@ -932,9 +993,10 @@ const renderAgentReasoning = (entry) => {
   summary.className = "muted";
   summary.textContent = "show reasoning";
   details.appendChild(summary);
-  const pre = document.createElement("pre");
-  pre.textContent = entry.text || "";
-  details.appendChild(pre);
+  const body = document.createElement("div");
+  body.className = "md";
+  body.innerHTML = renderMarkdown(entry.text);
+  details.appendChild(body);
   li.appendChild(details);
   return li;
 };
