@@ -16,6 +16,14 @@ use crate::fs::notebook::{
     PlanStep, ResultValue,
 };
 
+/// Lines from the start of an output stream kept verbatim when rendering
+/// for the LLM context. The `core::session::BoundedAccumulator` already
+/// applies a *bytes* cap on persistence; this is a tighter *lines* cap
+/// for the LLM specifically, to keep "show me the first/last bits of a
+/// thousand-step CatBoost progress bar" from burning tokens.
+const CTX_STREAM_HEAD_LINES: usize = 20;
+const CTX_STREAM_TAIL_LINES: usize = 20;
+
 /// Render one entry as an XML block (with a trailing newline).
 pub fn render_entry(entry: &Entry) -> String {
     let mut out = String::new();
@@ -648,6 +656,42 @@ fn write_plan_step(out: &mut String, step: &PlanStep) {
     }
 }
 
+/// Trim a stdout/stderr blob for the LLM context: keep the first
+/// `CTX_STREAM_HEAD_LINES` and the last `CTX_STREAM_TAIL_LINES`, splicing
+/// an explicit elision marker in the middle. Strings shorter than the
+/// head+tail threshold are returned unchanged.
+///
+/// The elision is line-aware so the model never sees a half-line of
+/// CatBoost-style progress output.
+fn render_stream_for_context(s: &str) -> String {
+    if s.is_empty() {
+        return String::new();
+    }
+    // Count lines without allocating a Vec for the whole input.
+    let total_lines = s.split_inclusive('\n').count();
+    if total_lines <= CTX_STREAM_HEAD_LINES + CTX_STREAM_TAIL_LINES {
+        return s.to_string();
+    }
+    let lines: Vec<&str> = s.split_inclusive('\n').collect();
+    let head: String = lines[..CTX_STREAM_HEAD_LINES].concat();
+    let tail: String = lines[total_lines - CTX_STREAM_TAIL_LINES..].concat();
+    let elided_lines = total_lines - CTX_STREAM_HEAD_LINES - CTX_STREAM_TAIL_LINES;
+    let elided_bytes: usize = lines[CTX_STREAM_HEAD_LINES..total_lines - CTX_STREAM_TAIL_LINES]
+        .iter()
+        .map(|s| s.len())
+        .sum();
+    let mut out = head;
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let _ = writeln!(
+        out,
+        "[\u{2026} {elided_lines} lines / {elided_bytes} bytes elided \u{2026}]"
+    );
+    out.push_str(&tail);
+    out
+}
+
 fn write_cell_exec(
     out: &mut String,
     cell_id: &str,
@@ -673,12 +717,12 @@ fn write_cell_exec(
 
     if !envelope.stdout.is_empty() {
         out.push_str("  <stdout>");
-        out.push_str(&escape_text(&envelope.stdout));
+        out.push_str(&escape_text(&render_stream_for_context(&envelope.stdout)));
         out.push_str("</stdout>\n");
     }
     if !envelope.stderr.is_empty() {
         out.push_str("  <stderr>");
-        out.push_str(&escape_text(&envelope.stderr));
+        out.push_str(&escape_text(&render_stream_for_context(&envelope.stderr)));
         out.push_str("</stderr>\n");
     }
     if let Some(r) = &envelope.result {
@@ -935,6 +979,70 @@ mod tests {
         assert!(xml.contains("<stdout>2\n</stdout>"));
         assert!(xml.contains("<result type=\"int\">2</result>"));
         assert!(xml.contains("<introspection kind=\"scalar\">"));
+    }
+
+    #[test]
+    fn cell_exec_renders_short_stdout_verbatim() {
+        // Below the head+tail threshold: no elision marker, exact text.
+        let mut s = String::new();
+        for i in 0..10 {
+            s.push_str(&format!("line{i}\n"));
+        }
+        let e = entry(EntryKind::CellExec {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "x".into(),
+            envelope: Box::new(CellEnvelope {
+                status: CellStatus::Ok,
+                stdout: s.clone(),
+                stderr: String::new(),
+                duration_ms: None,
+                result: None,
+                introspection: None,
+                displays: Vec::new(),
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains(&format!("<stdout>{s}</stdout>")));
+        assert!(!xml.contains("elided"));
+    }
+
+    #[test]
+    fn cell_exec_elides_long_stdout_for_context() {
+        // CatBoost-style: a thousand progress lines should collapse to
+        // head + marker + tail.
+        let mut s = String::new();
+        for i in 0..1000 {
+            s.push_str(&format!("step {i}\tloss=0.{i:04}\n"));
+        }
+        let e = entry(EntryKind::CellExec {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "x".into(),
+            envelope: Box::new(CellEnvelope {
+                status: CellStatus::Ok,
+                stdout: s,
+                stderr: String::new(),
+                duration_ms: None,
+                result: None,
+                introspection: None,
+                displays: Vec::new(),
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("lines / "), "expected elision marker: {xml}");
+        assert!(xml.contains("bytes elided"), "{xml}");
+        // First and last lines must survive.
+        assert!(xml.contains("step 0\tloss=0.0000\n"), "missing head: {xml}");
+        assert!(
+            xml.contains("step 999\tloss=0.0999\n"),
+            "missing tail: {xml}"
+        );
+        // No middle line: pick one well inside the elided range.
+        assert!(
+            !xml.contains("step 500\tloss=0.0500\n"),
+            "found elided line"
+        );
     }
 
     #[test]

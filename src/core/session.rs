@@ -30,6 +30,180 @@ use crate::snapshots::Snapshots;
 const BROADCAST_CAPACITY: usize = 1024;
 const LIVE_CAPACITY: usize = 1024;
 
+/// Cap on the persisted stdout/stderr string per cell envelope. When a
+/// cell produces more output than this (e.g. a 1000-step CatBoost
+/// progress bar), the middle of the stream is replaced with an elision
+/// marker so the notebook stays small and the LLM context renderer in
+/// `fs::render` has a bounded blob to work with. The full text is still
+/// delivered live during execution; only the archived blob is trimmed.
+const STDOUT_CAP_BYTES: usize = 32 * 1024;
+
+/// Bytes to buffer before flushing a coalesced live stdout/stderr event,
+/// and the maximum wall-clock latency between a byte arriving and the
+/// chunk reaching subscribers. The kernel can produce hundreds of lines
+/// per second (CatBoost-style progress); coalescing keeps the per-client
+/// broadcast channel and the browser's render loop from being lapped.
+const LIVE_COALESCE_BYTES: usize = 8 * 1024;
+const LIVE_COALESCE_WINDOW: Duration = Duration::from_millis(25);
+
+/// Append-only stdout/stderr accumulator with a head + tail cap.
+///
+/// Keeps the first `cap/2` bytes verbatim (`head`) and the last `cap/2`
+/// bytes in a sliding ring (`tail`). Bytes dropped from the middle are
+/// counted (`elided_bytes` + `elided_lines`) so `finalize` can splice
+/// an explicit marker between the head and tail. The tail is trimmed at
+/// the next `\n` so the elision never lands mid-line.
+struct BoundedAccumulator {
+    cap: usize,
+    head: String,
+    /// Sliding window of the latest bytes. Once both ends are full, each
+    /// push trims from the front by the same number of bytes to maintain
+    /// `tail.len() <= cap/2`.
+    tail: std::collections::VecDeque<u8>,
+    elided_bytes: usize,
+    elided_lines: usize,
+}
+
+impl BoundedAccumulator {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            head: String::new(),
+            tail: std::collections::VecDeque::new(),
+            elided_bytes: 0,
+            elided_lines: 0,
+        }
+    }
+
+    fn push(&mut self, data: &str) {
+        let half = self.cap / 2;
+        // Phase 1: fill the head up to half.
+        let head_room = half.saturating_sub(self.head.len());
+        let (to_head, rest) = if head_room >= data.len() {
+            (data, "")
+        } else {
+            // Split at a UTF-8 boundary at or before head_room. data is
+            // a &str so any char-boundary is safe to split on.
+            let mut split = head_room;
+            while split > 0 && !data.is_char_boundary(split) {
+                split -= 1;
+            }
+            (&data[..split], &data[split..])
+        };
+        self.head.push_str(to_head);
+        if rest.is_empty() {
+            return;
+        }
+        // Phase 2: append the rest to the tail. Trim oldest bytes if the
+        // tail overflows. Count dropped bytes (and lines among them) as
+        // elided. Trim only on a `\n` boundary to keep the marker neat.
+        let bytes = rest.as_bytes();
+        self.tail.extend(bytes.iter().copied());
+        while self.tail.len() > half {
+            let popped = self.tail.pop_front();
+            match popped {
+                Some(b) => {
+                    self.elided_bytes += 1;
+                    if b == b'\n' {
+                        self.elided_lines += 1;
+                    }
+                }
+                None => break,
+            }
+        }
+        // Align the tail start to the next `\n` so the spliced output
+        // never starts mid-line.
+        if self.elided_bytes > 0 {
+            while let Some(&first) = self.tail.front() {
+                if first == b'\n' {
+                    self.tail.pop_front();
+                    self.elided_bytes += 1;
+                    self.elided_lines += 1;
+                    break;
+                }
+                self.tail.pop_front();
+                self.elided_bytes += 1;
+            }
+        }
+    }
+
+    fn finalize(self) -> String {
+        if self.elided_bytes == 0 && self.tail.is_empty() {
+            return self.head;
+        }
+        if self.elided_bytes == 0 {
+            // Tail is non-empty but we never overflowed (head didn't fill
+            // — possible if cap is tiny). Just concatenate.
+            let mut out = self.head;
+            out.push_str(&String::from_utf8_lossy(self.tail.as_slices().0));
+            out.push_str(&String::from_utf8_lossy(self.tail.as_slices().1));
+            return out;
+        }
+        let mut out = self.head;
+        // Ensure the marker sits on its own line.
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            out,
+            "[\u{2026} {bytes} bytes / {lines} lines elided \u{2026}]",
+            bytes = self.elided_bytes,
+            lines = self.elided_lines,
+        );
+        // VecDeque<u8> may be in two pieces; concatenate via slices.
+        let (a, b) = self.tail.as_slices();
+        out.push_str(&String::from_utf8_lossy(a));
+        out.push_str(&String::from_utf8_lossy(b));
+        out
+    }
+}
+
+/// Buffers live stdout/stderr chunks until either `LIVE_COALESCE_BYTES`
+/// bytes have accumulated or `LIVE_COALESCE_WINDOW` has elapsed since
+/// the first byte of the current buffer arrived. The owning
+/// `cell_run` loop drives flushing via `tokio::select!`.
+struct LiveCoalescer {
+    buf: String,
+    /// Deadline by which the buffer must be flushed, in monotonic time.
+    /// `None` when `buf` is empty.
+    flush_at: Option<Instant>,
+}
+
+impl LiveCoalescer {
+    fn new() -> Self {
+        Self {
+            buf: String::new(),
+            flush_at: None,
+        }
+    }
+
+    fn push(&mut self, chunk: &str) {
+        if self.buf.is_empty() {
+            self.flush_at = Some(Instant::now() + LIVE_COALESCE_WINDOW);
+        }
+        self.buf.push_str(chunk);
+    }
+
+    fn should_flush_by_size(&self) -> bool {
+        self.buf.len() >= LIVE_COALESCE_BYTES
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.flush_at
+    }
+
+    /// Take the buffered chunk, leaving the coalescer empty. Returns
+    /// `None` if nothing was buffered.
+    fn take(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        self.flush_at = None;
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionHandle {
     inner: Arc<Inner>,
@@ -519,22 +693,72 @@ impl SessionHandle {
             })
             .await?;
 
-        let mut stdout = String::new();
-        let mut stderr = String::new();
+        let mut stdout_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let mut stderr_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let mut stdout_live = LiveCoalescer::new();
+        let mut stderr_live = LiveCoalescer::new();
         let mut result: Option<ResultValue> = None;
         let mut introspection: Option<serde_json::Value> = None;
         let mut displays: Vec<crate::fs::notebook::Display> = Vec::new();
         let mut error_text: Option<String> = None;
 
         loop {
-            let ev = match sub.recv().await {
+            // Pick the soonest pending live-flush deadline across both
+            // streams, so we wake up to flush before the broadcast
+            // channel can lag. Defaults to "far future" when both
+            // coalescers are idle.
+            let next_deadline = match (stdout_live.deadline(), stderr_live.deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            let recv = sub.recv();
+            tokio::pin!(recv);
+            let ev = if let Some(deadline) = next_deadline {
+                tokio::select! {
+                    biased;
+                    res = &mut recv => res,
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        // Time-based flush of whichever stream is due.
+                        if let Some(chunk) = stdout_live.take() {
+                            self.emit_live(LiveEvent::CellStdout {
+                                cell_id: cell_id.clone(),
+                                chunk,
+                            });
+                        }
+                        if let Some(chunk) = stderr_live.take() {
+                            self.emit_live(LiveEvent::CellStderr {
+                                cell_id: cell_id.clone(),
+                                chunk,
+                            });
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                recv.await
+            };
+            let ev = match ev {
                 Ok(ev) => ev,
                 Err(RecvError::Lagged(n)) => {
                     warn!(skipped = n, "session lagged on kernel envelopes");
                     continue;
                 }
                 Err(RecvError::Closed) => {
-                    // Kernel died mid-cell.
+                    // Kernel died mid-cell. Flush any pending live
+                    // chunks so the UI shows the last bytes before the
+                    // cell_aborted entry lands.
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::CellStdout {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::CellStderr {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
                     self.append(EntryKind::CellAborted {
                         cell_id: cell_id.clone(),
                         reason: "kernel channel closed".into(),
@@ -560,18 +784,28 @@ impl SessionHandle {
             }
             match ev {
                 KernelEnvelope::Stdout { data, .. } => {
-                    stdout.push_str(&data);
-                    self.emit_live(LiveEvent::CellStdout {
-                        cell_id: cell_id.clone(),
-                        chunk: data,
-                    });
+                    stdout_acc.push(&data);
+                    stdout_live.push(&data);
+                    if stdout_live.should_flush_by_size() {
+                        if let Some(chunk) = stdout_live.take() {
+                            self.emit_live(LiveEvent::CellStdout {
+                                cell_id: cell_id.clone(),
+                                chunk,
+                            });
+                        }
+                    }
                 }
                 KernelEnvelope::Stderr { data, .. } => {
-                    stderr.push_str(&data);
-                    self.emit_live(LiveEvent::CellStderr {
-                        cell_id: cell_id.clone(),
-                        chunk: data,
-                    });
+                    stderr_acc.push(&data);
+                    stderr_live.push(&data);
+                    if stderr_live.should_flush_by_size() {
+                        if let Some(chunk) = stderr_live.take() {
+                            self.emit_live(LiveEvent::CellStderr {
+                                cell_id: cell_id.clone(),
+                                chunk,
+                            });
+                        }
+                    }
                 }
                 KernelEnvelope::Return {
                     result: payload,
@@ -614,11 +848,28 @@ impl SessionHandle {
                     duration_ms,
                     ..
                 } => {
+                    // Flush any remaining live chunks BEFORE the
+                    // notebook_entry event so subscribers see the last
+                    // bytes streamed before the finalized cell card.
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::CellStdout {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::CellStderr {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
                     let status = match status {
                         CellStatusWire::Ok => CellStatus::Ok,
                         CellStatusWire::Error => CellStatus::Error,
                         CellStatusWire::Aborted => CellStatus::Aborted,
                     };
+                    let stdout = stdout_acc.finalize();
+                    let stderr = stderr_acc.finalize();
                     let final_stderr = match (error_text, stderr.is_empty()) {
                         (Some(t), true) => t,
                         (Some(t), false) => format!("{stderr}\n{t}"),
@@ -649,5 +900,104 @@ impl SessionHandle {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_accumulator_passes_through_when_under_cap() {
+        let mut acc = BoundedAccumulator::new(1024);
+        acc.push("hello ");
+        acc.push("world\n");
+        assert_eq!(acc.finalize(), "hello world\n");
+    }
+
+    #[test]
+    fn bounded_accumulator_elides_middle_when_over_cap() {
+        // 1000 line "progress bar"; cap of 256 bytes forces elision.
+        let mut acc = BoundedAccumulator::new(256);
+        for i in 0..1000 {
+            acc.push(&format!("line {i:04}\n"));
+        }
+        let out = acc.finalize();
+        // Head must contain the first line.
+        assert!(out.contains("line 0000\n"), "missing head: {out}");
+        // Tail must contain the last line.
+        assert!(out.contains("line 0999\n"), "missing tail: {out}");
+        // Marker.
+        assert!(out.contains("elided"), "missing marker: {out}");
+        // Bounded: not the entire 10 KB of input.
+        assert!(
+            out.len() < 1024,
+            "output should be small after elision: len={}",
+            out.len()
+        );
+    }
+
+    #[test]
+    fn bounded_accumulator_preserves_line_boundaries_on_elision() {
+        let mut acc = BoundedAccumulator::new(64);
+        // Long line + many short ones so head fills mid-line and tail
+        // must align to the next newline.
+        acc.push("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        for i in 0..200 {
+            acc.push(&format!("z{i}\n"));
+        }
+        let out = acc.finalize();
+        // Marker should be on its own line (preceded by \n).
+        let marker_pos = out.find("[\u{2026}").expect("marker present");
+        assert!(
+            out.as_bytes()[marker_pos - 1] == b'\n',
+            "marker not at line start: {out}"
+        );
+        // No mid-line fragments after the marker (the byte after the
+        // marker line's `\n` should start a complete "zNNN\n" line).
+        let after = &out[marker_pos..];
+        let nl_after_marker = after.find('\n').unwrap();
+        let body_after = &after[nl_after_marker + 1..];
+        // The first non-empty line after the marker must be the start of
+        // a "zNN\n" entry, not a mid-line continuation.
+        assert!(
+            body_after.starts_with('z') || body_after.is_empty(),
+            "tail starts mid-line: {body_after:?}"
+        );
+    }
+
+    #[test]
+    fn bounded_accumulator_marker_records_elided_counts() {
+        let mut acc = BoundedAccumulator::new(64);
+        for i in 0..100 {
+            acc.push(&format!("ln{i}\n"));
+        }
+        let out = acc.finalize();
+        assert!(
+            out.contains("bytes /") && out.contains("lines elided"),
+            "marker should report both counts: {out}"
+        );
+    }
+
+    #[test]
+    fn live_coalescer_batches_and_resets() {
+        let mut c = LiveCoalescer::new();
+        assert!(c.deadline().is_none());
+        c.push("a");
+        c.push("b");
+        assert!(c.deadline().is_some());
+        assert!(!c.should_flush_by_size());
+        let taken = c.take().unwrap();
+        assert_eq!(taken, "ab");
+        assert!(c.deadline().is_none());
+        assert!(c.take().is_none());
+    }
+
+    #[test]
+    fn live_coalescer_flushes_by_size() {
+        let mut c = LiveCoalescer::new();
+        let chunk = "x".repeat(LIVE_COALESCE_BYTES);
+        c.push(&chunk);
+        assert!(c.should_flush_by_size());
     }
 }
