@@ -93,6 +93,36 @@ v0: localhost only. No authentication. Bind to `127.0.0.1` (and `::1`). Physical
 
 v1: optional bearer token in the lock file for shared environments (dev containers, Codespaces). Not before we need it.
 
+## Kernel ↔ daemon pipe layout
+
+The Python kernel is a child process of the daemon. It uses **three pipes**:
+
+- **fd 0 (stdin):** JSON commands from daemon to kernel, one per line.
+- **fd 1 (stdout):** verbatim cell output — anything the user code or a native
+  library writes to file descriptor 1 (`print()`, CatBoost progress,
+  joblib workers, C extensions). The daemon re-emits each line as a
+  `Stdout` envelope attributed to the currently-running cell.
+- **fd 2 (stderr):** same as fd 1, but for `Stderr` envelopes.
+- **fd 3 (protocol):** structured envelopes from kernel to daemon, one JSON
+  object per line. This is the only channel the daemon parses as
+  `KernelEnvelope`. Keeping it separate from fd 1/2 means native libraries
+  that write to fd 1 directly (bypassing `sys.stdout`) cannot corrupt the
+  protocol.
+
+Cell boundaries are framed on fd 3 via `started`/`done` envelopes. Because
+fd 1/2 and fd 3 are independent FIFOs, the kernel emits a short
+`__SKOPE_BARRIER__:<cell_id>:open` line on fd 1 just **after** `started`
+and a `__SKOPE_BARRIER__:<cell_id>:close` line just **before** `done`; the
+daemon's stdout/stderr drivers swallow these barriers and use them to
+flip the "active cell" state in lockstep with the protocol channel. Any
+output that arrives between barriers is attributed to that cell; output
+that arrives outside any open barrier is dropped with a `debug!` log
+(only expected during kernel boot or shutdown).
+
+If fd 3 is not present (e.g. running the bootstrap by hand for debugging),
+the kernel falls back to writing envelopes to `sys.__stdout__`; the
+daemon does not support that mode.
+
 ## Open questions
 
 1. **Unix socket on supported platforms** vs. always-TCP. Unix sockets give filesystem-permission auth for free. (Lean: TCP for v0, both later. You said "doesn't matter at this moment".)

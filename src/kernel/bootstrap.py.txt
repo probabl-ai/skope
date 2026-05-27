@@ -2,11 +2,30 @@
 # time via include_str! and passed to python3 as a -c argument. Not a
 # standalone .py file: never written to disk, never distributed.
 
-import sys, os, json, ast, time, traceback, base64, io, importlib
+import sys, os, json, ast, time, traceback, base64, io, importlib, threading
 
 # Force matplotlib's non-interactive Agg backend before any user code
 # imports pyplot. This must happen before pyplot is imported anywhere.
 os.environ.setdefault("MPLBACKEND", "Agg")
+
+# Protocol fd: dedicated pipe for structured envelopes, inherited from
+# the daemon (see design/03-transport.md). fd 1 and fd 2 carry verbatim
+# cell output (anything the user code or a native library writes to
+# them), which the daemon re-emits as Stdout/Stderr envelopes attributed
+# to the currently-running cell. The bootstrap is also runnable by hand
+# for debugging — in that case fd 3 will be missing and we fall back to
+# sys.__stdout__ so envelopes are at least visible.
+_PROTOCOL_FD = None
+try:
+    _fd = int(os.environ.get("SKOPE_PROTOCOL_FD", "3"))
+    os.fstat(_fd)  # raises OSError if fd is not open
+    _PROTOCOL_FD = _fd
+except (OSError, ValueError):
+    _PROTOCOL_FD = None
+
+# Serialize concurrent envelope writes (multiple background drivers, the
+# matplotlib capture path, etc.) so JSON lines never interleave.
+_EMIT_LOCK = threading.Lock()
 
 # Make `<workspace>/src` importable even if the directory does not exist
 # yet at kernel-start time. The Rust spawner already puts the same path
@@ -38,32 +57,49 @@ NS = {"__name__": "__main__"}
 # Module-level config flags consumed by built-in introspectors.
 
 def _emit_real(obj):
-    """Write a JSON line to the real stdout, bypassing any wrappers."""
-    line = json.dumps(obj, ensure_ascii=False, default=str)
-    sys.__stdout__.write(line + "\n")
-    sys.__stdout__.flush()
+    """Write a JSON envelope line to the protocol channel.
+
+    Uses the dedicated fd-3 pipe when present (the normal daemon-spawned
+    case); falls back to the original stdout for ad-hoc debug runs.
+    Writes are serialized with a lock so envelopes from background
+    threads cannot interleave."""
+    line = json.dumps(obj, ensure_ascii=False, default=str) + "\n"
+    data = line.encode("utf-8")
+    with _EMIT_LOCK:
+        if _PROTOCOL_FD is not None:
+            # os.write may write less than requested on a full pipe; loop.
+            remaining = data
+            while remaining:
+                n = os.write(_PROTOCOL_FD, remaining)
+                if n <= 0:
+                    break
+                remaining = remaining[n:]
+        else:
+            sys.__stdout__.write(line)
+            sys.__stdout__.flush()
 
 
-class _Capture:
-    """Replaces sys.stdout/stderr during cell execution; turns writes into
-    stdout/stderr envelopes addressed to the current cell."""
-    def __init__(self, kind, cell_id):
-        self.kind = kind
-        self.cell_id = cell_id
-
-    def write(self, data):
-        if not data:
-            return 0
-        if not isinstance(data, str):
-            data = str(data)
-        _emit_real({"kind": self.kind, "cell_id": self.cell_id, "data": data})
-        return len(data)
-
-    def flush(self):
+def _emit_barrier(cell_id, op):
+    """Write a __SKOPE_BARRIER__ sentinel on fd 1 and fd 2 so the daemon's
+    stdout/stderr drivers can flip cell attribution in lockstep with the
+    Started/Done events on the protocol channel."""
+    sentinel = f"__SKOPE_BARRIER__:{cell_id}:{op}\n"
+    try:
+        # Bypass any Python-level buffering on sys.stdout/stderr — write
+        # straight to fd 1 / fd 2 so the line lands before/after user
+        # output even if the user code never flushes.
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os.write(1, sentinel.encode("utf-8"))
+        os.write(2, sentinel.encode("utf-8"))
+    except OSError:
         pass
-
-    def isatty(self):
-        return False
 
 
 def _truncate_text(s, n):
@@ -435,9 +471,11 @@ def _emit_repr_image(cell_id, value):
 def _run(cell_id, code):
     start = time.monotonic()
     _emit_real({"kind": "started", "cell_id": cell_id})
-    saved_out, saved_err = sys.stdout, sys.stderr
-    sys.stdout = _Capture("stdout", cell_id)
-    sys.stderr = _Capture("stderr", cell_id)
+    # Barrier on fd 1/2 tells the daemon's stdout/stderr drivers to
+    # attribute subsequent lines to this cell. The protocol channel
+    # already carries the structured Started/Done envelopes; barriers
+    # only sequence cell attribution on the verbatim output streams.
+    _emit_barrier(cell_id, "open")
     # Drop any cached negative import results so packages added under
     # `<workspace>/src` since the last cell (e.g. via file_create) are
     # discoverable on this run. Cost is microseconds.
@@ -484,8 +522,10 @@ def _run(cell_id, code):
             "data": traceback.format_exc(),
         })
     finally:
-        sys.stdout = saved_out
-        sys.stderr = saved_err
+        # Flush + close-barrier first, so all in-flight stdout/stderr
+        # bytes are attributed to this cell before `done` lands on the
+        # protocol channel.
+        _emit_barrier(cell_id, "close")
     _emit_real({
         "kind": "done",
         "cell_id": cell_id,

@@ -1,15 +1,25 @@
 //! Async owner of a running Python kernel.
 //!
-//! `KernelHandle::start`/`start_in` spawn the subprocess and two driver tasks:
-//! - **stdin writer**: pulls `KernelCommand`s off an mpsc and writes them
-//!   as JSON lines to the child's stdin.
-//! - **stdout reader**: reads lines from the child's stdout, parses each
-//!   as a `KernelEnvelope`, and publishes them on a broadcast channel.
+//! `KernelHandle::start`/`start_in` spawn the subprocess and four driver
+//! tasks:
 //!
-//! Callers consume envelopes by subscribing to the broadcast. The handle
-//! waits for the initial `Ready` envelope before returning (bounded by
-//! `READY_TIMEOUT`).
+//! - **stdin writer**: pulls `KernelCommand`s off an mpsc and writes
+//!   them as JSON lines to the child's stdin.
+//! - **protocol reader (fd 3)**: reads JSON envelopes the kernel emits
+//!   on a dedicated protocol pipe (see `design/03-transport.md`) and
+//!   publishes them on a broadcast channel.
+//! - **stdout reader**: forwards verbatim lines from the child's stdout
+//!   to the broadcast channel as `Stdout` envelopes, attributed to the
+//!   currently-running cell. Uses `__SKOPE_BARRIER__` sentinels written
+//!   by the kernel to keep cell-attribution in lockstep with the
+//!   `Started`/`Done` events on fd 3.
+//! - **stderr reader**: same as stdout, but emits `Stderr` envelopes.
+//!
+//! Callers consume envelopes by subscribing to the broadcast. The
+//! handle waits for the initial `Ready` envelope before returning
+//! (bounded by `READY_TIMEOUT`).
 
+use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +37,57 @@ use crate::kernel::proto::{KernelCommand, KernelEnvelope};
 const COMMAND_QUEUE: usize = 64;
 const ENVELOPE_CAPACITY: usize = 1024;
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum length (in bytes) of a single line we are willing to forward
+/// from stdout/stderr. Longer lines are truncated to keep the broadcast
+/// channel from being drowned by an unbounded write.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Sentinel prefix the bootstrap emits on stdout/stderr to bracket a
+/// cell. Format: `__SKOPE_BARRIER__:<cell_id>:<open|close>`. These lines
+/// are consumed (never forwarded) by the stdout/stderr drivers.
+const BARRIER_PREFIX: &str = "__SKOPE_BARRIER__:";
+
+/// Shared close-tracking state for the stdout/stderr drivers and the
+/// protocol driver.
+///
+/// The protocol channel (fd 3) and the output channels (fd 1, fd 2)
+/// are physically independent pipes drained by independent tasks. The
+/// kernel writes `Started` / `Done` envelopes on fd 3 around each cell
+/// and `open` / `close` barrier lines on fd 1 *and* fd 2. Each output
+/// driver tracks its OWN active cell (locally, no shared state) — the
+/// open-barrier on its stream sets it, the close-barrier clears it.
+/// That makes cell attribution race-free between fd 1 and fd 2: a line
+/// of stdout cannot be mis-attributed because a concurrent stderr
+/// close-barrier cleared shared state.
+///
+/// The shared state below is only used to gate the `Done` envelope:
+/// the protocol driver parks it until BOTH output drivers have
+/// observed the matching close-barrier. That keeps `Done` strictly
+/// after the cell's last stdout/stderr line from the consumer's point
+/// of view, even though the three pipes are drained concurrently.
+#[derive(Default)]
+struct CloseTracker {
+    /// Cells whose close-barrier has been observed by one stream so
+    /// far. Tracks fd1-seen and fd2-seen independently; both bits must
+    /// be set for the Done envelope to be released.
+    closed: std::collections::HashMap<String, CloseBits>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CloseBits {
+    stdout: bool,
+    stderr: bool,
+}
+
+impl CloseBits {
+    fn both(self) -> bool {
+        self.stdout && self.stderr
+    }
+}
+
+type Tracker = Arc<Mutex<CloseTracker>>;
+type CloseNotify = Arc<tokio::sync::Notify>;
 
 #[derive(Clone)]
 pub struct KernelHandle {
@@ -57,17 +118,20 @@ impl KernelHandle {
 
     /// Like `start`, but takes the workspace root to seed `PYTHONPATH`.
     pub async fn start_in(python: PythonPath, workspace_root: Option<&Path>) -> Result<Self> {
-        let mut child = process::spawn(&python, workspace_root).context("spawn python")?;
-        let pid = child.id().context("child has no pid")?;
-        let stdin = child
+        let mut spawned = process::spawn(&python, workspace_root).context("spawn python")?;
+        let pid = spawned.child.id().context("child has no pid")?;
+        let stdin = spawned
+            .child
             .stdin
             .take()
             .ok_or_else(|| anyhow!("no child stdin"))?;
-        let stdout = child
+        let stdout = spawned
+            .child
             .stdout
             .take()
             .ok_or_else(|| anyhow!("no child stdout"))?;
-        let stderr = child
+        let stderr = spawned
+            .child
             .stderr
             .take()
             .ok_or_else(|| anyhow!("no child stderr"))?;
@@ -75,21 +139,53 @@ impl KernelHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<KernelCommand>(COMMAND_QUEUE);
         let (env_tx, _) = broadcast::channel::<KernelEnvelope>(ENVELOPE_CAPACITY);
 
-        // Subscribe BEFORE the stdout reader can publish, so we don't miss
-        // the kernel's `ready` envelope due to a race.
+        // Subscribe BEFORE the protocol reader can publish, so we don't
+        // miss the kernel's `ready` envelope due to a race.
         let mut sub = env_tx.subscribe();
+
+        // Adopt the protocol fd as an async-readable handle.
+        let protocol = adopt_protocol_fd(spawned.protocol)?;
+
+        let tracker: Tracker = Arc::new(Mutex::new(CloseTracker::default()));
+        let close_notify: CloseNotify = Arc::new(tokio::sync::Notify::new());
 
         let mut drivers = Vec::new();
         let writer_span = info_span!("kernel.stdin", pid = pid);
         drivers.push(tokio::spawn(
             stdin_driver(stdin, cmd_rx).instrument(writer_span),
         ));
-        let reader_span = info_span!("kernel.stdout", pid = pid);
+        let proto_span = info_span!("kernel.protocol", pid = pid);
         drivers.push(tokio::spawn(
-            stdout_driver(stdout, env_tx.clone()).instrument(reader_span),
+            protocol_driver(
+                protocol,
+                env_tx.clone(),
+                tracker.clone(),
+                close_notify.clone(),
+            )
+            .instrument(proto_span),
         ));
-        let stderr_span = info_span!("kernel.stderr", pid = pid);
-        drivers.push(tokio::spawn(stderr_driver(stderr).instrument(stderr_span)));
+        let out_span = info_span!("kernel.stdout", pid = pid);
+        drivers.push(tokio::spawn(
+            output_driver(
+                stdout,
+                env_tx.clone(),
+                tracker.clone(),
+                close_notify.clone(),
+                OutKind::Stdout,
+            )
+            .instrument(out_span),
+        ));
+        let err_span = info_span!("kernel.stderr", pid = pid);
+        drivers.push(tokio::spawn(
+            output_driver(
+                stderr,
+                env_tx.clone(),
+                tracker.clone(),
+                close_notify.clone(),
+                OutKind::Stderr,
+            )
+            .instrument(err_span),
+        ));
 
         // Wait for ready.
         let ready = tokio::time::timeout(READY_TIMEOUT, async {
@@ -118,7 +214,7 @@ impl KernelHandle {
                 pid,
                 cmd_tx,
                 envelopes: env_tx,
-                child: Mutex::new(Some(child)),
+                child: Mutex::new(Some(spawned.child)),
                 drivers: Mutex::new(drivers),
             }),
         })
@@ -191,6 +287,28 @@ impl KernelHandle {
     }
 }
 
+/// Wrap the raw protocol fd in a tokio-friendly async reader.
+///
+/// Uses `tokio::net::unix::pipe::Receiver`, which registers the pipe
+/// with the runtime's reactor and supports zero-copy async reads. The
+/// fd must be non-blocking; we set the flag here before handing it
+/// over.
+fn adopt_protocol_fd(fd: OwnedFd) -> Result<tokio::net::unix::pipe::Receiver> {
+    use std::os::fd::AsRawFd;
+    let raw = fd.as_raw_fd();
+    // SAFETY: fcntl on an owned fd. Setting O_NONBLOCK is safe.
+    unsafe {
+        let flags = libc::fcntl(raw, libc::F_GETFL);
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?)
+}
+
 async fn stdin_driver(
     mut stdin: tokio::process::ChildStdin,
     mut cmd_rx: mpsc::Receiver<KernelCommand>,
@@ -220,11 +338,19 @@ async fn stdin_driver(
     let _ = stdin.shutdown().await;
 }
 
-async fn stdout_driver(
-    stdout: tokio::process::ChildStdout,
+/// Reader for fd 3. Each line is a `KernelEnvelope`. `Done` envelopes
+/// are parked until both output drivers have observed the matching
+/// close-barrier (see `CellAttribState`); other envelopes are forwarded
+/// immediately. Unparseable lines are logged at debug level and dropped
+/// (they can occur during kernel crashes and are never silently
+/// substituted with a `Diagnostic`).
+async fn protocol_driver(
+    protocol: tokio::net::unix::pipe::Receiver,
     out: broadcast::Sender<KernelEnvelope>,
+    tracker: Tracker,
+    close_notify: CloseNotify,
 ) {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(protocol).lines();
     loop {
         match lines.next_line().await {
             Ok(Some(line)) => {
@@ -232,35 +358,170 @@ async fn stdout_driver(
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<KernelEnvelope>(trimmed) {
-                    Ok(ev) => {
-                        let _ = out.send(ev);
-                    }
+                let ev = match serde_json::from_str::<KernelEnvelope>(trimmed) {
+                    Ok(ev) => ev,
                     Err(e) => {
-                        warn!(error = %e, line = %trimmed, "kernel emitted unparseable envelope");
-                        let _ = out.send(KernelEnvelope::Diagnostic {
-                            message: format!("unparseable envelope: {e}"),
-                        });
+                        debug!(error = %e, line = %trimmed, "kernel protocol: unparseable");
+                        continue;
                     }
+                };
+                if let KernelEnvelope::Done { cell_id, .. } = &ev {
+                    wait_for_close(&tracker, &close_notify, cell_id).await;
                 }
+                let _ = out.send(ev);
             }
             Ok(None) => {
-                debug!("kernel stdout EOF");
+                debug!("kernel protocol EOF");
                 break;
             }
             Err(e) => {
-                warn!(error = %e, "kernel stdout read failed");
+                warn!(error = %e, "kernel protocol read failed");
                 break;
             }
         }
     }
 }
 
-async fn stderr_driver(stderr: tokio::process::ChildStderr) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if !line.trim().is_empty() {
-            debug!(target: "skope::kernel::py_stderr", "{line}");
+/// Block until the close-barrier for `cell_id` has been observed on
+/// both fd 1 and fd 2, then remove the bookkeeping entry.
+async fn wait_for_close(tracker: &Tracker, notify: &CloseNotify, cell_id: &str) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        // Enable the notification BEFORE the state check, so a notify
+        // arriving between the check and the await isn't lost.
+        notified.as_mut().enable();
+        {
+            let mut st = tracker.lock().await;
+            if let Some(bits) = st.closed.get(cell_id).copied() {
+                if bits.both() {
+                    st.closed.remove(cell_id);
+                    return;
+                }
+            }
+        }
+        notified.await;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutKind {
+    Stdout,
+    Stderr,
+}
+
+impl OutKind {
+    fn label(self) -> &'static str {
+        match self {
+            OutKind::Stdout => "stdout",
+            OutKind::Stderr => "stderr",
+        }
+    }
+}
+
+/// Reader for fd 1 (Stdout) or fd 2 (Stderr). Forwards each line as a
+/// `Stdout`/`Stderr` envelope attributed to the currently-active cell.
+///
+/// Lines beginning with `BARRIER_PREFIX` are consumed: the
+/// `:<cell_id>:open` form sets the active cell, and `:close` clears it
+/// and records that this stream has observed the close (so the protocol
+/// driver can release a parked `Done`). Output that arrives outside any
+/// open barrier (kernel boot, shutdown, stray native writes) is dropped
+/// with a `debug!` rather than being attributed to the wrong cell.
+async fn output_driver<R>(
+    reader: R,
+    out: broadcast::Sender<KernelEnvelope>,
+    tracker: Tracker,
+    close_notify: CloseNotify,
+    kind: OutKind,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let kind_label = kind.label();
+    let mut lines = BufReader::new(reader).lines();
+    // Active cell, tracked PER driver: open-barrier on this stream sets
+    // it, close-barrier clears it. Keeping this local is what makes
+    // cell attribution race-free across fd 1 and fd 2 — neither driver
+    // can mis-clear the other's state.
+    let mut active: Option<String> = None;
+    loop {
+        match lines.next_line().await {
+            Ok(Some(mut line)) => {
+                if let Some(rest) = line.strip_prefix(BARRIER_PREFIX) {
+                    handle_barrier(rest, &mut active, &tracker, &close_notify, kind).await;
+                    continue;
+                }
+                if line.len() > MAX_LINE_BYTES {
+                    line.truncate(MAX_LINE_BYTES);
+                }
+                // Preserve the newline the original write contained so
+                // downstream consumers (notebook, UI) can join chunks
+                // without rebuilding line breaks themselves.
+                line.push('\n');
+                let Some(cell_id) = active.clone() else {
+                    debug!(stream = kind_label, line = %line.trim_end(), "kernel output outside any open barrier; dropping");
+                    continue;
+                };
+                let ev = match kind {
+                    OutKind::Stdout => KernelEnvelope::Stdout {
+                        cell_id,
+                        data: line,
+                    },
+                    OutKind::Stderr => KernelEnvelope::Stderr {
+                        cell_id,
+                        data: line,
+                    },
+                };
+                let _ = out.send(ev);
+            }
+            Ok(None) => {
+                debug!(stream = kind_label, "kernel output EOF");
+                break;
+            }
+            Err(e) => {
+                warn!(stream = kind_label, error = %e, "kernel output read failed");
+                break;
+            }
+        }
+    }
+}
+
+async fn handle_barrier(
+    rest: &str,
+    active: &mut Option<String>,
+    tracker: &Tracker,
+    notify: &CloseNotify,
+    kind: OutKind,
+) {
+    // rest is "<cell_id>:<op>"
+    let kind_label = kind.label();
+    let Some((cell_id, op)) = rest.rsplit_once(':') else {
+        debug!(stream = kind_label, rest = %rest, "malformed barrier");
+        return;
+    };
+    match op {
+        "open" => {
+            if active.is_some() && active.as_deref() != Some(cell_id) {
+                debug!(stream = kind_label, previous = ?active, next = %cell_id, "barrier open while another cell active; replacing");
+            }
+            *active = Some(cell_id.to_string());
+        }
+        "close" => {
+            if active.as_deref() == Some(cell_id) {
+                *active = None;
+            }
+            {
+                let mut st = tracker.lock().await;
+                let bits = st.closed.entry(cell_id.to_string()).or_default();
+                match kind {
+                    OutKind::Stdout => bits.stdout = true,
+                    OutKind::Stderr => bits.stderr = true,
+                }
+            }
+            notify.notify_waiters();
+        }
+        other => {
+            debug!(stream = kind_label, op = %other, "unknown barrier op");
         }
     }
 }
@@ -399,6 +660,80 @@ mod tests {
             final_status,
             crate::kernel::proto::CellStatusWire::Error
         ));
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_captures_native_fd_writes() {
+        // Regression for CatBoost-style output: a library that calls
+        // `write(1, ...)` directly should produce Stdout envelopes, not
+        // unparseable-envelope warnings or Diagnostic noise.
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        let kernel = KernelHandle::start(python).await.unwrap();
+        let mut sub = kernel.subscribe();
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "c1".into(),
+                code: "import os\nos.write(1, b'native: 989\\tlearn: 0.31\\n')\n".into(),
+            })
+            .await
+            .unwrap();
+        let mut saw = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                KernelEnvelope::Stdout { data, cell_id } if data.contains("native: 989") => {
+                    assert_eq!(cell_id, "c1");
+                    saw = true;
+                }
+                KernelEnvelope::Diagnostic { message } => {
+                    panic!("unexpected Diagnostic envelope: {message}");
+                }
+                KernelEnvelope::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw, "expected a Stdout envelope from os.write(1, ...)");
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_captures_native_fd_writes_on_stderr() {
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        let kernel = KernelHandle::start(python).await.unwrap();
+        let mut sub = kernel.subscribe();
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "c1".into(),
+                code: "import os\nos.write(2, b'native-stderr-line\\n')\n".into(),
+            })
+            .await
+            .unwrap();
+        let mut saw = false;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                KernelEnvelope::Stderr { data, cell_id } if data.contains("native-stderr-line") => {
+                    assert_eq!(cell_id, "c1");
+                    saw = true;
+                }
+                KernelEnvelope::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(saw);
         kernel.shutdown().await.unwrap();
     }
 

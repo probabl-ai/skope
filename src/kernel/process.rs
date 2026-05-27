@@ -1,20 +1,42 @@
 //! Spawn the per-session Python kernel as a subprocess.
 //!
-//! The host writes JSON commands to the child's stdin and reads JSON
-//! envelopes from the child's stdout, one object per line in both
-//! directions. The child's stderr is forwarded to the daemon's tracing
-//! logs (anything Python emits before our bootstrap installs its own
-//! sys.stdout/sys.stderr wrappers, or after they're restored).
+//! The host writes JSON commands to the child's stdin and reads
+//! envelopes on a dedicated protocol pipe inherited as fd 3 in the
+//! child. The child's stdout and stderr carry verbatim cell output
+//! (including writes from native libraries such as CatBoost that bypass
+//! Python's `sys.stdout`); the daemon re-emits each line as a `Stdout`
+//! or `Stderr` envelope attributed to the currently-running cell.
+//!
+//! See `design/03-transport.md` ("Kernel ↔ daemon pipe layout").
 
 use std::ffi::OsString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use thiserror::Error;
 use tokio::process::{Child, Command};
 
 use crate::kernel::bootstrap::PYTHON;
+
+/// Serializes concurrent kernel spawns inside one daemon (or test
+/// binary) process. macOS does not have `pipe2`, so the std pipe
+/// creation has a small race between `pipe()` and the two `fcntl`
+/// `FD_CLOEXEC` sets used to make the pipe fds close-on-exec. Two
+/// concurrent forks can therefore leak each other's pipe fds into each
+/// other's children, which on a multi-kernel host (or a multi-test
+/// runner) manifests as cross-stream contamination on stdout/stderr.
+///
+/// Production only ever spawns one kernel per session, so this is
+/// strictly a defensive measure. Hold the lock for as little as
+/// possible — just the pipe creation + `cmd.spawn()` call.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+/// The fd number the kernel reads protocol envelopes from. Must match
+/// the value the bootstrap probes via `os.fstat(_PROTOCOL_FD)`.
+pub const PROTOCOL_FD: libc::c_int = 3;
 
 /// Resolved path to the python interpreter to spawn.
 #[derive(Debug, Clone)]
@@ -36,6 +58,8 @@ pub enum KernelStartError {
         #[source]
         source: std::io::Error,
     },
+    #[error("failed to create kernel protocol pipe: {0}")]
+    Pipe(#[source] std::io::Error),
 }
 
 /// Try `python3` then `python` on PATH. Returns the first that exists.
@@ -48,27 +72,44 @@ pub fn find_python() -> Result<PythonPath, KernelStartError> {
     Err(KernelStartError::NotFound)
 }
 
-/// Spawn a kernel subprocess with stdin/stdout piped. Caller takes the
-/// pipes via `child.stdin.take()` / `child.stdout.take()`. stderr is
-/// piped so the caller can forward it to tracing.
+/// Outcome of spawning the kernel: the child handle plus the read end
+/// of the protocol pipe that the kernel writes JSON envelopes to. The
+/// caller owns the fd and is responsible for wiring it into an async
+/// reader.
+pub struct SpawnedKernel {
+    pub child: Child,
+    pub protocol: OwnedFd,
+}
+
+/// Spawn a kernel subprocess.
+///
+/// stdin/stdout/stderr are piped. In addition, a dedicated pipe is
+/// created whose read end stays in the parent and whose write end is
+/// installed in the child as fd 3 (see `PROTOCOL_FD`). The kernel
+/// bootstrap writes structured envelopes to fd 3; stdout and stderr
+/// carry verbatim cell output.
 ///
 /// When `workspace_root` is `Some`, `<root>/src` is prepended to
 /// `PYTHONPATH` so `from <pkg>.<module> import …` works for code under
-/// `src/<pkg>/` without `sys.path.insert` boilerplate. The path is added
-/// unconditionally — Python silently ignores `sys.path` entries that
-/// don't exist on disk, and the bootstrap re-checks the directory each
-/// cell so packages created mid-session become importable on the next
-/// cell. Existing `PYTHONPATH` entries are preserved on the right of
-/// the prefix.
+/// `src/<pkg>/` without `sys.path.insert` boilerplate. The path is
+/// added unconditionally — Python silently ignores `sys.path` entries
+/// that don't exist on disk, and the bootstrap re-checks the directory
+/// each cell so packages created mid-session become importable on the
+/// next cell.
 ///
 /// `SKOPE_WORKSPACE_ROOT` is set so the in-process bootstrap can find
-/// the workspace independently (defence in depth — same path is also
-/// in `PYTHONPATH`, but env-var lookup is the contract the bootstrap
-/// relies on for `importlib.invalidate_caches()` between cells).
+/// the workspace independently.
 pub fn spawn(
     python: &PythonPath,
     workspace_root: Option<&Path>,
-) -> Result<Child, KernelStartError> {
+) -> Result<SpawnedKernel, KernelStartError> {
+    // Take the spawn lock for the whole pipe-creation + fork window;
+    // see SPAWN_LOCK for the rationale.
+    let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+
+    let (parent_read, child_write) = make_pipe().map_err(KernelStartError::Pipe)?;
+    let child_write_fd: libc::c_int = child_write.as_raw_fd();
+
     let path = python.as_path().to_path_buf();
     let mut cmd = Command::new(&path);
     cmd.arg("-c")
@@ -81,6 +122,10 @@ pub fn spawn(
         // Suppress *.pyc clutter (no .py files exist anyway, but cells may
         // import third-party packages that get byte-compiled).
         .env("PYTHONDONTWRITEBYTECODE", "1")
+        // Tell the bootstrap which fd to write envelopes to. Also serves
+        // as a feature-flag: if absent, the bootstrap falls back to
+        // sys.__stdout__ (used by manual / debug runs).
+        .env("SKOPE_PROTOCOL_FD", PROTOCOL_FD.to_string())
         // Run the child in its own process group so we can signal the whole
         // tree on shutdown without taking down our own daemon.
         .process_group(0)
@@ -91,10 +136,87 @@ pub fn spawn(
         }
         cmd.env("SKOPE_WORKSPACE_ROOT", root);
     }
-    cmd.spawn().map_err(|source| KernelStartError::Spawn {
+
+    // Install the protocol write end as fd 3 in the child. Done in
+    // pre_exec so it runs after fork and before exec — safe to use
+    // async-signal-safe libc calls only.
+    //
+    // SAFETY: dup2 / fcntl are async-signal-safe and side-effect-free
+    // outside this child. We close the original `child_write_fd` (which
+    // was inherited unchanged across fork) only if it's not already 3.
+    #[cfg(unix)]
+    unsafe {
+        let raw = child_write_fd;
+        cmd.pre_exec(move || {
+            if raw != PROTOCOL_FD {
+                if libc::dup2(raw, PROTOCOL_FD) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Close the duplicate.
+                libc::close(raw);
+            }
+            // Clear FD_CLOEXEC on fd 3 so it survives exec.
+            let flags = libc::fcntl(PROTOCOL_FD, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(PROTOCOL_FD, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = cmd.spawn().map_err(|source| KernelStartError::Spawn {
         path: path.clone(),
         source,
+    })?;
+
+    // Parent no longer needs the write end; dropping it ensures the read
+    // end sees EOF when the child exits.
+    drop(child_write);
+
+    Ok(SpawnedKernel {
+        child,
+        protocol: parent_read,
     })
+}
+
+/// Create a unidirectional pipe (read, write) with FD_CLOEXEC set on
+/// both ends. The child clears CLOEXEC on the write end (after dup2 to
+/// fd 3) in `pre_exec` so it survives exec.
+///
+/// Setting CLOEXEC on both ends as soon as the pipe exists is the only
+/// way to keep the fds from leaking into a sibling subprocess on a
+/// platform without `pipe2` (macOS). The leak window is tiny but real
+/// when multiple kernels are spawned concurrently from the same
+/// process — see `SPAWN_LOCK`.
+fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds: [libc::c_int; 2] = [-1, -1];
+    // SAFETY: pipe writes two fds to a stack array we own.
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: pipe(2) returned 0, so both fds are valid and owned.
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_cloexec(read.as_raw_fd())?;
+    set_cloexec(write.as_raw_fd())?;
+    Ok((read, write))
+}
+
+fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: fcntl on an owned fd is safe.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Compute the `PYTHONPATH` to pass to the kernel.
