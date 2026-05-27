@@ -288,7 +288,8 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             | EntryKind::PlanUpdated { .. }
             | EntryKind::PlanFinished { .. }
             | EntryKind::BacklogAdded { .. }
-            | EntryKind::BacklogDropped { .. } => {
+            | EntryKind::BacklogDropped { .. }
+            | EntryKind::BacklogRead { .. } => {
                 // These tool calls store summary metadata on the notebook
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;
@@ -472,6 +473,38 @@ mod tests {
         );
         assert_eq!(msgs.len(), 3);
         assert!(matches!(msgs[1].content[0], MessageBlock::ToolUse { .. }));
+    }
+
+    #[test]
+    fn backlog_read_rehydrates_from_trace() {
+        // Regression: BacklogRead used to fall through to the catch-all
+        // arm and render as a self-closing <backlog_read/> summary with
+        // no tool_result, which caused the model to re-call backlog
+        // every turn (doom-loop).
+        let entry = e(EntryKind::BacklogRead {
+            open: 1,
+            dropped: 0,
+        });
+        let trace = ToolCallTrace {
+            entry_id: entry.id.clone(),
+            tool_use_id: "toolu_b_r_1".into(),
+            tool_name: "backlog".into(),
+            tool_input: serde_json::json!({"op": "read"}),
+            tool_result_xml:
+                "<backlog open=\"1\" dropped=\"0\">\n  <open>\n    <item id=\"B1\">x</item>\n  </open>\n</backlog>"
+                    .into(),
+            is_error: false,
+        };
+        let msgs = build_messages(
+            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[trace],
+        );
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(msgs[1].content[0], MessageBlock::ToolUse { .. }));
+        assert!(matches!(
+            msgs[2].content[0],
+            MessageBlock::ToolResult { .. }
+        ));
     }
 
     #[test]

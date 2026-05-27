@@ -137,7 +137,7 @@ pub fn registry() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read".into(),
-            description: "Read a file from the workspace. Returns up to 64 KB by default; pass `range` to fetch a slice. ALWAYS use this before editing a file: file_edit refuses to modify files you have not read in this session (or that have changed since you read them).".into(),
+            description: "Read a file from the workspace. Returns up to 64 KB by default; pass `range` to fetch a slice. ALWAYS use this before editing a file: file_edit refuses to modify files you have not read in this session (or that have changed since you read them).\n\nDo NOT use this to access `backlog.md` — call the `backlog` tool with `op=\"read\"` instead, which returns structured items with ids. The plain file is the durable record for the user; the tool is your interface.".into(),
             input_schema: schema::<ReadInput>(),
         },
         ToolSpec {

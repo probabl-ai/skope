@@ -7,14 +7,22 @@
 //! contents directly — most ML projects do not have a conventional
 //! `data/` directory, and the model should not assume one.
 //!
-//! Filtering policy: only the read block-list (`.git/`, `.skope/`,
-//! `.venv/`, `target/`, build/cache dirs). Dotfiles, gitignored
-//! files, and symlinks are all included as-is. The user opted into
-//! seeing everything that's not tool-internal noise.
+//! Filtering policy: the read block-list (`.git/`, `.skope/`,
+//! `.venv/`, `target/`, build/cache dirs) plus an env-only suppression
+//! list for files the agent reaches through a dedicated tool —
+//! `backlog.md` is the canonical example. Hiding these from the env
+//! listing steers the model to the structured tool (`backlog(op="read")`)
+//! instead of `read("backlog.md")`. Direct reads still succeed.
+//! Dotfiles, gitignored files, and symlinks are otherwise included as-is.
 
 use std::path::Path;
 
 use crate::files::paths::is_blocked_read;
+
+/// Top-level files that have a dedicated tool surface and should not
+/// be listed in `<env>`. Direct `read(<name>)` is still permitted —
+/// this is purely a steering hint to the model.
+const ENV_HIDDEN_FILES: &[&str] = &["backlog.md"];
 
 /// Hard cap on top-level entries listed. Keeps the block bounded on
 /// busy workspaces; overflow is summarised as `... (N more)`.
@@ -127,6 +135,12 @@ fn read_top_level(root: &Path) -> Vec<String> {
             continue;
         }
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        // Suppress files that have a dedicated tool surface (see
+        // ENV_HIDDEN_FILES). Steers the agent to the structured tool;
+        // does not block direct reads.
+        if !is_dir && ENV_HIDDEN_FILES.contains(&name.as_str()) {
+            continue;
+        }
         if is_dir {
             entries.push(format!("{name}/"));
         } else {
@@ -204,6 +218,19 @@ mod tests {
         assert!(out.contains(".gitignore"), "got: {out}");
         assert!(out.contains(".python-version"), "got: {out}");
         assert!(out.contains("secret.csv"), "got: {out}");
+    }
+
+    #[test]
+    fn hides_backlog_md_from_env_listing() {
+        let root = tmp_workspace();
+        std::fs::write(root.join("backlog.md"), "# Backlog\n").unwrap();
+        std::fs::write(root.join("README.md"), "").unwrap();
+        let out = render_env_block(&root);
+        assert!(out.contains("README.md"), "got: {out}");
+        assert!(
+            !out.contains("backlog.md"),
+            "backlog.md should be suppressed from env listing; got: {out}"
+        );
     }
 
     #[test]

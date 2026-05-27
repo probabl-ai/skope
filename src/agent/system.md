@@ -44,6 +44,8 @@ Workspace-scoped parking lot for ideas, survives sessions. Use it actively — f
 
 Drop with `backlog(op="drop", id, reason)` when an item is superseded or no longer worth keeping.
 
+**Always use the `backlog` tool** — never `read("backlog.md")`, `glob`, or `grep` on it. The file is the durable record on disk for the user; the tool is your structured interface. `backlog(op="read")` returns parsed items with stable ids; reading the file gives you raw markdown that's harder to act on and clutters context. `backlog.md` is intentionally omitted from the `<env>` listing for this reason.
+
 ## Context & errors
 
 Your context is the notebook so far, rendered as XML — `<cell>` entries with stdout, stderr, `<result>`, `<introspection>`, plus `<read>` / `<glob>` / `<grep>` blocks for tool outputs. Read introspections carefully; they're designed for you.
