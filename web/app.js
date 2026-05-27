@@ -833,15 +833,160 @@ const renderError = (entry) => {
   return li;
 };
 
-const renderGeneric = (entry) => {
+// Small helper: build an <li> shell with a header. Most of the
+// "summary-style" renderers below share this opening; factoring it out
+// keeps them ~5 lines each.
+const makeEntryCard = (entry, klass, headerLabel) => {
   const li = document.createElement("li");
-  li.className = "entry";
+  li.className = `entry ${klass}`;
   li.id = entryCardId(entry.id);
-  li.appendChild(makeHeader(entry.type, entry.ts, entry.id));
-  const body = document.createElement("pre");
+  li.appendChild(makeHeader(headerLabel, entry.ts, entry.id));
+  return li;
+};
+
+const appendInfoLine = (li, text, extraClass) => {
+  const info = document.createElement("div");
+  info.className = "turn-info" + (extraClass ? ` ${extraClass}` : "");
+  info.textContent = text;
+  li.appendChild(info);
+  return info;
+};
+
+const renderBacklogRead = (entry) => {
+  const li = makeEntryCard(entry, "backlog-read", "backlog read");
+  appendInfoLine(li, `${entry.open} open · ${entry.dropped} dropped`);
+  return li;
+};
+
+const renderGitCommit = (entry) => {
+  const li = makeEntryCard(entry, "git-commit", "commit");
+  const info = document.createElement("div");
+  info.className = "turn-info";
+  const sha = document.createElement("strong");
+  sha.className = "git-sha";
+  sha.textContent = entry.short_sha || entry.sha?.slice(0, 7) || "";
+  info.appendChild(sha);
+  const rest = document.createElement("span");
+  const kind = entry.kind || "";
+  const step = entry.step_id ? ` · ${entry.step_id}` : "";
+  rest.textContent = (kind ? ` ${kind}` : "") + step;
+  info.appendChild(rest);
+  li.appendChild(info);
+  if (entry.message) {
+    const subject = String(entry.message).split("\n", 1)[0];
+    const msg = document.createElement("div");
+    msg.className = "muted";
+    msg.textContent = subject;
+    msg.title = entry.message;
+    li.appendChild(msg);
+  }
+  if (Array.isArray(entry.files) && entry.files.length > 0) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.className = "muted";
+    summary.textContent = `${entry.files.length} file${entry.files.length === 1 ? "" : "s"}`;
+    details.appendChild(summary);
+    const ul = document.createElement("ul");
+    ul.className = "git-files";
+    for (const f of entry.files) {
+      const item = document.createElement("li");
+      item.textContent = f;
+      ul.appendChild(item);
+    }
+    details.appendChild(ul);
+    li.appendChild(details);
+  }
+  return li;
+};
+
+const renderGitCommitFailed = (entry) => {
+  const li = makeEntryCard(entry, "git-commit-failed", "commit failed");
+  const step = entry.step_id ? ` · ${entry.step_id}` : "";
+  appendInfoLine(li, `${entry.kind || ""}${step} — ${entry.reason || ""}`);
+  if (entry.details) {
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    summary.className = "muted";
+    summary.textContent = "show output";
+    details.appendChild(summary);
+    const pre = document.createElement("pre");
+    pre.textContent = entry.details;
+    details.appendChild(pre);
+    li.appendChild(details);
+  }
+  return li;
+};
+
+const renderSkillLoaded = (entry) => {
+  const li = makeEntryCard(entry, "skill-loaded", "skill");
+  appendInfoLine(li, entry.name || "");
+  return li;
+};
+
+const renderAgentReasoning = (entry) => {
+  // Always collapsed — only shown when the user clicks. Reasoning can
+  // be long and is supplementary to the visible agent_text.
+  const li = makeEntryCard(entry, "agent-reasoning", "reasoning");
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.className = "muted";
+  summary.textContent = "show reasoning";
+  details.appendChild(summary);
+  const pre = document.createElement("pre");
+  pre.textContent = entry.text || "";
+  details.appendChild(pre);
+  li.appendChild(details);
+  return li;
+};
+
+const renderTurnBudgetReset = (entry) => {
+  const li = makeEntryCard(entry, "turn-budget", "turn budget");
+  const r = entry.resets_remaining ?? 0;
+  appendInfoLine(
+    li,
+    `reset · used ${entry.iterations_used ?? 0} · ${r} reset${r === 1 ? "" : "s"} remaining`,
+  );
+  return li;
+};
+
+const renderTurnBudgetExhausted = (entry) => {
+  const li = makeEntryCard(
+    entry,
+    "turn-budget-exhausted",
+    "turn budget exhausted",
+  );
+  appendInfoLine(
+    li,
+    `total iterations: ${entry.total_iterations ?? 0} · ${entry.resets_used ?? 0} reset(s) used`,
+  );
+  return li;
+};
+
+const renderCellAborted = (entry) => {
+  const li = makeEntryCard(entry, "cell-aborted", "cell aborted");
+  const parts = [];
+  if (entry.cell_id) parts.push(entry.cell_id);
+  if (entry.reason) parts.push(entry.reason);
+  appendInfoLine(li, parts.join(" — "));
+  return li;
+};
+
+// Catch-all for legacy / unknown entry kinds. Avoids the old raw-JSON
+// dump: render a header plus a collapsed <details> with the payload,
+// so visitors get the entry kind at a glance and the full payload on
+// click.
+const renderGeneric = (entry) => {
+  const li = makeEntryCard(entry, "generic", entry.type);
+  const details = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.className = "muted";
+  summary.textContent = "show payload";
+  details.appendChild(summary);
+  const pre = document.createElement("pre");
   const { id: _i, ts: _t, type: _ty, ...rest } = entry;
-  body.textContent = JSON.stringify(rest, null, 2);
-  li.appendChild(body);
+  pre.textContent = JSON.stringify(rest, null, 2);
+  details.appendChild(pre);
+  li.appendChild(details);
   return li;
 };
 
@@ -1362,6 +1507,54 @@ const renderEntry = (rawEntry) => {
     case "backlog_added":
     case "backlog_dropped": {
       entriesEl.appendChild(renderPlanEntry(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "backlog_read": {
+      entriesEl.appendChild(renderBacklogRead(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "git_commit": {
+      entriesEl.appendChild(renderGitCommit(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "git_commit_failed": {
+      entriesEl.appendChild(renderGitCommitFailed(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "skill_loaded": {
+      entriesEl.appendChild(renderSkillLoaded(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "agent_reasoning": {
+      entriesEl.appendChild(renderAgentReasoning(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "turn_budget_reset": {
+      entriesEl.appendChild(renderTurnBudgetReset(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "turn_budget_exhausted": {
+      entriesEl.appendChild(renderTurnBudgetExhausted(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "cell_aborted": {
+      entriesEl.appendChild(renderCellAborted(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

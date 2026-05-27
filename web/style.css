@@ -733,3 +733,50 @@ body.drawer-open #drawer:not([hidden]) { display: flex; }
 .backlog-dropped .backlog-meta {
   text-decoration: none;
 }
+
+/* --- summary-style entries (git, skill, reasoning, budget, …) -------- */
+
+.entry.git-commit .type,
+.entry.skill-loaded .type,
+.entry.backlog-read .type,
+.entry.turn-budget .type {
+  color: var(--accent);
+}
+.entry.git-commit .git-sha {
+  font-weight: 600;
+  margin-right: 4px;
+}
+.entry.git-commit details,
+.entry.git-commit-failed details,
+.entry.agent-reasoning details,
+.entry.generic details {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.entry.git-commit details > summary,
+.entry.git-commit-failed details > summary,
+.entry.agent-reasoning details > summary,
+.entry.generic details > summary {
+  cursor: pointer;
+}
+.entry.git-commit .git-files {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  color: var(--muted);
+}
+.entry.git-commit-failed,
+.entry.turn-budget-exhausted {
+  border-color: var(--err);
+}
+.entry.git-commit-failed .type,
+.entry.turn-budget-exhausted .type {
+  color: var(--err);
+}
+.entry.agent-reasoning .type {
+  color: var(--muted);
+  font-style: italic;
+}
+.entry.agent-reasoning pre {
+  color: var(--muted);
+  font-style: italic;
+}
