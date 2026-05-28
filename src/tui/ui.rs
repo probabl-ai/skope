@@ -429,7 +429,7 @@ fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
 
     // Streaming agent placeholder (replaced on `agent_text` arrival).
     if let Some(text) = &app.streaming_agent {
-        blocks.push(vec![render::streaming_line(text)]);
+        blocks.push(render::streaming_lines(text));
     }
 
     assemble_blocks(blocks, cols)
@@ -473,41 +473,94 @@ fn gutter(block: Vec<Line>) -> Vec<Line> {
     out
 }
 
-/// Soft-wrap a single logical line at `cols`. The wrap point is
-/// character-aware but doesn't try to break on word boundaries — for a
-/// status line / code transcript this is fine and matches what most
-/// terminal apps do.
+/// Soft-wrap a single logical line at `cols`, breaking on word boundaries
+/// where possible. Whitespace runs are the break candidates; a word longer
+/// than `cols` falls back to hard char-break so we never loop forever on a
+/// giant URL or token. Span style/bold are preserved on each emitted chunk.
 fn wrap(line: Line, cols: usize) -> Vec<Line> {
-    let width = line.width();
-    if width <= cols {
+    if cols == 0 {
+        return vec![line];
+    }
+    if line.width() <= cols {
         return vec![line];
     }
     let mut out: Vec<Line> = Vec::new();
     let mut cur = Line::default();
     let mut cur_w = 0usize;
+
     for span in line.spans {
         let style = span.style;
         let bold = span.bold;
-        let mut chars = span.text.chars().peekable();
-        while chars.peek().is_some() {
-            let room = cols - cur_w;
-            let chunk: String = chars.by_ref().take(room).collect();
-            cur_w += chunk.chars().count();
-            if !chunk.is_empty() {
-                cur.spans.push(Span {
-                    style,
-                    bold,
-                    text: chunk,
-                });
+        let chars: Vec<char> = span.text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let start = i;
+            let is_space = chars[i].is_whitespace();
+            while i < chars.len() && chars[i].is_whitespace() == is_space {
+                i += 1;
             }
-            if cur_w >= cols {
+            let tok_w = i - start;
+            let tok: String = chars[start..i].iter().collect();
+
+            if is_space {
+                if cur_w == 0 {
+                    // Skip leading whitespace on a fresh line.
+                    continue;
+                }
+                if cur_w + tok_w <= cols {
+                    cur.spans.push(Span {
+                        style,
+                        bold,
+                        text: tok,
+                    });
+                    cur_w += tok_w;
+                } else {
+                    // Wrap at this space; drop it.
+                    out.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                continue;
+            }
+
+            if tok_w > cols {
+                // Oversized word: hard-break across rows.
+                let mut j = 0;
+                while j < tok_w {
+                    if cur_w == cols {
+                        out.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    let room = cols - cur_w;
+                    let take = room.min(tok_w - j);
+                    let chunk: String = chars[start + j..start + j + take].iter().collect();
+                    cur.spans.push(Span {
+                        style,
+                        bold,
+                        text: chunk,
+                    });
+                    cur_w += take;
+                    j += take;
+                }
+                continue;
+            }
+
+            if cur_w + tok_w > cols {
                 out.push(std::mem::take(&mut cur));
                 cur_w = 0;
             }
+            cur.spans.push(Span {
+                style,
+                bold,
+                text: tok,
+            });
+            cur_w += tok_w;
         }
     }
     if !cur.spans.is_empty() {
         out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(Line::default());
     }
     out
 }
@@ -533,6 +586,39 @@ mod tests {
         for w in &wrapped {
             assert!(w.width() <= 40);
         }
+    }
+
+    #[test]
+    fn wrap_breaks_on_word_boundaries() {
+        // "foo bar baz" at width 5 should wrap at spaces, not mid-word.
+        let wrapped = wrap(line("foo bar baz"), 5);
+        let texts: Vec<String> = wrapped.iter().map(|l| l.plain_text()).collect();
+        for t in &texts {
+            assert!(t.chars().count() <= 5, "line too wide: {t:?}");
+            assert!(!t.starts_with(' '), "leading space: {t:?}");
+        }
+        // No word should be split.
+        let joined = texts.join(" ");
+        assert!(joined.contains("foo"));
+        assert!(joined.contains("bar"));
+        assert!(joined.contains("baz"));
+        assert!(!texts.iter().any(|t| t.contains("fo") && !t.contains("foo")));
+    }
+
+    #[test]
+    fn wrap_oversize_token_hard_breaks() {
+        // A single token longer than the column width must still split.
+        let wrapped = wrap(line("verylongword"), 4);
+        assert!(wrapped.len() >= 3);
+        for w in &wrapped {
+            assert!(w.width() <= 4);
+        }
+        let joined: String = wrapped
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(joined, "verylongword");
     }
 
     #[test]
