@@ -210,8 +210,10 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         match std::env::var("ANTHROPIC_API_KEY") {
             Ok(key) if !key.is_empty() => {
                 info!(model = %args.model, "agent provider configured; validating key");
-                let p: Arc<dyn Provider> =
-                    Arc::new(AnthropicProvider::new(key, args.model.clone()));
+                let p: Arc<dyn Provider> = Arc::new(
+                    AnthropicProvider::new(key, args.model.clone())
+                        .context("build Anthropic provider")?,
+                );
                 (Some(p), true)
             }
             _ => {

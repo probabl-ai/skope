@@ -3,7 +3,7 @@
 //! Calls `POST /v1/messages` with `stream=true` and translates the SSE
 //! stream into `ProviderEvent`s.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -31,16 +31,17 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
-    pub fn new(api_key: String, model: String) -> Self {
-        Self {
-            client: Client::builder()
-                .timeout(std::time::Duration::from_secs(300))
-                .build()
-                .expect("build reqwest client"),
+    pub fn new(api_key: String, model: String) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .context("build reqwest client")?;
+        Ok(Self {
+            client,
             api_key,
             model,
             max_tokens: DEFAULT_MAX_TOKENS,
-        }
+        })
     }
 }
 

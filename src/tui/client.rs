@@ -6,7 +6,7 @@
 //! async `Pin<Box<dyn AsyncRead + AsyncWrite>>` so the rest of the TUI
 //! is transport-agnostic.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -51,11 +51,11 @@ impl ConnectTarget {
                 };
                 Ok(Self::Uds(sock))
             }
-            _ => Ok(Self::Tcp(
-                "127.0.0.1:8765"
-                    .parse()
-                    .expect("default daemon addr parses"),
-            )),
+            // Default daemon bind (127.0.0.1:8765) as a const, no parse.
+            _ => Ok(Self::Tcp(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(127, 0, 0, 1),
+                8765,
+            )))),
         }
     }
 }

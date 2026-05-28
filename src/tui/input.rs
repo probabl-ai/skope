@@ -84,11 +84,23 @@ pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
     if let Some(overlay) = app.plan_overlay.as_ref() {
         let req = overlay.request_id.clone();
         match key.code {
-            Char('a') if req.is_some() => return Action::ApprovePlan(req.unwrap()),
-            Char('d') if req.is_some() => return Action::DenyPlan(req.unwrap()),
-            Char('e') if req.is_some() => {
-                let md = overlay.markdown.clone();
-                return Action::EditPlan(req.unwrap(), md);
+            Char('a') => {
+                return match req {
+                    Some(id) => Action::ApprovePlan(id),
+                    None => Action::None,
+                };
+            }
+            Char('d') => {
+                return match req {
+                    Some(id) => Action::DenyPlan(id),
+                    None => Action::None,
+                };
+            }
+            Char('e') => {
+                return match req {
+                    Some(id) => Action::EditPlan(id, overlay.markdown.clone()),
+                    None => Action::None,
+                };
             }
             PageUp | Up => {
                 if let Some(o) = app.plan_overlay.as_mut() {

@@ -176,7 +176,10 @@ impl Composer {
             return;
         }
         let prev = self.cursor - 1;
-        let (start, ch) = self.buffer.char_indices().nth(prev).unwrap();
+        let Some((start, ch)) = self.buffer.char_indices().nth(prev) else {
+            // cursor desynced from buffer; nothing safe to remove.
+            return;
+        };
         let end = start + ch.len_utf8();
         self.buffer.replace_range(start..end, "");
         self.cursor = prev;

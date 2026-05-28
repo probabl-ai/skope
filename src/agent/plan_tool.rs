@@ -417,8 +417,8 @@ async fn run_update(
         ));
     }
 
-    let (from_status, prev_step) = match plan.step(&step_id) {
-        Some(s) => (s.status, s.clone()),
+    let from_status = match plan.step(&step_id) {
+        Some(s) => s.status,
         None => {
             return Ok(ToolOutcome::err(
                 ToolError::UnknownStep {
@@ -435,7 +435,14 @@ async fn run_update(
     // still abort the transition below — in that case the on-disk plan
     // remains unchanged.
     {
-        let step = plan.step_mut(&step_id).unwrap();
+        let Some(step) = plan.step_mut(&step_id) else {
+            return Ok(ToolOutcome::err(
+                ToolError::UnknownStep {
+                    step_id: step_id.clone(),
+                },
+                doom,
+            ));
+        };
         step.status = new_status;
         if let Some(r) = &result {
             step.result = r.clone();
@@ -474,23 +481,31 @@ async fn run_update(
             }
         }
         if let Some(sc) = sync_commit.as_ref() {
-            let step = plan.step_mut(&step_id).unwrap();
-            step.sync_commit_sha = sc.short_sha.clone();
+            if let Some(step) = plan.step_mut(&step_id) {
+                step.sync_commit_sha = sc.short_sha.clone();
+            }
         }
     } else if leaving_to_done {
-        let step_snapshot = plan.step(&step_id).unwrap().clone();
+        let Some(step_snapshot) = plan.step(&step_id).cloned() else {
+            return Ok(ToolOutcome::err(
+                ToolError::UnknownStep {
+                    step_id: step_id.clone(),
+                },
+                doom,
+            ));
+        };
         match run_step_commit(state, &git, &step_id, &step_snapshot).await {
             StepCommitOutcome::Ok(outcome) => {
                 if let Some(c) = outcome.as_ref() {
-                    let step = plan.step_mut(&step_id).unwrap();
-                    step.commit_sha = c.short_sha.clone();
+                    if let Some(step) = plan.step_mut(&step_id) {
+                        step.commit_sha = c.short_sha.clone();
+                    }
                 }
                 step_commit = outcome;
             }
             StepCommitOutcome::HooksFailed { details } => {
                 // Abandon the transition: do not persist the new
                 // status. Surface the failure to the agent.
-                let _ = prev_step; // unused but documents intent
                 let _ = state
                     .append(EntryKind::GitCommitFailed {
                         kind: GitCommitKind::Step,

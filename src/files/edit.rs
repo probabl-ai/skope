@@ -78,16 +78,15 @@ pub fn execute(
     let bytes_before = original.len() as u64;
 
     // SimpleReplacer: exact-string, must be unique.
-    let first = original.find(old_string);
-    let Some(start) = first else {
+    let Some(start) = original.find(old_string) else {
         return Err(anyhow!(
             "old_string not found in {rel}. The match must be exact (whitespace, indentation, line endings included)."
         ));
     };
-    let last = original
-        .rfind(old_string)
-        .expect("first found, rfind must too");
-    if start != last {
+    // Uniqueness: a second occurrence anywhere after the first means the
+    // match is ambiguous.
+    let next = start + old_string.len();
+    if original[next..].contains(old_string) {
         return Err(anyhow!(
             "old_string is not unique in {rel}; it appears multiple times. Provide more surrounding context to disambiguate."
         ));
