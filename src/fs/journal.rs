@@ -594,6 +594,10 @@ impl JournalWriter {
     }
 
     /// Append a single entry. Serialization errors abort without writing.
+    ///
+    /// The write is flushed to disk with `sync_data` before returning so the
+    /// append-only journal — the session's source of truth — does not lose
+    /// its most recent entries on a crash.
     pub fn append(&self, entry: &Entry) -> Result<()> {
         let line = serde_json::to_string(entry).context("serialize entry")?;
         let mut file = OpenOptions::new()
@@ -603,6 +607,8 @@ impl JournalWriter {
             .with_context(|| format!("open journal for append {}", self.path.display()))?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
+        file.sync_data()
+            .with_context(|| format!("sync journal {}", self.path.display()))?;
         Ok(())
     }
 }

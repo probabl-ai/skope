@@ -270,7 +270,10 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                                 app.composer.mode = Mode::Ask;
                             }
                             Action::CancelRunning => {
-                                let _ = send(&mut conn, &Op::AgentCancel).await;
+                                if send(&mut conn, &Op::AgentCancel).await.is_err() {
+                                    app.snapshot.footer_note =
+                                        Some("failed to send cancel (daemon unreachable?)".into());
+                                }
                                 // Best-effort: cancel any running cells.
                                 for cid in app.running_cells.clone() {
                                     let _ = send(
@@ -292,34 +295,51 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                                 let _ = send(&mut conn, &Op::SetAutonomy { level }).await;
                             }
                             Action::ApprovePermission(id, decision) => {
-                                let _ = send(
+                                if send(
                                     &mut conn,
                                     &Op::ApprovePermission {
                                         request_id: id,
                                         decision,
                                     },
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                                {
+                                    app.snapshot.footer_note =
+                                        Some("failed to send decision (daemon unreachable?)".into());
+                                }
                             }
                             Action::ApprovePlan(id) => {
-                                let _ = send(
+                                if send(
                                     &mut conn,
                                     &Op::ApprovePlan {
                                         request_id: id,
                                         action: PlanApprovalAction::Approve,
                                     },
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                                {
+                                    app.snapshot.footer_note = Some(
+                                        "failed to send plan approval (daemon unreachable?)".into(),
+                                    );
+                                }
                             }
                             Action::DenyPlan(id) => {
-                                let _ = send(
+                                if send(
                                     &mut conn,
                                     &Op::ApprovePlan {
                                         request_id: id,
                                         action: PlanApprovalAction::Deny,
                                     },
                                 )
-                                .await;
+                                .await
+                                .is_err()
+                                {
+                                    app.snapshot.footer_note = Some(
+                                        "failed to send plan denial (daemon unreachable?)".into(),
+                                    );
+                                }
                             }
                             Action::EditPlan(id, seed) => {
                                 // Defer: opening $EDITOR must happen outside
