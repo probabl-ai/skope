@@ -1,5 +1,14 @@
-//! Provider abstraction. Today only Anthropic; the trait keeps the rest of
-//! the agent decoupled so other providers (OpenAI, local) can plug in.
+//! Provider abstraction. The trait and the provider-neutral currency
+//! (`Message`, `ToolSpec`, `ProviderEvent`) live here; each concrete
+//! provider is a submodule that translates to/from its own wire shape.
+//! Shared HTTP-error classification (`http`) and SSE framing (`sse`) keep
+//! new providers thin.
+
+pub mod anthropic;
+pub mod http;
+pub mod sse;
+
+pub use anthropic::AnthropicProvider;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

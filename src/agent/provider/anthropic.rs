@@ -11,9 +11,9 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use crate::agent::provider::{
-    Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec,
-};
+use super::http::{classify_http_status, classify_send_error, classify_validate_status};
+use super::sse::{find_sse_terminator, sse_data, sse_term_len};
+use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
 
 const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
@@ -371,43 +371,6 @@ async fn handle_sse_data(
     }
 }
 
-fn find_sse_terminator(buf: &[u8]) -> Option<usize> {
-    // SSE blocks end with "\n\n" or "\r\n\r\n".
-    if let Some(p) = buf.windows(2).position(|w| w == b"\n\n") {
-        return Some(p);
-    }
-    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-        return Some(p);
-    }
-    None
-}
-
-fn sse_term_len(buf: &[u8]) -> usize {
-    if buf.starts_with(b"\r\n\r\n") {
-        4
-    } else if buf.starts_with(b"\n\n") {
-        2
-    } else {
-        // Caller already trimmed up to the block boundary; this is a defensive default.
-        2
-    }
-}
-
-fn sse_data(block: &str) -> Option<String> {
-    let mut data = String::new();
-    for line in block.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            data.push_str(rest.trim_start());
-            data.push('\n');
-        }
-    }
-    if data.is_empty() {
-        None
-    } else {
-        Some(data.trim_end_matches('\n').to_string())
-    }
-}
-
 fn to_wire_message(m: Message) -> WireMessage {
     let role = match m.role {
         Role::User => "user",
@@ -433,82 +396,3 @@ fn to_wire_message(m: Message) -> WireMessage {
     WireMessage { role, content }
 }
 
-fn classify_send_error(e: &reqwest::Error) -> ProviderError {
-    if e.is_timeout() || e.is_connect() {
-        ProviderError::Transient(format!("{e}"))
-    } else {
-        ProviderError::Permanent(format!("{e}"))
-    }
-}
-
-/// Truncate to at most `max` bytes on a UTF-8 char boundary so error
-/// bodies (which may contain non-ASCII) never panic when sliced.
-fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-fn classify_http_status(status: reqwest::StatusCode, body: &str) -> ProviderError {
-    let truncated = truncate_on_char_boundary(body, 512);
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        ProviderError::Transient(format!("HTTP {status}: {truncated}"))
-    } else {
-        ProviderError::Permanent(format!("HTTP {status}: {truncated}"))
-    }
-}
-
-/// Classify the response to the startup validation probe. Same shape
-/// as `classify_http_status` but with a friendlier prefix when the
-/// failure looks like a bad key or bad model id, so the log line tells
-/// the user what to fix.
-fn classify_validate_status(status: reqwest::StatusCode, body: &str) -> ProviderError {
-    let truncated = truncate_on_char_boundary(body, 512);
-    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return ProviderError::Transient(format!("HTTP {status}: {truncated}"));
-    }
-    let hint = if status == reqwest::StatusCode::UNAUTHORIZED
-        || status == reqwest::StatusCode::FORBIDDEN
-    {
-        "invalid or unauthorized API key"
-    } else if status == reqwest::StatusCode::NOT_FOUND
-        || (status == reqwest::StatusCode::BAD_REQUEST && truncated.contains("model"))
-    {
-        "unknown or unsupported model id"
-    } else {
-        "validation failed"
-    };
-    ProviderError::Permanent(format!("{hint} (HTTP {status}): {truncated}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn truncate_handles_multibyte_at_boundary() {
-        // "é" is 2 bytes; a string of them straddles any even/odd cut.
-        let s = "é".repeat(400); // 800 bytes
-        let out = truncate_on_char_boundary(&s, 513);
-        assert!(out.len() <= 513);
-        // Must be valid UTF-8 (would panic on a raw byte slice).
-        assert!(s.starts_with(out));
-    }
-
-    #[test]
-    fn truncate_shorter_than_max_is_identity() {
-        assert_eq!(truncate_on_char_boundary("hi", 512), "hi");
-    }
-
-    #[test]
-    fn classify_http_status_does_not_panic_on_unicode_body() {
-        let body = "错误".repeat(500);
-        let _ = classify_http_status(reqwest::StatusCode::BAD_REQUEST, &body);
-        let _ = classify_validate_status(reqwest::StatusCode::BAD_REQUEST, &body);
-    }
-}
