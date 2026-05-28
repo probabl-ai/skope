@@ -81,14 +81,14 @@ impl WorkspacePaths {
 
     /// Root of all skope internal state. Hidden so it doesn't clutter
     /// the user's project; ignored via a single `.gitignore` line.
-    /// Everything below — notebooks, daemon state, per-session
+    /// Everything below — sessions, daemon state, per-session
     /// snapshots — composes on top of this.
     pub fn skope_dir(&self) -> PathBuf {
         self.root.join(".skope")
     }
 
-    pub fn notebooks_dir(&self) -> PathBuf {
-        self.skope_dir().join("notebooks")
+    pub fn sessions_dir(&self) -> PathBuf {
+        self.skope_dir().join("sessions")
     }
 
     pub fn daemon_dir(&self) -> PathBuf {
@@ -96,7 +96,7 @@ impl WorkspacePaths {
     }
 
     pub fn session_dir(&self, id: &SessionId) -> PathBuf {
-        self.notebooks_dir().join(id.as_str())
+        self.sessions_dir().join(id.as_str())
     }
 
     pub fn notebook_file(&self, id: &SessionId) -> PathBuf {
@@ -152,17 +152,14 @@ mod tests {
         let ws = WorkspacePaths::new("/tmp/ws");
         let id = SessionId::parse("2026-05-24-143012-bright-fox").unwrap();
         assert_eq!(ws.skope_dir(), PathBuf::from("/tmp/ws/.skope"));
-        assert_eq!(
-            ws.notebooks_dir(),
-            PathBuf::from("/tmp/ws/.skope/notebooks")
-        );
+        assert_eq!(ws.sessions_dir(), PathBuf::from("/tmp/ws/.skope/sessions"));
         assert_eq!(
             ws.session_dir(&id),
-            PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox")
+            PathBuf::from("/tmp/ws/.skope/sessions/2026-05-24-143012-bright-fox")
         );
         assert_eq!(
             ws.notebook_file(&id),
-            PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl")
+            PathBuf::from("/tmp/ws/.skope/sessions/2026-05-24-143012-bright-fox/notebook.jsonl")
         );
         assert_eq!(ws.daemon_dir(), PathBuf::from("/tmp/ws/.skope/daemon"));
         // backlog.md remains at the workspace root — it ships in git

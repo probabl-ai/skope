@@ -37,7 +37,7 @@ struct DaemonArgs {
     workspace: Option<PathBuf>,
 
     /// Reuse an existing session by id (must already exist under
-    /// `.skope/notebooks/<id>/`). Defaults to a fresh session.
+    /// `.skope/sessions/<id>/`). Defaults to a fresh session.
     #[arg(long)]
     session: Option<String>,
 

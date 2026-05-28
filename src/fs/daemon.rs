@@ -1,8 +1,8 @@
 //! Workspace daemon state: directory bootstrap and the daemon lock file.
 //!
 //! On bootstrap we ensure the skope state layout exists under
-//! `.skope/`: `notebooks/` and `daemon/`. Per-step snapshots live
-//! under `.skope/notebooks/<session>/snapshots/`. The lock file at
+//! `.skope/`: `sessions/` and `daemon/`. Per-step snapshots live
+//! under `.skope/sessions/<session>/snapshots/`. The lock file at
 //! `.skope/daemon/lock` records the running daemon's pid, socket
 //! path, session id, and start time so other clients can discover it.
 
@@ -16,7 +16,7 @@ use crate::fs::session::WorkspacePaths;
 
 /// Ensure every expected workspace directory exists. Idempotent.
 pub fn bootstrap(paths: &WorkspacePaths) -> Result<()> {
-    for dir in [paths.skope_dir(), paths.notebooks_dir(), paths.daemon_dir()] {
+    for dir in [paths.skope_dir(), paths.sessions_dir(), paths.daemon_dir()] {
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     }
     Ok(())
@@ -139,7 +139,7 @@ mod tests {
         let ws = tmp_workspace();
         bootstrap(&ws).unwrap();
         assert!(ws.skope_dir().is_dir());
-        assert!(ws.notebooks_dir().is_dir());
+        assert!(ws.sessions_dir().is_dir());
         assert!(ws.daemon_dir().is_dir());
     }
 
@@ -147,11 +147,11 @@ mod tests {
     fn bootstrap_is_idempotent() {
         let ws = tmp_workspace();
         bootstrap(&ws).unwrap();
-        std::fs::write(ws.notebooks_dir().join("keep"), "v").unwrap();
+        std::fs::write(ws.sessions_dir().join("keep"), "v").unwrap();
         // Second run must not blow away existing contents.
         bootstrap(&ws).unwrap();
         assert_eq!(
-            std::fs::read_to_string(ws.notebooks_dir().join("keep")).unwrap(),
+            std::fs::read_to_string(ws.sessions_dir().join("keep")).unwrap(),
             "v"
         );
     }

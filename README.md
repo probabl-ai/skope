@@ -54,7 +54,7 @@ The model can force a prompt at any level by setting
 | `file_move` | Move/rename a file; both ends must be in the allow-list. |
 
 Every write tool snapshots the prior state under
-`.skope/notebooks/<session-id>/snapshots/<step_id>/` for future revert support.
+`.skope/sessions/<session-id>/snapshots/<step_id>/` for future revert support.
 
 ## Layout
 

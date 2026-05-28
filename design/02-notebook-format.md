@@ -3,14 +3,14 @@
 The notebook **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, under skope's hidden state dir.
 
 ```
-.skope/notebooks/<session-id>/notebook.jsonl
+.skope/sessions/<session-id>/notebook.jsonl
 ```
 
 No database. Reading top to bottom reconstructs everything.
 
 ## Sessions
 
-A skope workspace can contain many sessions. Each lives in its own folder under `.skope/notebooks/`. The folder name is the session id; the canonical id format is:
+A skope workspace can contain many sessions. Each lives in its own folder under `.skope/sessions/`. The folder name is the session id; the canonical id format is:
 
 ```
 YYYY-MM-DD-HHMMSS-<slug>
@@ -142,15 +142,14 @@ Skope owns one hidden directory at the workspace root, `.skope/`. The user's pro
 ├── backlog.md             # workspace-scoped scratch; commit if you want
 ├── skills/                # workspace-local SKILL.md files (optional)
 └── .skope/                # skope internals — git-ignored
-    ├── notebooks/
+    ├── sessions/
     │   ├── 2026-05-24-143012-bright-fox/
     │   │   ├── notebook.jsonl
     │   │   ├── plan.md
     │   │   └── snapshots/<step_id>/   # per-step file snapshots
     │   └── 2026-05-24-160155-quiet-river/
     │       └── notebook.jsonl
-    ├── values/            # handle-backed payloads, shared across sessions
-    └── state/
+    └── daemon/
         ├── permissions.json   # persisted permission rules
         ├── config.toml        # workspace config
         ├── lock               # daemon pid + socket path
@@ -170,4 +169,4 @@ If a user wants to commit a session's notebook to share it, they can copy the re
 1. Rich format (versioned, schema'd) vs. naive JSONL — defer. v0 is naive JSONL; if the schema needs versioning we add a `v:` field on every entry.
 2. Notebook size growth — defer. JSONL is cheap. Real format design comes when we feel pain.
 3. Branching/forking the notebook — explicitly deferred (see core-ideas.md).
-4. Sharing `values/` across sessions vs. scoping per-session — current lean: shared, since handles are content-addressable. Revisit when first collision matters.
+4. Handle-backed large payloads (`values/<handle>`) — deferred until a real writer lands. Sharing-across-sessions question revisits when the first writer appears.

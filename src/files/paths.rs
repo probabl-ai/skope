@@ -125,7 +125,7 @@ pub fn is_blocked_read(rel: &str) -> bool {
 
 /// Check the v0 hardcoded writable allow-list. Workspace-relative paths.
 ///
-/// The session-scratch entry (`notebooks/<session>/`) was removed when
+/// The session-scratch entry (`sessions/<session>/`) was removed when
 /// skope's internal state moved under `.skope/`: that path no longer
 /// exists at the workspace root, and the agent has no business writing
 /// inside its own state dir. `experiments/` is the scratch home.
@@ -197,7 +197,7 @@ mod tests {
         assert!(is_blocked_read(".git/HEAD"));
         assert!(is_blocked_read(".skope/daemon/lock"));
         assert!(is_blocked_read(
-            ".skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl"
+            ".skope/sessions/2026-05-24-143012-bright-fox/notebook.jsonl"
         ));
         assert!(is_blocked_read("node_modules/x/index.js"));
         assert!(is_blocked_read("target/debug/foo"));
@@ -216,14 +216,14 @@ mod tests {
         assert!(is_writable_path(".gitignore", &session));
         assert!(!is_writable_path("data/secret.csv", &session));
         assert!(!is_writable_path("foo.txt", &session));
-        // The old notebooks/<session>/ scratch allowance is gone:
+        // The old sessions/<session>/ scratch allowance is gone:
         // skope state lives under .skope/ and is off-limits to writes.
         assert!(!is_writable_path(
-            "notebooks/2026-05-24-143012-bright-fox/scratch.py",
+            "sessions/2026-05-24-143012-bright-fox/scratch.py",
             &session
         ));
         assert!(!is_writable_path(
-            ".skope/notebooks/2026-05-24-143012-bright-fox/scratch.py",
+            ".skope/sessions/2026-05-24-143012-bright-fox/scratch.py",
             &session
         ));
     }

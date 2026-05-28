@@ -14,7 +14,7 @@ A thin VS Code extension. Skope's daemon does the heavy lifting; the extension i
 
 - No custom language server. VS Code's existing Python extension (Pylance/Pyright) handles hover, completion, type-checking. Skope just makes sure VS Code points at the same venv the kernel runs in.
 - No custom protocol. The webview opens a WebSocket via the path in `daemon/lock`, same as a browser.
-- No file-format translation. Files are files; cells are stored in `.skope/notebooks/<session-id>/notebook.jsonl`; user-edited `.py` files are visible in VS Code's normal explorer.
+- No file-format translation. Files are files; cells are stored in `.skope/sessions/<session-id>/notebook.jsonl`; user-edited `.py` files are visible in VS Code's normal explorer.
 
 ## Workspace-shared substrate
 

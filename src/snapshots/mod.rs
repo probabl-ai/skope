@@ -3,7 +3,7 @@
 //! Layout:
 //!
 //! ```text
-//! .skope/notebooks/<session-id>/snapshots/<step_id>/
+//! .skope/sessions/<session-id>/snapshots/<step_id>/
 //!   .manifest.json     <- { path, kind, ts, entry_id? }
 //!   <relative_path>    <- pre-state bytes (omitted when kind = "create",
 //!                         since there was no pre-state)

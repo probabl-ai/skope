@@ -1,6 +1,6 @@
 //! Per-session plan.
 //!
-//! On-disk source of truth is `.skope/notebooks/<session-id>/plan.md`. The agent
+//! On-disk source of truth is `.skope/sessions/<session-id>/plan.md`. The agent
 //! drafts it via the `plan` tool, the user approves it at L2 (auto at L3),
 //! and the agent works against it for the rest of the session.
 //!
