@@ -219,7 +219,8 @@ fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Compute the `PYTHONPATH` to pass to the kernel.
+/// Compute the `PYTHONPATH` to pass to the kernel (or to a standalone
+/// script subprocess — see `src/scripts/process.rs`).
 ///
 /// Returns `Some` whenever a workspace root is supplied; the returned
 /// value is `<workspace_root>/src` followed by the host's existing
@@ -229,7 +230,7 @@ fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
 /// invalidates the import cache between cells so a `src/` directory
 /// created mid-session becomes importable without restarting the
 /// kernel. Returns `None` only when `workspace_root` is `None`.
-fn build_pythonpath(workspace_root: Option<&Path>) -> Option<OsString> {
+pub(crate) fn build_pythonpath(workspace_root: Option<&Path>) -> Option<OsString> {
     let root = workspace_root?;
     let src = root.join("src");
     let existing = std::env::var_os("PYTHONPATH");

@@ -13,5 +13,6 @@ pub mod git;
 pub mod kernel;
 pub mod permissions;
 pub mod plans;
+pub mod scripts;
 pub mod snapshots;
 pub mod transport;
