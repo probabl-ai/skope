@@ -70,11 +70,11 @@ impl Gate {
     }
 
     pub fn autonomy(&self) -> Autonomy {
-        *self.autonomy.read().expect("autonomy lock poisoned")
+        *self.autonomy.read().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn set_autonomy(&self, level: Autonomy) {
-        *self.autonomy.write().expect("autonomy lock poisoned") = level;
+        *self.autonomy.write().unwrap_or_else(|p| p.into_inner()) = level;
     }
 
     /// Pure decision. Side effects (prompting, persistence) happen elsewhere.

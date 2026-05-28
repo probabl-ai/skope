@@ -63,7 +63,7 @@ impl BacklogStore {
 
     /// Read from disk (or return empty if the file does not exist).
     pub fn load(&self) -> Result<(Backlog, Vec<BacklogWarning>), BacklogStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (backlog, warnings, mtime) = match fs::read_to_string(&self.path) {
             Ok(s) => {
                 let ParseResult { backlog, warnings } = parse(&s);
@@ -88,7 +88,7 @@ impl BacklogStore {
     /// Current cached backlog + warnings. Loads from disk on first access.
     pub fn current(&self) -> Result<(Backlog, Vec<BacklogWarning>), BacklogStoreError> {
         {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(l) = state.loaded.as_ref() {
                 return Ok((l.backlog.clone(), l.warnings.clone()));
             }
@@ -99,7 +99,7 @@ impl BacklogStore {
     /// Atomic write. Errors with `Stale` if the file's mtime advanced
     /// past what we last observed.
     pub fn save(&self, backlog: &Backlog) -> Result<(), BacklogStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let observed_mtime = state.loaded.as_ref().and_then(|l| l.mtime);
         let on_disk_mtime = fs::metadata(&self.path)
             .ok()
@@ -140,7 +140,7 @@ impl BacklogStore {
     }
 
     pub fn invalidate(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.loaded = None;
     }
 }

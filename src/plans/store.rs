@@ -70,7 +70,7 @@ impl PlanStore {
     /// Read the plan from disk (or return an empty one if the file does
     /// not exist). Caches the result.
     pub fn load(&self) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (plan, warnings, mtime) = match fs::read_to_string(&self.path) {
             Ok(s) => {
                 let ParseResult { plan, warnings } = parse(&s);
@@ -95,7 +95,7 @@ impl PlanStore {
     /// Current cached plan + warnings. Loads from disk on first access.
     pub fn current(&self) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
         {
-            let state = self.state.lock().unwrap();
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(l) = state.loaded.as_ref() {
                 return Ok((l.plan.clone(), l.warnings.clone()));
             }
@@ -107,7 +107,7 @@ impl PlanStore {
     /// mtime advanced past what we last observed (someone — probably a
     /// human editor — saved their own changes since we read).
     pub fn save(&self, plan: &Plan) -> Result<(), PlanStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let observed_mtime = state.loaded.as_ref().and_then(|l| l.mtime);
         let on_disk_mtime = fs::metadata(&self.path)
             .ok()
@@ -155,7 +155,7 @@ impl PlanStore {
         &self,
         markdown: &str,
     ) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -187,7 +187,7 @@ impl PlanStore {
     /// Forget the cached plan; the next `current()` reloads from disk.
     /// Used after the agent observes an externally-edited file.
     pub fn invalidate(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.loaded = None;
     }
 }

@@ -28,20 +28,20 @@ impl ReadCache {
     }
 
     pub fn record(&self, path: PathBuf, record: ReadRecord) {
-        let mut inner = self.inner.lock().expect("read cache poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.insert(path, record);
     }
 
     /// Has this path been read in the current session?
     pub fn was_read(&self, path: &Path) -> bool {
-        let inner = self.inner.lock().expect("read cache poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.contains_key(path)
     }
 
     /// True if the cached record exists AND its mtime matches the on-disk
     /// mtime within 1 second tolerance (the resolution of HFS+ on macOS).
     pub fn is_fresh(&self, path: &Path) -> bool {
-        let inner = self.inner.lock().expect("read cache poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(rec) = inner.get(path) else {
             return false;
         };
@@ -55,18 +55,21 @@ impl ReadCache {
     }
 
     pub fn forget(&self, path: &Path) {
-        let mut inner = self.inner.lock().expect("read cache poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.remove(path);
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.inner.lock().expect("read cache poisoned").len()
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.inner.lock().expect("read cache poisoned").is_empty()
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 }
 

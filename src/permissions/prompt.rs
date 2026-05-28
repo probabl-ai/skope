@@ -41,7 +41,7 @@ impl Prompter {
         let request_id = Ulid::new().to_string();
         let (tx, rx) = oneshot::channel();
         {
-            let mut pending = self.pending.lock().expect("prompter mutex poisoned");
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending.insert(request_id.clone(), tx);
         }
         PendingApproval {
@@ -55,7 +55,7 @@ impl Prompter {
     /// never existed. First call wins; subsequent calls are no-ops.
     pub fn resolve(&self, request_id: &str, decision: Decision) -> bool {
         let sender = {
-            let mut pending = self.pending.lock().expect("prompter mutex poisoned");
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             pending.remove(request_id)
         };
         match sender {
@@ -67,13 +67,13 @@ impl Prompter {
     /// Drop any waiters still pending (e.g. on session shutdown or agent
     /// cancellation). They will observe `Err(_)` on the receiver.
     pub fn cancel_all(&self) {
-        let mut pending = self.pending.lock().expect("prompter mutex poisoned");
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         pending.clear();
     }
 
     #[cfg(test)]
     pub fn pending_count(&self) -> usize {
-        self.pending.lock().expect("prompter mutex poisoned").len()
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 

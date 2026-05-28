@@ -448,7 +448,7 @@ impl SessionHandle {
                 .inner
                 .pending_plan_md
                 .lock()
-                .expect("pending_plan_md poisoned");
+                .unwrap_or_else(|p| p.into_inner());
             if !map.contains_key(request_id) {
                 return false;
             }
@@ -560,7 +560,7 @@ impl SessionHandle {
                         self.inner
                             .pending_plan_md
                             .lock()
-                            .expect("pending_plan_md poisoned")
+                            .unwrap_or_else(|p| p.into_inner())
                             .insert(request_id.clone(), md);
                     }
                 }
@@ -580,7 +580,7 @@ impl SessionHandle {
                         self.inner
                             .pending_plan_md
                             .lock()
-                            .expect("pending_plan_md poisoned")
+                            .unwrap_or_else(|p| p.into_inner())
                             .remove(&request_id);
                         self.append(EntryKind::PermissionDecision {
                             request_id: request_id.clone(),
@@ -628,7 +628,7 @@ impl SessionHandle {
                 self.inner
                     .pending_plan_md
                     .lock()
-                    .expect("pending_plan_md poisoned")
+                    .unwrap_or_else(|p| p.into_inner())
                     .remove(&request_id);
                 self.emit_live(LiveEvent::PermissionResolved {
                     request_id,

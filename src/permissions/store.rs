@@ -72,7 +72,7 @@ impl PermissionStore {
 
     /// True iff a persisted or session rule allows `(tool, scope)` exactly.
     pub fn is_allowed(&self, tool: &str, scope: &str) -> bool {
-        let inner = self.inner.lock().expect("permissions mutex poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner
             .persisted
             .iter()
@@ -82,7 +82,7 @@ impl PermissionStore {
 
     /// Add a session-only rule.
     pub fn allow_session(&self, tool: String, scope: String) {
-        let mut inner = self.inner.lock().expect("permissions mutex poisoned");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if !inner
             .session
             .iter()
@@ -99,7 +99,7 @@ impl PermissionStore {
     /// Add a persisted rule and write it to disk atomically.
     pub fn allow_always(&self, tool: String, scope: String) -> Result<()> {
         {
-            let mut inner = self.inner.lock().expect("permissions mutex poisoned");
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if !inner
                 .persisted
                 .iter()
@@ -121,13 +121,13 @@ impl PermissionStore {
 
     #[cfg(test)]
     pub fn persisted_len(&self) -> usize {
-        let inner = self.inner.lock().expect("permissions mutex poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.persisted.len()
     }
 
     #[cfg(test)]
     pub fn session_len(&self) -> usize {
-        let inner = self.inner.lock().expect("permissions mutex poisoned");
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.session.len()
     }
 }
