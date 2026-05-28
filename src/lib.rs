@@ -15,5 +15,6 @@ pub mod permissions;
 pub mod plans;
 pub mod scripts;
 pub mod snapshots;
+pub mod store;
 pub mod transport;
 pub mod tui;
