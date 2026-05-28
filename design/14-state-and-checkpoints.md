@@ -1,10 +1,10 @@
 # Python state and checkpoints
 
-The kernel namespace is ephemeral. Durable state lives on disk (skore Project, files, the notebook). Checkpointing expensive in-memory values is a v1 feature.
+The kernel namespace is ephemeral. Durable state lives on disk (skore Project, files, the journal). Checkpointing expensive in-memory values is a v1 feature.
 
 ## v0 posture
 
-**No automatic in-memory state serialization.** Kernel start = fresh `__main__`. To restore state, re-execute cells from the notebook, or load artifacts from disk.
+**No automatic in-memory state serialization.** Kernel start = fresh `__main__`. To restore state, re-execute cells from the journal, or load artifacts from disk.
 
 Two reasons:
 
@@ -13,14 +13,14 @@ Two reasons:
 
 ## What restart looks like
 
-User closes laptop. Opens skope tomorrow. Daemon starts. Kernel is fresh. UI shows the notebook with all previous cells and their cached outputs (envelopes were stored in `notebook.jsonl`).
+User closes laptop. Opens skope tomorrow. Daemon starts. Kernel is fresh. UI shows the journal with all previous cells and their cached outputs (envelopes were stored in `journal.jsonl`).
 
 The user (or agent) can:
 - Re-run specific cells to restore needed state.
 - Load specific artifacts via new cells (`df = pd.read_parquet(...)`, `model = joblib.load(...)`).
 - Continue from where they left off in `plan/PLAN.md`.
 
-Cells whose previous envelope is still in the notebook show as "stale" — output visible, but the in-memory value isn't there anymore. UI marks them clearly.
+Cells whose previous envelope is still in the journal show as "stale" — output visible, but the in-memory value isn't there anymore. UI marks them clearly.
 
 ## What we design for now (v1 plan)
 
@@ -54,7 +54,7 @@ User-driven. Not automatic. The agent can suggest "skope.save this so we don't r
 ## Why this matches the rest of the design
 
 - **Stateless agent.** Re-bootstraps from disk every invocation. Aligns with no-in-memory-state for the kernel.
-- **Notebook as recipe.** Cells in JSONL describe how to rebuild state. The notebook is the source.
+- **Journal as recipe.** Cells in JSONL describe how to rebuild state. The journal is the source.
 - **Skore as evidential memory.** Already persistent; checkpoints don't need to duplicate this.
 - **Workspace as substrate.** Files in `data/`, `src/`, `experiments/` are the durable cross-session state.
 

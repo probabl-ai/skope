@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::notebook::{Entry, EntryKind, PermissionDecisionKind};
+use crate::fs::journal::{Entry, EntryKind, PermissionDecisionKind};
 
 impl Op {
     /// Stable wire-name for the variant.
@@ -36,7 +36,7 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client: Option<String>,
     },
-    /// Replay the notebook (optionally from a known entry id) and subscribe
+    /// Replay the journal (optionally from a known entry id) and subscribe
     /// to future entries. `from` is exclusive: replay starts after that id.
     Subscribe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -92,7 +92,7 @@ impl Event {
     pub fn name(&self) -> &'static str {
         match self {
             Event::Welcome { .. } => "welcome",
-            Event::NotebookEntry { .. } => "notebook_entry",
+            Event::JournalEntry { .. } => "journal_entry",
             Event::Subscribed { .. } => "subscribed",
             Event::Pong => "pong",
             Event::Status { .. } => "status",
@@ -136,7 +136,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backlog_warnings: Vec<crate::backlog::BacklogWarning>,
     },
-    NotebookEntry {
+    JournalEntry {
         entry: Box<Entry>,
     },
     Subscribed {
@@ -169,7 +169,7 @@ pub enum Event {
         chunk: String,
     },
     /// Live stdout chunk from a running `script_run`. Not persisted;
-    /// the `script_exec` notebook entry carries the (capped) joined
+    /// the `script_exec` journal entry carries the (capped) joined
     /// stdout.
     ScriptStdout {
         script_id: String,
@@ -214,7 +214,7 @@ pub enum Event {
     /// A tool wants to do something requiring approval. The UI should
     /// surface a card with the request and post `Op::ApprovePermission`
     /// when the user decides. Not persisted (the `permission_request`
-    /// notebook entry is the durable record).
+    /// journal entry is the durable record).
     PermissionPending {
         request_id: String,
         tool: String,

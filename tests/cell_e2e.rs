@@ -7,7 +7,7 @@ mod common;
 use std::time::Duration;
 
 use common::{next_event, send_op, Daemon};
-use skope::fs::notebook::{CellStatus, EntryKind};
+use skope::fs::journal::{CellStatus, EntryKind};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -60,7 +60,7 @@ async fn cell_run_emits_started_and_exec() {
             }
         };
         match ev {
-            Event::NotebookEntry { entry } => match entry.kind {
+            Event::JournalEntry { entry } => match entry.kind {
                 EntryKind::CellStarted { cell_id, .. } => {
                     assert_eq!(cell_id, "c1");
                     saw_started = true;

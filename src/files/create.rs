@@ -24,7 +24,7 @@ pub struct CreateResult {
 }
 
 /// Materialize the new file. Returns the snapshot step id so the caller
-/// can attach the notebook entry id back to it.
+/// can attach the journal entry id back to it.
 pub fn execute(
     root: &Path,
     session: &SessionId,

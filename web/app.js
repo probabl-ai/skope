@@ -1,5 +1,5 @@
 // skope viewer/composer: connects to /ws, runs cells, talks to the agent,
-// renders live + persisted notebook entries.
+// renders live + persisted journal entries.
 
 // --- markdown ---------------------------------------------------------
 //
@@ -1777,7 +1777,7 @@ const handleEvent = (ev) => {
         if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
       }
       break;
-    case "notebook_entry":
+    case "journal_entry":
       renderEntry(ev.entry);
       refreshOverview();
       break;
@@ -1788,7 +1788,7 @@ const handleEvent = (ev) => {
       appendLiveCell(ev.cell_id, "stderr", ev.chunk);
       break;
     case "script_stdout":
-      // For v0 the notebook view only renders the finalized
+      // For v0 the session view only renders the finalized
       // `script_exec` entry; we ignore the live stream rather than
       // build a parallel live card. This keeps the UI patch minimal
       // and behaviourally identical to today's cell handling for
@@ -1806,7 +1806,7 @@ const handleEvent = (ev) => {
       handleDebugResponse(ev);
       break;
     case "permission_pending":
-      // The PermissionRequest notebook entry also arrives; rendering
+      // The PermissionRequest journal entry also arrives; rendering
       // happens there. We use this live signal only to update header
       // status if we wanted; today it's a no-op.
       break;

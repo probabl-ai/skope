@@ -1,7 +1,7 @@
-//! Append-only JSONL notebook: write entries, replay from disk.
+//! Append-only JSONL journal: write entries, replay from disk.
 //!
 //! Each entry is a single JSON object on its own line. See
-//! `design/02-notebook-format.md` for the canonical schema.
+//! `design/02-journal-format.md` for the canonical schema.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -14,7 +14,7 @@ use ulid::Ulid;
 
 use crate::fs::session::{SessionId, WorkspacePaths};
 
-/// A single notebook entry.
+/// A single journal entry.
 ///
 /// `id` is a ULID. `ts` is RFC3339. `kind` carries the variant-specific
 /// payload as a tagged sum nested under its own key — the outer
@@ -98,7 +98,7 @@ pub enum GitCommitKind {
 }
 
 /// Variant-specific payload. The `type` discriminator on the wire matches the
-/// table in `design/02-notebook-format.md`.
+/// table in `design/02-journal-format.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EntryKind {
@@ -203,7 +203,7 @@ pub enum EntryKind {
         /// `is_error = true` — i.e. cells that raised, file ops that
         /// failed, malformed tool input coerced to `{}` that then
         /// missed required fields, plan/permission denials. Omitted
-        /// when zero so older notebooks deserialize unchanged.
+        /// when zero so older journals deserialize unchanged.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_errors: Option<u32>,
     },
@@ -228,7 +228,7 @@ pub enum EntryKind {
         /// (timeout, cancellation, persisted rule short-circuit).
         actor: String,
     },
-    /// Result of `Op::SetAutonomy`. Persisted so the notebook records
+    /// Result of `Op::SetAutonomy`. Persisted so the journal records
     /// every level change.
     AutonomyChanged {
         from: String,
@@ -355,7 +355,7 @@ pub enum EntryKind {
     },
     /// `backlog(op="read")` — audit row for a backlog read. The backlog
     /// file itself is the durable record; this entry exists so every
-    /// tool call has a primary notebook entry (see
+    /// tool call has a primary journal entry (see
     /// `design/22-turn-budget.md`). Stores counts only.
     BacklogRead {
         open: usize,
@@ -411,7 +411,7 @@ pub enum EntryKind {
 }
 
 /// Wire form of the user's decision on a permission prompt. Mirrors
-/// `permissions::Decision` but lives in the notebook layer so the schema
+/// `permissions::Decision` but lives in the journal layer so the schema
 /// stays self-contained.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -557,17 +557,17 @@ pub enum ApprovalDecision {
     DenyAlways,
 }
 
-/// Append-only writer scoped to one session's notebook file.
+/// Append-only writer scoped to one session's journal file.
 ///
 /// The writer opens the file in append mode on each call; this keeps
 /// crash-recovery simple at the cost of one extra `open` per append. For v0
-/// notebook volume is low; we revisit if profiling demands it.
-pub struct NotebookWriter {
+/// journal volume is low; we revisit if profiling demands it.
+pub struct JournalWriter {
     path: PathBuf,
 }
 
-impl NotebookWriter {
-    /// Create (or attach to) the notebook file at `path`, ensuring parents
+impl JournalWriter {
+    /// Create (or attach to) the journal file at `path`, ensuring parents
     /// exist. Does not truncate.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
@@ -580,13 +580,13 @@ impl NotebookWriter {
             .create(true)
             .append(true)
             .open(&path)
-            .with_context(|| format!("open notebook {}", path.display()))?;
+            .with_context(|| format!("open journal {}", path.display()))?;
         Ok(Self { path })
     }
 
-    /// Convenience: open the notebook for `session` inside `workspace`.
+    /// Convenience: open the journal for `session` inside `workspace`.
     pub fn for_session(workspace: &WorkspacePaths, session: &SessionId) -> Result<Self> {
-        Self::open(workspace.notebook_file(session))
+        Self::open(workspace.journal_file(session))
     }
 
     pub fn path(&self) -> &Path {
@@ -600,20 +600,20 @@ impl NotebookWriter {
             .create(true)
             .append(true)
             .open(&self.path)
-            .with_context(|| format!("open notebook for append {}", self.path.display()))?;
+            .with_context(|| format!("open journal for append {}", self.path.display()))?;
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         Ok(())
     }
 }
 
-/// Read every entry from a notebook file.
+/// Read every entry from a journal file.
 ///
 /// Returns entries in file order. Malformed lines produce an error annotated
 /// with the line number. Blank lines are skipped.
 pub fn read_all(path: impl AsRef<Path>) -> Result<Vec<Entry>> {
     let path = path.as_ref();
-    let file = File::open(path).with_context(|| format!("open notebook {}", path.display()))?;
+    let file = File::open(path).with_context(|| format!("open journal {}", path.display()))?;
     let reader = BufReader::new(file);
     let mut out = Vec::new();
     for (idx, line) in reader.lines().enumerate() {
@@ -643,8 +643,8 @@ mod tests {
     #[test]
     fn roundtrip_user_intent() {
         let dir = tmpdir();
-        let path = dir.join("notebook.jsonl");
-        let writer = NotebookWriter::open(&path).unwrap();
+        let path = dir.join("journal.jsonl");
+        let writer = JournalWriter::open(&path).unwrap();
         let entry = Entry::new(EntryKind::UserIntent {
             text: "Build a baseline".into(),
         })
@@ -659,8 +659,8 @@ mod tests {
     #[test]
     fn roundtrip_full_set() {
         let dir = tmpdir();
-        let path = dir.join("notebook.jsonl");
-        let writer = NotebookWriter::open(&path).unwrap();
+        let path = dir.join("journal.jsonl");
+        let writer = JournalWriter::open(&path).unwrap();
 
         let entries = vec![
             Entry::new(EntryKind::UserIntent { text: "go".into() }).unwrap(),
@@ -912,14 +912,14 @@ mod tests {
     #[test]
     fn append_is_persistent_across_writers() {
         let dir = tmpdir();
-        let path = dir.join("notebook.jsonl");
+        let path = dir.join("journal.jsonl");
         {
-            let w = NotebookWriter::open(&path).unwrap();
+            let w = JournalWriter::open(&path).unwrap();
             w.append(&Entry::new(EntryKind::AgentText { text: "a".into() }).unwrap())
                 .unwrap();
         }
         {
-            let w = NotebookWriter::open(&path).unwrap();
+            let w = JournalWriter::open(&path).unwrap();
             w.append(&Entry::new(EntryKind::AgentText { text: "b".into() }).unwrap())
                 .unwrap();
         }
@@ -930,7 +930,7 @@ mod tests {
     #[test]
     fn read_skips_blank_lines() {
         let dir = tmpdir();
-        let path = dir.join("notebook.jsonl");
+        let path = dir.join("journal.jsonl");
         std::fs::write(
             &path,
             "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"kind\":{\"type\":\"agent_text\",\"text\":\"hi\"}}\n\n",
@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn read_reports_line_number_on_parse_error() {
         let dir = tmpdir();
-        let path = dir.join("notebook.jsonl");
+        let path = dir.join("journal.jsonl");
         // First line is a valid entry; second line is garbage so we can assert
         // the error message points at line 2.
         let valid = "{\"id\":\"01\",\"ts\":\"2026-01-01T00:00:00Z\",\"kind\":{\"type\":\"agent_text\",\"text\":\"hi\"}}\n";

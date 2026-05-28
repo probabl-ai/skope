@@ -1,11 +1,11 @@
 //! LLM agent: a per-request task that:
-//! 1. Builds context from the notebook (per-entry alternating messages).
+//! 1. Builds context from the journal (per-entry alternating messages).
 //! 2. Calls a `Provider` (Anthropic for now) with streaming.
 //! 3. Dispatches tool calls (currently just `cell_run`).
 //! 4. Loops until the model stops or a hard cap is reached.
 //!
 //! The agent is stateless across `Op::AgentRun` invocations: every run
-//! re-bootstraps from `notebook.jsonl`. This matches `design/04`.
+//! re-bootstraps from `journal.jsonl`. This matches `design/04`.
 
 pub mod anthropic;
 pub mod backlog_tool;

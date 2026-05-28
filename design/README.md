@@ -8,7 +8,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 |---|---|---|
 | [00](core-ideas.md) | Core ideas (original) | The original founding doc; sandbox + kernel + CodeAct |
 | [01](01-architecture-overview.md) | Architecture overview | Three layers (kernel / agent / daemon / clients) |
-| [02](02-notebook-format.md) | Notebook format | JSONL on disk, XML for LLM |
+| [02](02-journal-format.md) | Journal format | JSONL on disk, XML for LLM |
 | [03](03-transport.md) | Transport | WebSocket, per-workspace daemon, multi-client |
 | [04](04-agent-loop.md) | Agent loop | Plan-first, two modes (cell ⇄ file) |
 | [05](05-autonomy-levels.md) | Autonomy levels | L1–L3 + always-gated commitments |
@@ -28,7 +28,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 
 ## What we believe
 
-- **One binary, one transport, one source of truth on disk.** Skope is the daemon + embedded SPA + bundled Python helper, talking WebSocket. State lives in `notebook.jsonl`, `plan/PLAN.md`, and `skore_project/`.
+- **One binary, one transport, one source of truth on disk.** Skope is the daemon + embedded SPA + bundled Python helper, talking WebSocket. State lives in `journal.jsonl`, `plan/PLAN.md`, and `skore_project/`.
 - **Plan-first agent, two modes.** Cells for exploration, files for codification. Same loop, same approval machinery.
 - **Methodology in skills, mechanics in code.** Skills are markdown files the agent loads on demand. The skope binary doesn't bake the methodology in; it ships skills that encode it.
 - **Skore is the substrate.** Reports, diagnosis, comparisons live in skore Project. The agent reads them; the LLM never sees raw report bytes.
@@ -37,7 +37,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 
 ## What's deferred
 
-- Branching / forking the notebook (core-ideas.md).
+- Branching / forking the journal (core-ideas.md).
 - Multi-session per workspace.
 - In-memory state serialization (opt-in checkpoints v1).
 - AST-aware Python edits.

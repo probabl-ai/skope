@@ -50,7 +50,7 @@ pub struct ToolSpec {
 }
 
 /// One streaming event from the provider. The agent loop consumes these and
-/// turns them into notebook entries / WS events.
+/// turns them into journal entries / WS events.
 #[derive(Debug, Clone)]
 pub enum ProviderEvent {
     /// Incremental text from the assistant's response.

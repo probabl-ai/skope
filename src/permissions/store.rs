@@ -1,6 +1,6 @@
 //! Persisted + session-only "allow always" / "allow session" rules.
 //!
-//! Schema on disk (`state/permissions.json`):
+//! Schema on disk (`daemon/permissions.json`):
 //! ```json
 //! { "rules": [ { "tool": "file_delete", "scope": "experiments/baseline.py", "action": "allow" } ] }
 //! ```
@@ -35,7 +35,7 @@ pub struct RuleFile {
 }
 
 /// Allow-list store: session-only rules in memory, "always" rules
-/// persisted to `state/permissions.json`.
+/// persisted to `daemon/permissions.json`.
 pub struct PermissionStore {
     path: PathBuf,
     inner: Mutex<Inner>,

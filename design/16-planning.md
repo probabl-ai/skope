@@ -46,7 +46,7 @@ records every plan op for audit but is not consulted for state.
 **Method:** <prose: how we plan to do it; files / tools / cells implied>
 **Risks:** <what would invalidate the result>
 **Result:** <filled on `done` | "—">
-**Refs:** <comma-separated ULIDs of notebook entries that produced the result | "—">
+**Refs:** <comma-separated ULIDs of journal entries that produced the result | "—">
 **Commit:** <short SHA of the step's commit | "—">
 
 ### NN_slug — <status>
@@ -62,13 +62,13 @@ planned → approved → in_progress → done
 
 Invariant: **at most one step `in_progress` at any time.**
 
-`refs` carries raw ULIDs (the IDs of the notebook entries that performed
+`refs` carries raw ULIDs (the IDs of the journal entries that performed
 the step). UI dereferences to clickable links; the file stays
 round-trippable.
 
 There is **no Backlog or History section** in `plan.md`. Backlog has
 moved out (see `design/17-backlog.md`); History is implicit in
-`notebook.jsonl`.
+`journal.jsonl`.
 
 ## When the plan is required (the trigger rule)
 
@@ -99,7 +99,7 @@ Renamed from the original five (`set` → `create`, `update_status` →
 `update`, `archive` → `finish`; `add_backlog` / `promote_backlog` moved
 out entirely). `finish` is the explicit "we're done" closer: it asks
 the user to confirm the plan's results (at L2) and records the summary
-to the notebook.
+to the journal.
 
 ### Gate matrix
 
@@ -186,7 +186,7 @@ plan body:
 
 The web UI surfaces the same warnings on the plan tab.
 
-## Notebook entries
+## Journal entries
 
 Each plan op writes one entry. Source-of-truth for plan *state* is the
 markdown; source-of-truth for the *history of changes* is the JSONL:
@@ -225,7 +225,7 @@ entries move to `design/17-backlog.md`.)
 
 1. Replan provenance — when `create` replaces an active plan, do we
    preserve the old plan's done/abandoned rows somewhere? (Lean: yes,
-   in the notebook stream via `PlanFinished` on the supersede edge.)
+   in the journal stream via `PlanFinished` on the supersede edge.)
 2. Pretty `Refs` rendering — file uses raw ULIDs; do we also surface a
    human-readable label inline? (Lean: UI-side dereference only; the
    file stays ULID-only.)

@@ -101,8 +101,8 @@ pub fn count_lines(s: &str) -> u32 {
 /// (workspace-relative) path is forbidden regardless of autonomy level.
 ///
 /// `.skope/` is included: it's skope's own internal state (the
-/// notebook log, snapshots, lock/sock). The agent gets at
-/// notebook content via the normal context-builder, not by reading
+/// journal, snapshots, lock/sock). The agent gets at
+/// journal content via the normal context-builder, not by reading
 /// the JSONL as a file — a future render tool will surface it
 /// properly. Letting the agent grep its own log invites tail-chasing.
 pub fn is_blocked_read(rel: &str) -> bool {
@@ -197,7 +197,7 @@ mod tests {
         assert!(is_blocked_read(".git/HEAD"));
         assert!(is_blocked_read(".skope/daemon/lock"));
         assert!(is_blocked_read(
-            ".skope/sessions/2026-05-24-143012-bright-fox/notebook.jsonl"
+            ".skope/sessions/2026-05-24-143012-bright-fox/journal.jsonl"
         ));
         assert!(is_blocked_read("node_modules/x/index.js"));
         assert!(is_blocked_read("target/debug/foo"));

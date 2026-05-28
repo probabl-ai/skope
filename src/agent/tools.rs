@@ -20,7 +20,7 @@ use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
 use crate::files::paths::canonicalize_within;
 use crate::files::{create, delete, edit, glob, grep, movefile, read};
-use crate::fs::notebook::{CellStatus, Entry, EntryKind, ScriptStatus};
+use crate::fs::journal::{CellStatus, Entry, EntryKind, ScriptStatus};
 use crate::fs::render::{render_entry, render_glob, render_grep, render_read};
 use crate::permissions::PermissionRequest;
 
@@ -155,7 +155,7 @@ pub fn registry() -> Vec<ToolSpec> {
         crate::agent::backlog_tool::spec(),
         ToolSpec {
             name: "cell_run".into(),
-            description: "Run a Python cell in the user's notebook session. The kernel is persistent: variables and imports survive across calls. Returns stdout, stderr, the value of the last expression (preview + structured introspection), and the cell's duration. Set require_approval=true if you want the user to confirm this specific cell before running.".into(),
+            description: "Run a Python cell in the user's Python session. The kernel is persistent: variables and imports survive across calls. Returns stdout, stderr, the value of the last expression (preview + structured introspection), and the cell's duration. Set require_approval=true if you want the user to confirm this specific cell before running.".into(),
             input_schema: schema::<CellRunInput>(),
         },
         ToolSpec {
@@ -444,7 +444,7 @@ pub struct ToolOutcome {
     pub is_error: bool,
     /// Canonical key for doom-loop detection: tool name + normalized args.
     pub doom_key: String,
-    /// Notebook entry id the tool wrote (if any).
+    /// Journal entry id the tool wrote (if any).
     pub entry_id: Option<String>,
 }
 
@@ -471,7 +471,7 @@ impl ToolOutcome {
 
 pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result<ToolOutcome> {
     // Clone the input so we can fall back to a generic audit row if
-    // a typed dispatcher returned without attaching a notebook entry
+    // a typed dispatcher returned without attaching a journal entry
     // (parse error, filesystem error, append failure, permission
     // denial — none of which currently write a typed row). Without
     // this, `run_agent_inner` trips its `debug_assert` on
@@ -502,7 +502,7 @@ pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result
     };
     if outcome.entry_id.is_none() {
         // Audit invariant (see `design/22-turn-budget.md`): every
-        // dispatched tool produces exactly one primary notebook
+        // dispatched tool produces exactly one primary journal
         // entry. Typed dispatchers attach their own typed rows
         // (`FileRead`, `Glob`, `CellExec`, …) on the happy path;
         // when they short-circuit (bad input, fs error, permission
@@ -708,7 +708,7 @@ async fn run_script_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         };
         let is_error = !matches!(envelope.status, ScriptStatus::Ok);
         // Build a render-only Entry mirroring the on-disk one so the
-        // model sees the same XML the notebook log carries.
+        // model sees the same XML the journal carries.
         let render_only = Entry {
             id: entry_id.clone(),
             ts: time::OffsetDateTime::now_utc()
@@ -1353,10 +1353,10 @@ mod tests {
         assert!(matches!(e, ToolError::BadInput { .. }));
     }
 
-    // --- dispatch invariant: every call leaves a notebook entry --------
+    // --- dispatch invariant: every call leaves a journal entry --------
     //
     // Regression for the panic observed in the wild:
-    // `tool 'read' returned no notebook entry id; every dispatch must
+    // `tool 'read' returned no journal entry id; every dispatch must
     // produce one entry`. Typed dispatchers short-circuit on bad
     // input / filesystem errors / permission denials without writing
     // a typed row; `dispatch` must paper over that with a generic
@@ -1399,7 +1399,7 @@ mod tests {
         assert!(outcome.is_error, "expected is_error");
         assert!(
             outcome.entry_id.is_some(),
-            "dispatch must always attach a notebook entry id"
+            "dispatch must always attach a journal entry id"
         );
         s.kernel().shutdown().await.ok();
     }

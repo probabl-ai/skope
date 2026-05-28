@@ -1,4 +1,4 @@
-//! Build a provider conversation from the notebook.
+//! Build a provider conversation from the journal.
 //!
 //! Per-entry alternating mapping: user_intent → user message; agent_text /
 //! agent_reasoning → assistant text; cell_started/cell_exec → assistant
@@ -6,7 +6,7 @@
 //! and folded into the most recent user message (or wrapped in one).
 //!
 //! Read-family tools (`read`, `glob`, `grep`) and other tools whose
-//! notebook entries don't store the full payload reconstruct their
+//! journal entries don't store the full payload reconstruct their
 //! tool_result blocks from the in-memory `ToolCallTrace` list that the
 //! agent run accumulates. The trace is keyed by entry id so we attach
 //! the right XML to the right `tool_use_id`.
@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use crate::agent::provider::{Message, MessageBlock, Role};
-use crate::fs::notebook::{Entry, EntryKind};
+use crate::fs::journal::{Entry, EntryKind};
 use crate::fs::render::render_entry;
 use crate::plans::{Plan, PlanWarning};
 
@@ -100,7 +100,7 @@ fn render_plan_block(plan: &Plan, warnings: &[PlanWarning]) -> String {
 }
 
 /// Replay metadata for a single tool dispatch performed in the active
-/// agent run. Attached to the notebook entry by id so subsequent loop
+/// agent run. Attached to the journal entry by id so subsequent loop
 /// iterations can rehydrate the matching tool_use + tool_result pair.
 #[derive(Debug, Clone)]
 pub struct ToolCallTrace {
@@ -209,7 +209,7 @@ fn render_superseded_stub(tool_name: &str, key: &str, survivor_id: &str) -> Stri
     format!("<{tool_name}_superseded by=\"{survivor_id}\" key=\"{key}\"/>")
 }
 
-/// Translate a sequence of notebook entries into provider messages.
+/// Translate a sequence of journal entries into provider messages.
 pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Message> {
     let mut trace_by_id: HashMap<&str, &ToolCallTrace> = HashMap::new();
     for t in traces {
@@ -269,8 +269,8 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
                     content: xml,
                     is_error: matches!(
                         envelope.status,
-                        crate::fs::notebook::CellStatus::Error
-                            | crate::fs::notebook::CellStatus::Aborted
+                        crate::fs::journal::CellStatus::Error
+                            | crate::fs::journal::CellStatus::Aborted
                     ),
                 });
             }
@@ -290,7 +290,7 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             | EntryKind::BacklogAdded { .. }
             | EntryKind::BacklogDropped { .. }
             | EntryKind::BacklogRead { .. } => {
-                // These tool calls store summary metadata on the notebook
+                // These tool calls store summary metadata on the journal
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;
                 // otherwise fall back to the rendered summary (lossy).
@@ -337,7 +337,7 @@ pub fn tool_use_id_for(cell_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::notebook::{CellEnvelope, CellStatus, EntryKind};
+    use crate::fs::journal::{CellEnvelope, CellStatus, EntryKind};
 
     fn e(kind: EntryKind) -> Entry {
         Entry {

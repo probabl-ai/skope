@@ -4,7 +4,7 @@ Skore is the substrate for evaluation. The skore Project is the agent's persiste
 
 ## What lives where
 
-- **`notebook.jsonl`** — narrative: what the user asked, what the agent did, what cells printed.
+- **`journal.jsonl`** — narrative: what the user asked, what the agent did, what cells printed.
 - **`plan/PLAN.md`** — methodology: experiments, sourcing strategies, history.
 - **`skore_project/`** — evidence: every fit produces an `EstimatorReport` or `CrossValidationReport` persisted with a stable key.
 

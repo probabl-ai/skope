@@ -1,11 +1,11 @@
 # Context pipeline
 
-The agent builds its LLM prompt by running notebook entries through a **middleware chain**. Each middleware is a small pure function. v0 ships a few simple ones; later additions are just new entries in the chain.
+The agent builds its LLM prompt by running journal entries through a **middleware chain**. Each middleware is a small pure function. v0 ships a few simple ones; later additions are just new entries in the chain.
 
 ## The shape
 
 ```
-notebook entries
+journal entries
         │
         ▼
 ┌──────────────────────────────────┐
@@ -42,7 +42,7 @@ Keep the last K (default 20) cell envelopes verbatim. Older ones collapse to:
 ```xml
 <cell id="c12" language="python" status="ok" duration_ms="73"/>
 ```
-The full envelope stays in `notebook.jsonl`; only the LLM view drops it.
+The full envelope stays in `journal.jsonl`; only the LLM view drops it.
 
 ### `mark_doom_loop`
 In-memory ring buffer of the last N tool calls (`tool_name`, `args_json`). If 3 consecutive identical entries appear, append a `<doom_loop_warning>` block to the next context. The agent core also emits an approval request (`doom_loop` permission, default `ask`).
@@ -76,13 +76,13 @@ Findings carry:
 - `message` (string, shown to model and user)
 - `trigger_entries` (ids of entries that fired it)
 
-The loop's reaction is uniform: append a `doom_loop` entry to the notebook with the finding, and issue a permission request with `permission = "doom_loop"` or a more specific name. User can `allow` (continue), `deny` (stop), or `always` (silence this detector for the session).
+The loop's reaction is uniform: append a `doom_loop` entry to the journal with the finding, and issue a permission request with `permission = "doom_loop"` or a more specific name. User can `allow` (continue), `deny` (stop), or `always` (silence this detector for the session).
 
 v0 ships one detector. v1 adds more by registering more functions.
 
 ## What the renderer does
 
-The renderer is the dumb part. It walks notebook entries and emits XML per entry type. It does not know about budgets, truncation, or doom loops — those are middleware concerns.
+The renderer is the dumb part. It walks journal entries and emits XML per entry type. It does not know about budgets, truncation, or doom loops — those are middleware concerns.
 
 Tag rules:
 - Lowercase snake_case.

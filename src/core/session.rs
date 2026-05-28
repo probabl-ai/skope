@@ -1,7 +1,7 @@
 //! Shared in-memory state for the running session.
 //!
 //! `SessionHandle` is the single object the WS loop, ops dispatcher, and
-//! kernel driver use to interact with notebook state. It owns:
+//! kernel driver use to interact with journal state. It owns:
 //! - the JSONL writer (behind a mutex)
 //! - the broadcast channel that fans appended entries out to subscribers
 //! - the broadcast channel for live (non-persisted) cell stdout/stderr
@@ -19,7 +19,7 @@ use tracing::warn;
 use crate::agent::Provider;
 use crate::backlog::BacklogStore;
 use crate::files::ReadCache;
-use crate::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, PermissionDecisionKind};
+use crate::fs::journal::{read_all, Entry, EntryKind, JournalWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::git::GitRepo;
 use crate::kernel::KernelHandle;
@@ -33,7 +33,7 @@ const LIVE_CAPACITY: usize = 1024;
 /// Cap on the persisted stdout/stderr string per cell envelope. When a
 /// cell produces more output than this (e.g. a 1000-step CatBoost
 /// progress bar), the middle of the stream is replaced with an elision
-/// marker so the notebook stays small and the LLM context renderer in
+/// marker so the journal stays small and the LLM context renderer in
 /// `fs::render` has a bounded blob to work with. The full text is still
 /// delivered live during execution; only the archived blob is trimmed.
 const STDOUT_CAP_BYTES: usize = 32 * 1024;
@@ -218,18 +218,18 @@ pub enum PermissionOutcome<T> {
 }
 
 /// Result of `SessionHandle::cell_run`: the assembled envelope plus the
-/// id of the `cell_exec` notebook entry the run produced.
+/// id of the `cell_exec` journal entry the run produced.
 pub struct CellRunResult {
-    pub envelope: crate::fs::notebook::CellEnvelope,
+    pub envelope: crate::fs::journal::CellEnvelope,
     pub entry_id: String,
 }
 
 /// Result of `SessionHandle::script_run`: the finalized script envelope
 /// (capped stdout/stderr, exit code, status) plus the id of the
-/// `script_exec` notebook entry the run produced. Returned `None` only
+/// `script_exec` journal entry the run produced. Returned `None` only
 /// when the supervisor died before emitting a terminal `Done`.
 pub struct ScriptRunResult {
-    pub envelope: crate::fs::notebook::ScriptEnvelopeRecord,
+    pub envelope: crate::fs::journal::ScriptEnvelopeRecord,
     pub entry_id: String,
 }
 
@@ -244,7 +244,7 @@ pub enum LiveEvent {
         chunk: String,
     },
     /// Coalesced live stdout from a `script_run`. Not persisted; the
-    /// `script_exec` notebook entry is the durable record.
+    /// `script_exec` journal entry is the durable record.
     ScriptStdout {
         script_id: String,
         chunk: String,
@@ -329,8 +329,8 @@ pub enum LiveEvent {
 struct Inner {
     session: SessionId,
     workspace: WorkspacePaths,
-    notebook_path: PathBuf,
-    writer: Mutex<NotebookWriter>,
+    journal_path: PathBuf,
+    writer: Mutex<JournalWriter>,
     broadcast: broadcast::Sender<Entry>,
     live: broadcast::Sender<LiveEvent>,
     kernel: KernelHandle,
@@ -364,8 +364,8 @@ impl SessionHandle {
         provider: Option<Arc<dyn Provider>>,
         gate: Gate,
     ) -> Result<Self> {
-        let notebook_path = workspace.notebook_file(&session);
-        let writer = NotebookWriter::for_session(&workspace, &session)?;
+        let journal_path = workspace.journal_file(&session);
+        let writer = JournalWriter::for_session(&workspace, &session)?;
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
@@ -384,7 +384,7 @@ impl SessionHandle {
             inner: Arc::new(Inner {
                 session,
                 workspace,
-                notebook_path,
+                journal_path,
                 writer: Mutex::new(writer),
                 broadcast: tx,
                 live: live_tx,
@@ -456,7 +456,7 @@ impl SessionHandle {
         self.inner.gate.autonomy()
     }
 
-    /// Update the session autonomy level. Appends a notebook entry and
+    /// Update the session autonomy level. Appends a journal entry and
     /// broadcasts a live event. Returns the new level on change.
     pub async fn set_autonomy(&self, level: Autonomy) -> Result<Autonomy> {
         let from = self.inner.gate.autonomy();
@@ -638,8 +638,8 @@ impl SessionHandle {
         &self.inner.session
     }
 
-    pub fn notebook_path(&self) -> &Path {
-        &self.inner.notebook_path
+    pub fn journal_path(&self) -> &Path {
+        &self.inner.journal_path
     }
 
     pub fn uptime(&self) -> Duration {
@@ -666,10 +666,10 @@ impl SessionHandle {
         Ok(entry)
     }
 
-    /// Read the notebook from disk. Returns an empty vec on error (logged).
+    /// Read the journal from disk. Returns an empty vec on error (logged).
     pub fn read_all(&self) -> Vec<Entry> {
-        read_all(&self.inner.notebook_path).unwrap_or_else(|e| {
-            warn!(error = %e, "read notebook failed; treating as empty");
+        read_all(&self.inner.journal_path).unwrap_or_else(|e| {
+            warn!(error = %e, "read journal failed; treating as empty");
             Vec::new()
         })
     }
@@ -697,12 +697,12 @@ impl SessionHandle {
         language: String,
         code: String,
     ) -> Result<Option<CellRunResult>> {
-        use crate::fs::notebook::{CellEnvelope, CellStatus, ResultValue};
+        use crate::fs::journal::{CellEnvelope, CellStatus, ResultValue};
         use crate::kernel::proto::{CellStatusWire, KernelCommand, KernelEnvelope};
         use tokio::sync::broadcast::error::RecvError;
 
         // Append the cell_started entry up front. The kernel will also emit
-        // its own `Started` envelope, but the notebook truth is the entry.
+        // its own `Started` envelope, but the journal truth is the entry.
         self.append(EntryKind::CellStarted {
             cell_id: cell_id.clone(),
             language: language.clone(),
@@ -725,7 +725,7 @@ impl SessionHandle {
         let mut stderr_live = LiveCoalescer::new();
         let mut result: Option<ResultValue> = None;
         let mut introspection: Option<serde_json::Value> = None;
-        let mut displays: Vec<crate::fs::notebook::Display> = Vec::new();
+        let mut displays: Vec<crate::fs::journal::Display> = Vec::new();
         let mut error_text: Option<String> = None;
 
         loop {
@@ -857,7 +857,7 @@ impl SessionHandle {
                     truncated,
                     ..
                 } => {
-                    displays.push(crate::fs::notebook::Display {
+                    displays.push(crate::fs::journal::Display {
                         mime,
                         data,
                         bytes,
@@ -875,7 +875,7 @@ impl SessionHandle {
                     ..
                 } => {
                     // Flush any remaining live chunks BEFORE the
-                    // notebook_entry event so subscribers see the last
+                    // journal_entry event so subscribers see the last
                     // bytes streamed before the finalized cell card.
                     if let Some(chunk) = stdout_live.take() {
                         self.emit_live(LiveEvent::CellStdout {
@@ -963,7 +963,7 @@ impl SessionHandle {
         args: Vec<String>,
         timeout: Duration,
     ) -> Result<Option<ScriptRunResult>> {
-        use crate::fs::notebook::{ScriptEnvelopeRecord, ScriptStatus};
+        use crate::fs::journal::{ScriptEnvelopeRecord, ScriptStatus};
         use crate::scripts::{ScriptHandle, ScriptStatusWire};
         use tokio::sync::broadcast::error::RecvError;
 

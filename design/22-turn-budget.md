@@ -49,7 +49,7 @@ When `iterations >= MAX_ITERATIONS` and `resets_used >= MAX_RESETS`:
    the configured budget was spent, not because anything failed.
 2. Emit `LiveEvent::AgentTurnBudgetExhausted`.
 3. Break the loop. The session stays alive; the user can send a new
-   prompt to resume work. The notebook (the agent's memory) carries
+   prompt to resume work. The journal (the agent's memory) carries
    forward unchanged.
 
 ## Repetition guard
@@ -89,7 +89,7 @@ No tool is exempt from the detector.
 ## Audit log
 
 **Invariant: every dispatched tool produces exactly one primary
-notebook entry.** No exceptions, no fallbacks, no "entry-less" tools.
+journal entry.** No exceptions, no fallbacks, no "entry-less" tools.
 
 - Known tools each write their typed entry (`FileRead`, `Glob`,
   `Grep`, `PlanCreated` / `PlanUpdated` / `PlanFinished`,
@@ -109,7 +109,7 @@ The invariant is enforced at two layers:
 
 1. **Construction.** Every typed dispatcher attaches an `entry_id` on
    the happy path. When a typed dispatcher short-circuits (bad input,
-   filesystem error, permission denial, notebook-append failure) it
+   filesystem error, permission denial, journal-append failure) it
    hands back an entry-less `ToolOutcome`; `tools::dispatch` then
    writes a generic `EntryKind::ToolCall { tool, args, result }` row
    and attaches its id. The same fallback covers the unknown-tool
@@ -133,7 +133,7 @@ ml-intern uses a hard cap (300, configurable) that exits silently on
 hit, plus a doom-loop guard (threshold 3) that injects a `[SYSTEM:
 REPETITION GUARD]` user message and continues. We chose lower iteration
 limits (64 per window, 256 ceiling) with explicit soft-reset
-notebook+UI affordances, and a slightly higher doom threshold (5) to
+journal+UI affordances, and a slightly higher doom threshold (5) to
 give the model more rope before nudging. The cycle detector is
 borrowed directly — same shape, different implementation.
 
@@ -142,7 +142,7 @@ borrowed directly — same shape, different implementation.
 1. **Configurability.** All constants are hardcoded. Promote to CLI
    flag / config file only if real workloads demand it.
 2. **Resume after exhaustion.** Today the user sends a new prompt; the
-   notebook carries forward. A "continue" button that re-invokes
+   journal carries forward. A "continue" button that re-invokes
    `run_agent` with a no-op prompt is a possible future affordance.
 3. **Per-tool weights.** A `cell_run` that processes 1M rows arguably
    shouldn't cost the same iteration as a 1-byte `read`. v0 keeps the

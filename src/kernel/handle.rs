@@ -455,7 +455,7 @@ async fn output_driver<R>(
                     line.truncate(MAX_LINE_BYTES);
                 }
                 // Preserve the newline the original write contained so
-                // downstream consumers (notebook, UI) can join chunks
+                // downstream consumers (journal, UI) can join chunks
                 // without rebuilding line breaks themselves.
                 line.push('\n');
                 let Some(cell_id) = active.clone() else {

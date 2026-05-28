@@ -38,7 +38,7 @@ actually diverge from this one.
   outside the CLI front-end.
 - Async runtime is **tokio**; do not introduce a second executor.
 - Keep modules layered: `transport` (WS) → `core` (session/agent) →
-  `kernel` (sandbox/exec) → `fs` (notebook layer). Leaves used by
+  `kernel` (sandbox/exec) → `fs` (journal layer). Leaves used by
   `core`: `permissions` (gate around tool calls), `files` (read /
   glob / grep / create / edit / delete / move; pure functions over a
   workspace root), `snapshots` (pre-write copies under
@@ -47,13 +47,13 @@ actually diverge from this one.
 - Run `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, and
   `cargo test` before pushing.
 
-## Notebook & on-disk state
+## Journal & on-disk state
 
-- `.skope/sessions/<session-id>/notebook.jsonl` is the source of truth;
+- `.skope/sessions/<session-id>/journal.jsonl` is the source of truth;
   append-only.
 - No database in v0.
-- Big payloads go to `.skope/values/<handle>`; envelopes carry head preview +
-  handle, never the full bytes.
+- Handle-backed large payloads (`.skope/values/<handle>`) are deferred
+  until a real writer lands; envelopes inline previews for now.
 - Snapshots in `.skope/sessions/<session-id>/snapshots/<step_id>/` are
   written before every mode-B step; do not bypass.
 

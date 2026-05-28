@@ -116,7 +116,7 @@ real (parallel sessions on the same project). We mirror the plan
 store: capture mtime on read, refuse to write if mtime advanced. The
 caller re-reads and retries.
 
-## Notebook entries
+## Journal entries
 
 Per session, the audit trail records every backlog op the agent
 performed:
@@ -126,7 +126,7 @@ BacklogAdded   { id, item, source? }
 BacklogDropped { id, reason }
 ```
 
-`backlog.read` is a pure read; no notebook entry, no audit cost.
+`backlog.read` is a pure read; no journal entry, no audit cost.
 Mirrors how `read` / `glob` / `grep` entries work today (they record
 side effects, not lookups).
 

@@ -14,7 +14,7 @@ Three layers. One binary. One transport.
                        │
 ┌──────────────────────────────────────────────────┐
 │  Daemon (per workspace, Rust)                    │
-│  • owns notebook.jsonl (append-only)             │
+│  • owns journal.jsonl (append-only)             │
 │  • fans events out to all connected clients      │
 │  • routes approvals from any client              │
 │  • per-workspace; auto-spawned on first connect  │
@@ -43,9 +43,9 @@ Three layers. One binary. One transport.
 
 **Kernel.** One Python process per session, started inside the workspace's uv venv and confined by Landlock + seccomp. Reads exec commands on fd 3, writes envelopes on fd 4. Owns the Python namespace, nothing else.
 
-**Agent core.** Drives the loop: builds context, calls the LLM, dispatches tool calls, processes envelopes. Owns the methodology — plan-first, two modes, autonomy levels, skill loading, doom-loop detection. Stateless across restarts (rebuilds from notebook.jsonl + plan/PLAN.md + skore Project).
+**Agent core.** Drives the loop: builds context, calls the LLM, dispatches tool calls, processes envelopes. Owns the methodology — plan-first, two modes, autonomy levels, skill loading, doom-loop detection. Stateless across restarts (rebuilds from journal.jsonl + plan/PLAN.md + skore Project).
 
-**Daemon.** Per-workspace process. Owns the notebook file, the WebSocket server, and the kernel. Receives commands from clients, broadcasts events to clients, persists everything as JSONL.
+**Daemon.** Per-workspace process. Owns the journal file, the WebSocket server, and the kernel. Receives commands from clients, broadcasts events to clients, persists everything as JSONL.
 
 **Clients.** Pure views over the WebSocket stream. Web UI, VS Code webview, and sub-agent hosts all speak the same protocol; none of them holds privileged state.
 
@@ -53,7 +53,7 @@ Three layers. One binary. One transport.
 
 - **One binary.** Rust daemon + embedded Svelte SPA + bundled skope-runtime Python module. Users `skope` and a browser opens.
 - **One transport.** WebSocket for everything. No HTTP+SSE split, no stdio sub-agent variant. Same wire for web, VS Code, sub-agent.
-- **One source of truth on disk.** `notebook.jsonl` is the chat, the audit trail, and the session state. No database.
+- **One source of truth on disk.** `journal.jsonl` is the chat, the audit trail, and the session state. No database.
 - **Stateless agent.** All durable state lives on disk. The agent core re-bootstraps from disk on every invocation, which means compaction is cheap, multi-session is trivial, and sub-agent mode requires no special context.
 
 ## What lives where
@@ -63,7 +63,7 @@ Three layers. One binary. One transport.
 | Python execution + sandbox | kernel |
 | LLM provider, prompts, skills | agent core |
 | Approval routing, event fan-out | daemon |
-| Notebook persistence | daemon (writes `notebook.jsonl`) |
+| Journal persistence | daemon (writes `journal.jsonl`) |
 | UI rendering | clients |
 | Workspace venv detection | daemon (uv only in v0) |
 | Skore Project | agent core writes; daemon doesn't care |

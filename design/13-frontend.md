@@ -20,7 +20,7 @@ frontend/                       # developer-side
 │   ├── App.svelte
 │   ├── lib/
 │   │   ├── ws.ts                 # WebSocket client + reconnect
-│   │   ├── notebook.ts           # state from notebook entries
+│   │   ├── session.ts           # state from journal entries
 │   │   └── components/
 │   │       ├── Cell.svelte
 │   │       ├── CodeEditor.svelte
@@ -45,7 +45,7 @@ crates/skope-web/
 | Component | Purpose | Approx LOC |
 |---|---|---|
 | `App` | Top-level layout, WS connection | 80 |
-| `Sidebar` | Notebook entry list, navigation | 100 |
+| `Sidebar` | Journal entry list, navigation | 100 |
 | `Cell` | Header + code editor + output | 150 |
 | `CodeEditor` | CodeMirror 6 wrapper, Python mode | 100 |
 | `Envelope` | Dispatches on return type | 50 |
@@ -62,13 +62,13 @@ Total ~1000–1500 lines of Svelte for a complete v0.
 - **Minimalist.** One accent color, neutral palette, plenty of whitespace.
 - **Keyboard-first.** Enter approves, Esc cancels, Cmd-K command palette, j/k navigation.
 - **Dark mode default**, light mode toggle.
-- **Resizable panes.** Notebook | side panel (plan, skore reports, file tree).
+- **Resizable panes.** Session | side panel (plan, skore reports, file tree).
 - **Live status bar.** Kernel state, connection state, autonomy level, current cell.
 - **Subtle animations.** Output streams smoothly; no jank, no flashes.
 
 ## What v0 ships
 
-- Notebook view (cells + envelopes).
+- Session view (cells + envelopes).
 - Live streaming output from kernel.
 - Code editor with Python highlighting.
 - Approval modal with diff preview.
@@ -80,7 +80,7 @@ Total ~1000–1500 lines of Svelte for a complete v0.
 
 ## What v0 explicitly skips
 
-- Notebook export (HTML/PDF/ipynb).
+- Session export (HTML/PDF/ipynb).
 - Cell reordering.
 - Drag-and-drop.
 - Rich text editor.
@@ -107,13 +107,13 @@ For developer-only iteration, `npm run dev` proxies to skope's daemon. We docume
 - Bundle size: 300KB–1MB+ vs. Svelte's ~30–60KB.
 - CodeMirror integration forces JS interop anyway.
 - Slower first paint.
-- Smaller ecosystem for notebook-style UX (virtual scrolling, resizable panes).
+- Smaller ecosystem for session-style UX (virtual scrolling, resizable panes).
 
 The "all Rust" appeal isn't worth the costs given the one-binary outcome is identical either way.
 
 ## Why not vanilla JS
 
-Notebook UI has real state complexity (live streaming, approval modals, diff rendering). Svelte runes give us reactivity for ~5KB of runtime overhead. Hand-rolling this in vanilla JS would cost weeks.
+Session UI has real state complexity (live streaming, approval modals, diff rendering). Svelte runes give us reactivity for ~5KB of runtime overhead. Hand-rolling this in vanilla JS would cost weeks.
 
 ## Open questions
 

@@ -2,7 +2,7 @@
 //!
 //! See `design/16-planning.md` v2. The tool takes one of three ops
 //! (`create` | `update` | `finish`), mutates the on-disk `plan.md`,
-//! appends a notebook entry, and broadcasts a `PlanUpdated` live event.
+//! appends a journal entry, and broadcasts a `PlanUpdated` live event.
 //!
 //! Backlog management was previously folded in here; it now lives in
 //! the dedicated `backlog` tool (see `src/backlog/` and
@@ -36,7 +36,7 @@ use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
 use crate::core::session::{LiveEvent, PermissionOutcome};
 use crate::core::SessionHandle;
-use crate::fs::notebook::{EntryKind, GitCommitKind};
+use crate::fs::journal::{EntryKind, GitCommitKind};
 use crate::git::{commit_msg, hooks, CommitOutcome, GitRepo};
 use crate::permissions::{Autonomy, PermissionRequest};
 use crate::plans::{Plan, PlanStep, PlanStoreError, StepStatus};
@@ -81,7 +81,7 @@ pub struct PlanInput {
     /// of what the step produced.
     #[serde(default)]
     pub result: Option<String>,
-    /// `update` only: notebook entry ULIDs that produced the result.
+    /// `update` only: journal entry ULIDs that produced the result.
     #[serde(default)]
     pub refs: Option<Vec<String>>,
     /// `update` only, when `status="abandoned"`: required reason text.
@@ -120,7 +120,7 @@ fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "plan".into(),
-        description: "Manage the session plan in `plan.md`. One required field `op` (string) selects which operation to perform; the other fields are op-specific.\n\nOps and their required fields:\n- `create` — create or replace the whole plan. Requires `goal` (string) and `steps` (array of {id, question, method, risks?}). At L2 this prompts the user for approval.\n- `update` — transition one step. Requires `step_id` and `status` (one of `planned` | `approved` | `in_progress` | `done` | `abandoned`). `result` is required when `status=\"done\"`; `reason` is required when `status=\"abandoned\"`. `refs` (array of notebook entry ULIDs) is optional.\n- `finish` — close the current plan with a summary the user confirms. Requires `summary`. At L2 this prompts the user for approval.\n\nThe first call before any write/multi-cell work must be `create`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). After `finish`, the agent should call `backlog.read` to suggest the next direction.".into(),
+        description: "Manage the session plan in `plan.md`. One required field `op` (string) selects which operation to perform; the other fields are op-specific.\n\nOps and their required fields:\n- `create` — create or replace the whole plan. Requires `goal` (string) and `steps` (array of {id, question, method, risks?}). At L2 this prompts the user for approval.\n- `update` — transition one step. Requires `step_id` and `status` (one of `planned` | `approved` | `in_progress` | `done` | `abandoned`). `result` is required when `status=\"done\"`; `reason` is required when `status=\"abandoned\"`. `refs` (array of journal entry ULIDs) is optional.\n- `finish` — close the current plan with a summary the user confirms. Requires `summary`. At L2 this prompts the user for approval.\n\nThe first call before any write/multi-cell work must be `create`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). After `finish`, the agent should call `backlog.read` to suggest the next direction.".into(),
         input_schema: schema::<PlanInput>(),
     }
 }
@@ -264,7 +264,7 @@ async fn run_create(
         let created_at = if existing.created_at.is_empty() || replaced {
             // New plan: stamp a fresh created_at. (Replacing a plan also
             // resets the timestamp; the prior plan is recorded in the
-            // notebook stream.)
+            // journal stream.)
             now_str.clone()
         } else {
             existing.created_at.clone()

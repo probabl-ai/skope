@@ -23,7 +23,7 @@ Both go through the same pipeline.
 7. Atomic write: temp file + fsync + rename                (no partial writes)
 8. Run ruff format on the result                           (auto-format)
 9. (Optional) collect LSP diagnostics                      (return as tool output)
-10. Append `file_authored` entry to notebook               (with diff + rationale)
+10. Append `file_authored` entry to journal               (with diff + rationale)
 11. Emit `file.edited` event to clients
 ```
 
@@ -76,7 +76,7 @@ Before any file modification, skope snapshots the file's previous content under 
 
 UI exposes "Revert to before this step" on every `file_authored` entry. Reverting:
 1. Restores files from snapshot.
-2. Appends a `revert` entry to the notebook.
+2. Appends a `revert` entry to the journal.
 3. Does not modify history.
 
 ## Diff in the approval
@@ -114,7 +114,7 @@ pyproject.toml      # for `uv add` only
 .gitignore
 ```
 
-Outside this list, even at L3 the permission is `ask`. Configurable via `state/config.toml`.
+Outside this list, even at L3 the permission is `ask`. Configurable via `daemon/config.toml`.
 
 ## Post-edit feedback
 

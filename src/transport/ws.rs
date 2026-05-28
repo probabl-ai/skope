@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::core::ops::{dispatch, OpOutcome};
 use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
-use crate::fs::notebook::Entry;
+use crate::fs::journal::Entry;
 use crate::transport::proto::{Event, Op};
 
 pub async fn drive<S>(state: SessionHandle, ws: WebSocketStream<S>) -> Result<()>
@@ -40,7 +40,7 @@ where
             broadcast_msg = next_broadcast => {
                 match broadcast_msg {
                     Some(Ok(entry)) => {
-                        let ev = Event::NotebookEntry { entry: Box::new(entry) };
+                        let ev = Event::JournalEntry { entry: Box::new(entry) };
                         if send_event(&mut writer, &ev).await.is_err() {
                             break;
                         }

@@ -23,7 +23,7 @@ The model can also force a prompt at L2 by setting `require_approval: true` on a
 
 Two commitments are never auto-approved:
 
-1. **Writes outside the path allow-list.** Anything outside the writable list is `deny` at both L2 and L3. The user can grow the list via "allow always" rules persisted to `state/permissions.json`.
+1. **Writes outside the path allow-list.** Anything outside the writable list is `deny` at both L2 and L3. The user can grow the list via "allow always" rules persisted to `daemon/permissions.json`.
 2. **Tool calls with `require_approval: true`.** The model can mark any write call as needing approval; the gate honors it at every level.
 
 ## How the level surfaces in the protocol
@@ -33,7 +33,7 @@ Client sends:
 {"op": "set_autonomy", "level": "L2"}
 ```
 
-Daemon updates session state, appends an `autonomy_changed` notebook entry, and broadcasts it.
+Daemon updates session state, appends an `autonomy_changed` journal entry, and broadcasts it.
 
 Any client can change the level. Last write wins.
 
@@ -42,7 +42,7 @@ Any client can change the level. Last write wins.
 At L2 and L3 the user can't catch every change in real time. The daemon snapshots files before every mode-B step (under `snapshots/`). The UI exposes a per-step "revert" button in a future iteration. Snapshots include:
 
 - Workspace files touched by the step
-- The notebook entry that initiated the step
+- The journal entry that initiated the step
 
 ## Path allow-list
 
@@ -58,7 +58,7 @@ pyproject.toml      # for `uv add` only, via package manager
 ```
 
 Outside this list, even L3 hard-denies. `experiments/` is the agent's
-scratch home; the old `notebooks/<session-id>/**` allow-list entry was
+scratch home; the old `sessions/<session-id>/**` allow-list entry was
 removed when skope state moved under `.skope/` (the agent has no
 business writing inside its own state dir). Configurable via
 `.skope/daemon/config.toml` in a follow-up; v0 is hardcoded.
@@ -69,5 +69,5 @@ Levels are the coarse knob. The permission tuple model (see `06-permissions.md`)
 
 ## Open questions
 
-1. **Per-session vs per-workspace default level.** (Lean: per-workspace setting in `state/config.toml`, override per-session via WS.)
+1. **Per-session vs per-workspace default level.** (Lean: per-workspace setting in `daemon/config.toml`, override per-session via WS.)
 2. **Auto-promotion**: should the agent suggest moving from L2 to L3 once N runs pass cleanly? (Lean: no auto-promotion v0; explicit user action.)

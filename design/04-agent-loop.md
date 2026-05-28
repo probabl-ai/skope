@@ -7,7 +7,7 @@ Plan-first. Two modes: cell exploration (Mode A) and file authoring (Mode B). Th
 ```
 1. User intent → append `user_intent` entry
 2. Bootstrap context:
-     - read recent notebook entries
+     - read recent journal entries
      - read plan/PLAN.md
      - read data/README.md if it exists
      - list skore Project keys
@@ -17,7 +17,7 @@ Plan-first. Two modes: cell exploration (Mode A) and file authoring (Mode B). Th
      for each tool call:
        - check permission (auto-allow, ask, deny)
        - if approval needed → wait
-       - dispatch tool, append result to notebook
+       - dispatch tool, append result to journal
      loop to step 3
    Else:
      turn complete; idle until next user intent
@@ -71,7 +71,7 @@ Every meaningful intent starts with a plan:
 1. User intent arrives.
 2. Agent emits `plan_proposed` with steps (each a `cell` or `file_author` or `skill` invocation).
 3. Approval (per autonomy level).
-4. Execute steps; envelopes append to notebook.
+4. Execute steps; envelopes append to journal.
 5. End-of-plan: agent emits a summary turn; may propose follow-up plan.
 
 A plan is not a contract on *what code to write* — it's a contract on *what kinds of actions happen*. The agent can change individual cells/files within the plan based on outputs, but cannot escalate from Mode A to Mode B without a new plan.
@@ -80,7 +80,7 @@ A plan is not a contract on *what code to write* — it's a contract on *what ki
 
 The agent has no in-process memory between sub-agent invocations or daemon restarts. It re-bootstraps each turn:
 
-- `notebook.jsonl` → recent entries (subject to context budget)
+- `journal.jsonl` → recent entries (subject to context budget)
 - `plan/PLAN.md` → narrative methodology state
 - `skore Project` → list of experiments, last diagnosis
 - `data/README.md` → data audit summary
@@ -89,12 +89,12 @@ All durable state lives on disk. The agent loop reads what it needs and builds c
 
 ## What the loop does *not* own
 
-- **Persistence** — daemon owns `notebook.jsonl` writes.
+- **Persistence** — daemon owns `journal.jsonl` writes.
 - **Kernel** — daemon spawns and supervises it.
-- **UI** — clients render notebook entries.
+- **UI** — clients render journal entries.
 - **Approval routing** — daemon broadcasts requests, collects first response.
 
-The loop is pure logic: `(notebook state, user intent) → tool calls → notebook entries`.
+The loop is pure logic: `(journal state, user intent) → tool calls → journal entries`.
 
 ## Open questions
 

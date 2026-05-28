@@ -2,7 +2,7 @@
 //!
 //! One `run_agent` invocation:
 //! 1. Append the user's prompt as a `user_intent` entry.
-//! 2. Loop: build the message list from the notebook, stream a provider
+//! 2. Loop: build the message list from the journal, stream a provider
 //!    turn (with exponential-backoff retries on transient errors), emit
 //!    `LiveEvent::AgentToken` for deltas, accumulate text. If the turn
 //!    ends with text, append `agent_text`; if it ends with a tool_use,
@@ -27,7 +27,7 @@ use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, Pro
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
 use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
-use crate::fs::notebook::EntryKind;
+use crate::fs::journal::EntryKind;
 
 /// Tool-iteration budget per "window". Once the loop hits this, it
 /// soft-resets (up to `MAX_RESETS` times) before terminating. See
@@ -46,7 +46,7 @@ const INITIAL_BACKOFF_MS: u64 = 500;
 /// This can happen when:
 /// - the agent ends a turn with text-only and no plan/warnings are
 ///   injected (empty plan path),
-/// - a notebook entry between iterations happens to be Assistant-typed
+/// - a journal entry between iterations happens to be Assistant-typed
 ///   without producing any trailing user content.
 ///
 /// Safety net: if the last message is Assistant, append a one-line user
@@ -170,7 +170,7 @@ async fn run_agent_inner(
     let mut tool_calls: u32 = 0;
     // Count of tool dispatches that returned `is_error = true`. Surfaced
     // on the closing `AgentTurn` entry so the user (and a future agent
-    // re-reading the notebook) can see how much of a turn went into
+    // re-reading the journal) can see how much of a turn went into
     // recovering from failures. No feedback to the loop — pure
     // observation, structurally unable to drive a runaway.
     let mut tool_errors: u32 = 0;
@@ -192,7 +192,7 @@ async fn run_agent_inner(
     'outer: loop {
         if iterations >= cfg.max_iterations {
             // Window exhausted. Soft-reset up to MAX_RESETS times: write
-            // a notebook entry the model will see on the next turn,
+            // a journal entry the model will see on the next turn,
             // nudge it with a user-intent message, rearm the doom
             // detector, zero the per-window counter, and keep looping.
             // Past MAX_RESETS, write `TurnBudgetExhausted` (NOT an
@@ -396,7 +396,7 @@ async fn run_agent_inner(
         }
 
         // Invariant: every dispatched tool writes exactly one primary
-        // notebook entry. Known tools write their typed entry
+        // journal entry. Known tools write their typed entry
         // (FileRead, Glob, PlanUpdated, BacklogRead, CellExec, …); the
         // unknown-tool branch writes a generic `ToolCall`. No tool is
         // allowed to leave the dispatcher entry-less — without an
@@ -407,7 +407,7 @@ async fn run_agent_inner(
         // exhaustive catch-all). See `design/22-turn-budget.md`.
         debug_assert!(
             outcome.entry_id.is_some(),
-            "tool `{tool_name}` returned no notebook entry id; every dispatch must produce one entry"
+            "tool `{tool_name}` returned no journal entry id; every dispatch must produce one entry"
         );
 
         // Doom-loop check, keyed on the *outcome class*, not the raw

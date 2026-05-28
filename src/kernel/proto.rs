@@ -68,8 +68,8 @@ pub enum KernelEnvelope {
     Diagnostic { message: String },
 }
 
-/// Mirror of `fs::notebook::CellStatus` on the wire to avoid a cross-layer
-/// dependency. Translated to the notebook type in `core`.
+/// Mirror of `fs::journal::CellStatus` on the wire to avoid a cross-layer
+/// dependency. Translated to the journal type in `core`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CellStatusWire {
@@ -79,7 +79,7 @@ pub enum CellStatusWire {
 }
 
 /// Human-facing cell return preview. Sent by the kernel; the host attaches
-/// it verbatim to `fs::notebook::ResultValue`.
+/// it verbatim to `fs::journal::ResultValue`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResultPayload {
     #[serde(rename = "type")]

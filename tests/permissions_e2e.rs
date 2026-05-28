@@ -4,7 +4,7 @@
 //! - `Op::SetAutonomy` toggles the level and broadcasts `AutonomyChanged`.
 //! - Bad level strings return an `error` event.
 //! - `Op::ApprovePermission` for a non-existent request is a silent no-op
-//!   (no error event, no notebook write).
+//!   (no error event, no journal write).
 //!
 //! Full file-tool flows are exercised in commits 3-5; this commit covers
 //! only the framework.
@@ -12,7 +12,7 @@
 mod common;
 
 use common::{next_event, send_op, Daemon};
-use skope::fs::notebook::{read_all, EntryKind, PermissionDecisionKind};
+use skope::fs::journal::{read_all, EntryKind, PermissionDecisionKind};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -37,13 +37,13 @@ async fn set_autonomy_persists_and_broadcasts() {
     let _ = next_event(&mut ws).await;
 
     send_op(&mut ws, &Op::SetAutonomy { level: "L3".into() }).await;
-    // Expect the `autonomy_changed` notebook entry and the live broadcast,
-    // order is "notebook_entry first" because append writes before live.
+    // Expect the `autonomy_changed` journal entry and the live broadcast,
+    // order is "journal_entry first" because append writes before live.
     let mut saw_entry = false;
     let mut saw_broadcast = false;
     for _ in 0..4 {
         match next_event(&mut ws).await {
-            Event::NotebookEntry { entry } => {
+            Event::JournalEntry { entry } => {
                 if let EntryKind::AutonomyChanged { from, to } = entry.kind {
                     assert_eq!(from, "L2");
                     assert_eq!(to, "L3");
@@ -60,16 +60,16 @@ async fn set_autonomy_persists_and_broadcasts() {
             break;
         }
     }
-    assert!(saw_entry, "no autonomy_changed entry on the notebook");
+    assert!(saw_entry, "no autonomy_changed entry on the journal");
     assert!(saw_broadcast, "no autonomy_changed live event");
 
-    // On-disk notebook records the change.
-    let on_disk = read_all(daemon.paths.notebook_file(&daemon.session)).unwrap();
+    // On-disk journal records the change.
+    let on_disk = read_all(daemon.paths.journal_file(&daemon.session)).unwrap();
     assert!(
         on_disk
             .iter()
             .any(|e| matches!(&e.kind, EntryKind::AutonomyChanged { to, .. } if to == "L3")),
-        "notebook missing autonomy_changed entry"
+        "journal missing autonomy_changed entry"
     );
 
     daemon.shutdown().await;

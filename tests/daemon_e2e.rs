@@ -3,7 +3,7 @@
 mod common;
 
 use common::{next_event, send_op, Daemon};
-use skope::fs::notebook::{read_all, EntryKind};
+use skope::fs::journal::{read_all, EntryKind};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -50,7 +50,7 @@ async fn daemon_handles_full_protocol() {
     let (mut seen_entry, mut seen_pong) = (false, false);
     for _ in 0..4 {
         match next_event(&mut a).await {
-            Event::NotebookEntry { entry } => match entry.kind {
+            Event::JournalEntry { entry } => match entry.kind {
                 EntryKind::UserIntent { text } => {
                     assert_eq!(text, "hello world");
                     seen_entry = true;
@@ -67,7 +67,7 @@ async fn daemon_handles_full_protocol() {
     assert!(seen_entry, "client A never received its appended entry");
     assert!(seen_pong, "no pong received");
 
-    let on_disk = read_all(daemon.paths.notebook_file(&daemon.session)).unwrap();
+    let on_disk = read_all(daemon.paths.journal_file(&daemon.session)).unwrap();
     assert_eq!(on_disk.len(), 1);
 
     // Client B: late subscriber replays + sees subsequent broadcast.
@@ -75,7 +75,7 @@ async fn daemon_handles_full_protocol() {
     send_op(&mut b, &Op::Subscribe { from: None }).await;
     let (replayed_entry, replayed_count) =
         match (next_event(&mut b).await, next_event(&mut b).await) {
-            (Event::NotebookEntry { entry }, Event::Subscribed { replayed, .. }) => {
+            (Event::JournalEntry { entry }, Event::Subscribed { replayed, .. }) => {
                 (entry, replayed)
             }
             (x, y) => panic!("unexpected pair: {x:?} {y:?}"),
@@ -112,7 +112,7 @@ async fn daemon_handles_full_protocol() {
     let mut got_second = false;
     for _ in 0..4 {
         match next_event(&mut b).await {
-            Event::NotebookEntry { entry } => {
+            Event::JournalEntry { entry } => {
                 if let EntryKind::AgentText { text } = entry.kind {
                     assert_eq!(text, "second");
                     got_second = true;

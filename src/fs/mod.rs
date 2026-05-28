@@ -1,8 +1,8 @@
-//! On-disk layout: per-session notebooks plus shared workspace state.
+//! On-disk layout: per-session journals plus shared workspace state.
 //!
-//! See `design/02-notebook-format.md` for the canonical layout.
+//! See `design/02-journal-format.md` for the canonical layout.
 
 pub mod daemon;
-pub mod notebook;
+pub mod journal;
 pub mod render;
 pub mod session;

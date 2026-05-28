@@ -108,15 +108,15 @@ issuing the commit.
 - **Hooks fail** → abandon the step transition. The step stays
   `InProgress`, and the hook stderr is surfaced to the agent both via
   the tool result (next-turn context) and via a `git_commit_failed`
-  notebook entry. The agent reads the notebook on every turn, so no
+  journal entry. The agent reads the journal on every turn, so no
   extra field on `PlanStep` is needed.
 
 If `pre-commit` itself is not installed in the workspace's venv, hooks
 are skipped silently — the workspace doesn't actually use them.
 
-## Notebook entries
+## Journal entries
 
-New `EntryKind` variants written to `notebook.jsonl`:
+New `EntryKind` variants written to `journal.jsonl`:
 
 ```jsonc
 {

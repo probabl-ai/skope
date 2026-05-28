@@ -45,7 +45,7 @@ script_run {
 }
 ```
 
-Output is the same shape as `cell_run` — a rendered notebook entry —
+Output is the same shape as `cell_run` — a rendered journal entry —
 but for a distinct `<script_exec>` kind:
 
 ```xml
@@ -130,7 +130,7 @@ workspace-relative script path. A user can grant
 "`allow_session` on `script_run` scope `experiments/*.py`"
 independently of cell approvals.
 
-## Notebook & rendering
+## Journal & rendering
 
 Three new `EntryKind` variants:
 
@@ -164,7 +164,7 @@ SIGTERM → 2 s → SIGKILL on the child's pgid. Idempotent.
 - **Detached / fire-and-forget jobs.** The tool blocks until exit,
   timeout, or cancel.
 - **Parallelism.** One execution slot, shared with cells.
-- **Periodic progress entries in the notebook.** Only `ScriptStarted`
+- **Periodic progress entries in the journal.** Only `ScriptStarted`
   + final `ScriptExec` (or `ScriptAborted`) are persisted. Live
   progress goes through the non-persisted live event channel.
 - **`.gitignore` filtering of the path.** The agent explicitly named a

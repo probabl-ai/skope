@@ -1,6 +1,6 @@
 # skope
 
-LLM-native sandboxed notebook with a plan-first agent. Single Rust binary,
+LLM-native sandboxed Python session with a plan-first agent. Single Rust binary,
 WebSocket transport, append-only on-disk state.
 
 Design docs live in [`design/`](design/README.md). Contribution rules live in

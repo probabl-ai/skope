@@ -15,7 +15,7 @@ use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
 use crate::backlog::{BacklogItem, BacklogStoreError};
 use crate::core::session::{LiveEvent, PermissionOutcome};
 use crate::core::SessionHandle;
-use crate::fs::notebook::EntryKind;
+use crate::fs::journal::EntryKind;
 use crate::permissions::PermissionRequest;
 
 // --- inputs -------------------------------------------------------------
@@ -251,7 +251,7 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
         backlog.dropped().collect()
     };
     // Audit entry: backlog reads used to be entry-less, which meant a
-    // model spinning on `backlog(op="read")` left zero notebook trace.
+    // model spinning on `backlog(op="read")` left zero journal trace.
     // Counts only — the backlog file is the durable record. See
     // `design/22-turn-budget.md`.
     let open_count = backlog.open().count();

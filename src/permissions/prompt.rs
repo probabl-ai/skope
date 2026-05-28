@@ -8,7 +8,7 @@
 //! 4. `core::ops` calls `resolve(request_id, decision)`; the first call
 //!    wins (subsequent calls are no-ops).
 //!
-//! The prompter does not write notebook entries itself; the caller owns
+//! The prompter does not write journal entries itself; the caller owns
 //! that to keep IO concerns layered.
 
 use std::collections::HashMap;

@@ -1,9 +1,9 @@
-# Notebook format
+# Journal format
 
-The notebook **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, under skope's hidden state dir.
+The journal **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, under skope's hidden state dir.
 
 ```
-.skope/sessions/<session-id>/notebook.jsonl
+.skope/sessions/<session-id>/journal.jsonl
 ```
 
 No database. Reading top to bottom reconstructs everything.
@@ -26,7 +26,7 @@ Session folders are normal directories — copyable if a user wants to archive o
 ## Two views of the same data
 
 ```
-notebook.jsonl              ← machine-friendly, append-only, full fidelity
+journal.jsonl              ← machine-friendly, append-only, full fidelity
         │
         │ renderer
         ▼
@@ -72,7 +72,7 @@ Note the last line: the inner `id` ("B1") is a backlog item id, independent of t
 
 ## XML rendering (for the LLM)
 
-The renderer is a streaming function: it walks entries in order and yields tagged blocks. Callers concatenate (whole-notebook render) or stream into a budget-aware buffer. Tags use lowercase snake_case. Attributes for IDs and metadata; element bodies for content.
+The renderer is a streaming function: it walks entries in order and yields tagged blocks. Callers concatenate (whole-journal render) or stream into a budget-aware buffer. Tags use lowercase snake_case. Attributes for IDs and metadata; element bodies for content.
 
 ```xml
 <user_intent id="01J...">
@@ -144,11 +144,11 @@ Skope owns one hidden directory at the workspace root, `.skope/`. The user's pro
 └── .skope/                # skope internals — git-ignored
     ├── sessions/
     │   ├── 2026-05-24-143012-bright-fox/
-    │   │   ├── notebook.jsonl
+    │   │   ├── journal.jsonl
     │   │   ├── plan.md
     │   │   └── snapshots/<step_id>/   # per-step file snapshots
     │   └── 2026-05-24-160155-quiet-river/
-    │       └── notebook.jsonl
+    │       └── journal.jsonl
     └── daemon/
         ├── permissions.json   # persisted permission rules
         ├── config.toml        # workspace config
@@ -162,11 +162,11 @@ Everything under `.skope/` is runtime state and is ignored by git via a single l
 /.skope/
 ```
 
-If a user wants to commit a session's notebook to share it, they can copy the relevant `notebook.jsonl` out to a versioned location — but the default is "ephemeral state, off the radar."
+If a user wants to commit a session to share it, they can copy the relevant `journal.jsonl` out to a versioned location — but the default is "ephemeral state, off the radar."
 
 ## Open questions
 
 1. Rich format (versioned, schema'd) vs. naive JSONL — defer. v0 is naive JSONL; if the schema needs versioning we add a `v:` field on every entry.
-2. Notebook size growth — defer. JSONL is cheap. Real format design comes when we feel pain.
-3. Branching/forking the notebook — explicitly deferred (see core-ideas.md).
+2. Journal size growth — defer. JSONL is cheap. Real format design comes when we feel pain.
+3. Branching/forking the journal — explicitly deferred (see core-ideas.md).
 4. Handle-backed large payloads (`values/<handle>`) — deferred until a real writer lands. Sharing-across-sessions question revisits when the first writer appears.

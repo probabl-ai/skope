@@ -60,7 +60,7 @@ impl Snapshots {
 
     /// Record a pre-create snapshot (file did not exist). Returns the
     /// fresh `step_id`. Caller is expected to attach this id to the
-    /// notebook entry it appends afterwards (via `attach_entry_id`).
+    /// journal entry it appends afterwards (via `attach_entry_id`).
     pub fn record_pre_create(&self, rel_path: &str) -> Result<String> {
         let step_id = Ulid::new().to_string();
         let step_dir = self.root.join(&step_id);
@@ -114,7 +114,7 @@ impl Snapshots {
         Ok(step_id)
     }
 
-    /// Update an existing manifest with the entry_id of the notebook
+    /// Update an existing manifest with the entry_id of the journal
     /// entry that records this step. Safe to skip — the manifest stays
     /// readable without it; this is purely cross-referencing.
     pub fn attach_entry_id(&self, step_id: &str, entry_id: &str) -> Result<()> {

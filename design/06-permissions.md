@@ -21,7 +21,7 @@ gate.check(tool, scope, request) -> Allow | NeedsPrompt | Deny
 
 Three sources contribute to the decision (most specific first):
 
-1. **Persisted "always" rules** in `state/permissions.json`.
+1. **Persisted "always" rules** in `daemon/permissions.json`.
 2. **Session rules** added at runtime ("allow this session").
 3. **Built-in autonomy table** for the current level.
 
@@ -51,7 +51,7 @@ never a prompt.
 
 When the gate emits `NeedsPrompt`, the daemon broadcasts a
 `permission_pending` live event with a `request_id`, appends a
-`permission_request` notebook entry, and waits for any client to
+`permission_request` journal entry, and waits for any client to
 respond. The first client wins.
 
 ```jsonc
@@ -63,12 +63,12 @@ respond. The first client wins.
 
 - `allow_once` — proceed with this single call.
 - `allow_session` — add an in-memory rule covering `(tool, scope)`.
-- `allow_always` — persist the rule to `state/permissions.json`.
+- `allow_always` — persist the rule to `daemon/permissions.json`.
 - `deny` — abort the tool call; the agent receives the denial as the
   tool result.
 
 Each response also appends a `permission_decision` entry so the
-notebook records what happened.
+journal records what happened.
 
 ## Persistence
 
@@ -100,14 +100,14 @@ pyproject.toml
 Reads are not restricted by path (apart from a small block-list for
 `.git/**`, `.skope/**`, `.venv/**`, `target/**`, `node_modules/**`,
 and dotfiles under hidden directories). `.skope/` is excluded because
-that's skope's own state: the notebook log is surfaced through the
+that's skope's own state: the journal is surfaced through the
 context builder, not through raw file reads.
 
 ## What's not a permission
 
 - **Loop-internal decisions** (doom-loop detection, compaction triggers)
   are not permission events.
-- **Notebook reads** are not gated.
+- **Journal reads** are not gated.
 - **Kernel internal events** (stdout chunks, display data) are not gated.
   Only tool calls are.
 

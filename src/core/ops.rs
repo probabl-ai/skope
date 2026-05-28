@@ -2,7 +2,7 @@
 //!
 //! Translates an incoming `Op` into an `OpOutcome` (events to send, plus an
 //! optional subscription installation). The only side effect performed here
-//! is `SessionHandle::append`, which writes to the notebook and broadcasts
+//! is `SessionHandle::append`, which writes to the journal and broadcasts
 //! to subscribers. WS / IO concerns stay in `transport::ws`.
 
 use tokio::sync::broadcast;
@@ -10,7 +10,7 @@ use tracing::{debug, error, info_span, warn, Instrument};
 use ulid::Ulid;
 
 use crate::core::session::SessionHandle;
-use crate::fs::notebook::{Entry, PermissionDecisionKind};
+use crate::fs::journal::{Entry, PermissionDecisionKind};
 use crate::kernel::proto::KernelCommand;
 use crate::permissions::{Autonomy, Decision};
 use crate::transport::proto::{Event, Op};
@@ -222,7 +222,7 @@ fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
     let replay: Vec<Event> = slice
         .iter()
         .cloned()
-        .map(|entry| Event::NotebookEntry {
+        .map(|entry| Event::JournalEntry {
             entry: Box::new(entry),
         })
         .collect();
@@ -242,7 +242,7 @@ fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
 mod tests {
     use super::*;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::notebook::EntryKind;
+    use crate::fs::journal::EntryKind;
     use crate::fs::session::{SessionId, WorkspacePaths};
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Gate, PermissionStore};

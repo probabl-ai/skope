@@ -99,8 +99,8 @@ impl WorkspacePaths {
         self.sessions_dir().join(id.as_str())
     }
 
-    pub fn notebook_file(&self, id: &SessionId) -> PathBuf {
-        self.session_dir(id).join("notebook.jsonl")
+    pub fn journal_file(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("journal.jsonl")
     }
 
     pub fn plan_file(&self, id: &SessionId) -> PathBuf {
@@ -158,8 +158,8 @@ mod tests {
             PathBuf::from("/tmp/ws/.skope/sessions/2026-05-24-143012-bright-fox")
         );
         assert_eq!(
-            ws.notebook_file(&id),
-            PathBuf::from("/tmp/ws/.skope/sessions/2026-05-24-143012-bright-fox/notebook.jsonl")
+            ws.journal_file(&id),
+            PathBuf::from("/tmp/ws/.skope/sessions/2026-05-24-143012-bright-fox/journal.jsonl")
         );
         assert_eq!(ws.daemon_dir(), PathBuf::from("/tmp/ws/.skope/daemon"));
         // backlog.md remains at the workspace root — it ships in git

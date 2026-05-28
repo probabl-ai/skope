@@ -1,6 +1,6 @@
 # skope — core ideas
 
-A single-binary, LLM-native notebook with a built-in agent. Sandboxed
+A single-binary, LLM-native Python session with a built-in agent. Sandboxed
 Python execution, plan-first agentic workflow, no MCP, pure CodeAct.
 
 This document captures the design ideas that came out of the planning
@@ -11,10 +11,10 @@ foundation we want to preserve across implementation iterations.
 
 ## What skope is
 
-- **One binary.** You run `skope` and you get a notebook UX in your
+- **One binary.** You run `skope` and you get a session UX in your
   browser with an embedded agent. There is no separate CLI tool, no
   daemon to install, no Jupyter to launch.
-- **A notebook, not a CLI.** The notebook is the product surface. The
+- **A session, not a CLI.** The session is the product surface. The
   kernel, the sandbox, and the agent are implementation details.
 - **LLM-native from the beginning.** The agent is not a plugin. The
   protocol, the result envelopes, the audit trail are all designed
@@ -30,7 +30,7 @@ foundation we want to preserve across implementation iterations.
 - Not a `.ipynb` compatibility layer. We do not preserve the Jupyter
   wire protocol, file format, or extension ecosystem.
 - Not a multi-tenant cloud service. One host, one user, one binary.
-- Not a CLI for scripting other tools. `skope` is the notebook.
+- Not a CLI for scripting other tools. `skope` is the journal.
 - Not a multi-language runtime in v0. Python only. Rust cells and
   other languages are out of scope until v1+.
 
@@ -65,7 +65,7 @@ fds 3/4 inherited as the command/result channel.
 
 ### 3. Plan-first agent loop
 
-The agent does **not** drive the notebook step-by-step from the
+The agent does **not** drive the journal step-by-step from the
 user's first instruction. Instead:
 
 1. User instructs.
@@ -120,7 +120,7 @@ checkpoints, fork-from-state, parallel fan-out — is **explicitly
 deferred** from v0. The branching primitive (Rust `fork(2)` with
 discipline, CRIU, or hybrid) is the hardest design decision in the
 project, and we want real workload data before locking it in. v0
-ships linear notebook only.
+ships linear sessions only.
 
 ---
 
@@ -135,7 +135,7 @@ the first `fork(N)` returns, and there is no public restore-from-
 checkpoint primitive. The MCP agent example in sandlock's own repo
 runs `Sandbox::run([python3, -c, script])` per tool call — fresh
 process every time. That model loses warm imports and is not what
-we want for interactive notebook UX. The minimum confinement
+we want for interactive session UX. The minimum confinement
 primitives we actually need (Landlock filesystem + network rules
 plus a seccomp deny filter) are small enough to own outright. We
 revisit this decision if sandlock grows a long-lived-template API
@@ -167,7 +167,7 @@ MCP adds an indirection that doesn't pay rent in our setting.
 
 ### Why we report effects, not just stdout
 
-An LLM driving a notebook needs to know not just *what was printed*
+An LLM driving a session needs to know not just *what was printed*
 but *what the cell did*: which files changed, whether the network
 was touched, whether a subprocess was spawned. This audit trail is
 the cheapest way to give the agent grounded context about the
@@ -352,7 +352,7 @@ Things we are not building in v0 still inform the architecture:
   touching the rest of the system.
 - **Presenters**: kept as a trait + stub so adding a real
   presenter is a self-contained patch.
-- **Notebook on-disk format**: kept behind a `skope-store` trait so
+- **Journal on-disk format**: kept behind a `skope-store` trait so
   the JSONL crash log can be swapped for a real graph format.
 - **Custom seccomp handlers** for fine-grained effects: structure
   the effects accumulator as a streaming consumer so adding a
@@ -390,7 +390,7 @@ Things we are not building in v0 still inform the architecture:
 | Default profile | Safe (read sysdirs, write workspace only, no net) |
 | Effects v0 | Coarse: network from approvals, fs from workspace diff, subprocess off |
 | Presentation v0 | Stub trait; rich presenters deferred |
-| Notebook format | Append-only JSONL for v0; real format designed later |
+| Journal format | Append-only JSONL for v0; real format designed later |
 | macOS | Dev mode, no confinement, loud banner |
 | Linux requirement | ≥ 5.13 (Landlock); target ≥ 6.7 for TCP rules |
 | Future forking | Reconsider CRIU and Rust-fork-with-discipline when we have real workloads |

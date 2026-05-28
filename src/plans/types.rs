@@ -56,7 +56,7 @@ pub struct PlanStep {
     /// One-line summary of what the step produced (filled on `done`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub result: String,
-    /// Raw ULIDs of notebook entries that produced the step's outcome.
+    /// Raw ULIDs of journal entries that produced the step's outcome.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refs: Vec<String>,
     /// Required when status is `abandoned`.

@@ -12,7 +12,7 @@ host agent  ──[WebSocket]──→  skope daemon  ──→ kernel + loop
                   └── browser + VS Code can also be attached
 ```
 
-The host is just another client. It receives notebook entries, can issue prompts, can approve.
+The host is just another client. It receives journal entries, can issue prompts, can approve.
 
 ## Invocation
 
@@ -26,7 +26,7 @@ Or relies on the daemon being auto-spawned when the host opens its WebSocket. Ei
 
 ## What the host sees
 
-- The full notebook stream as `notebook_entry` events.
+- The full journal stream as `journal_entry` events.
 - Approval requests as `approval_required` events. The host decides how to surface these to its user (or whether to auto-approve based on its own policy).
 - Errors and kernel state.
 
@@ -58,7 +58,7 @@ Skope doesn't constrain the choice. Skope only guarantees: *every* gated action 
 A host can attach simultaneously with a browser. Both receive events; either can approve. This is useful for "host runs the agent; human watches in browser":
 
 - Host attaches, sends `prompt`.
-- Human opens browser to skope's URL, sees the notebook live.
+- Human opens browser to skope's URL, sees the journal live.
 - Approvals can come from either side — first response wins.
 - If the human disconnects, host keeps running.
 

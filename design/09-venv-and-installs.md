@@ -17,7 +17,7 @@ A trait so additional managers slot in without touching the agent core:
 
 ```rust
 trait VenvManager {
-    /// Stable identifier used in notebook entries and logs ("uv", "pixi").
+    /// Stable identifier used in journal entries and logs ("uv", "pixi").
     fn kind(&self) -> &'static str;
     fn interpreter_path(&self) -> PathBuf;
     fn site_packages_paths(&self) -> Vec<PathBuf>;
@@ -35,7 +35,7 @@ Selection is done by a free function `venv::detect(workspace) -> Box<dyn VenvMan
 
 On daemon startup, in order:
 
-1. If `state/config.toml` pins a manager + interpreter, use it.
+1. If `daemon/config.toml` pins a manager + interpreter, use it.
 2. Else if `pixi.toml` (or `pyproject.toml` with a `[tool.pixi]` section)
    plus `pixi.lock` exist → use **pixi**.
 3. Else if `pyproject.toml` plus `uv.lock` exist → use **uv**.
@@ -114,7 +114,7 @@ After a successful `package_install` / `package_remove`:
        site.addsitedir(p)
    importlib.invalidate_caches()
    ```
-4. Daemon appends a `site_reloaded` entry to `notebook.jsonl`.
+4. Daemon appends a `site_reloaded` entry to `journal.jsonl`.
 
 This makes **new imports** of newly installed packages work without
 restart. Caveats, surfaced to the agent in the tool's return value:

@@ -80,7 +80,7 @@ Skills are discovered from these locations, in order:
 1. **Built-in** — bundled in the binary.
 2. **Workspace** — `skills/**/SKILL.md` in the current workspace.
 3. **User** — `~/.config/skope/skills/**/SKILL.md`.
-4. **Project-config paths** — anything listed in `state/config.toml`.
+4. **Project-config paths** — anything listed in `daemon/config.toml`.
 
 Later sources override earlier ones (same `name` → most specific wins).
 

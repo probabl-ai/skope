@@ -3,7 +3,7 @@
 use std::env;
 use std::path::PathBuf;
 
-use skope::fs::notebook::{read_all, Entry, EntryKind, NotebookWriter, PlanStep};
+use skope::fs::journal::{read_all, Entry, EntryKind, JournalWriter, PlanStep};
 use skope::fs::render::render_all;
 use skope::fs::session::{SessionId, WorkspacePaths};
 use ulid::Ulid;
@@ -19,7 +19,7 @@ fn tmp_workspace() -> WorkspacePaths {
 fn write_read_render() {
     let ws = tmp_workspace();
     let id = SessionId::new_now().unwrap();
-    let writer = NotebookWriter::for_session(&ws, &id).unwrap();
+    let writer = JournalWriter::for_session(&ws, &id).unwrap();
 
     writer
         .append(
@@ -40,7 +40,7 @@ fn write_read_render() {
         )
         .unwrap();
 
-    let path = ws.notebook_file(&id);
+    let path = ws.journal_file(&id);
     let entries = read_all(&path).unwrap();
     assert_eq!(entries.len(), 2);
 
@@ -54,7 +54,7 @@ fn write_read_render() {
 fn agent_turn_tool_errors_roundtrips() {
     let ws = tmp_workspace();
     let id = SessionId::new_now().unwrap();
-    let writer = NotebookWriter::for_session(&ws, &id).unwrap();
+    let writer = JournalWriter::for_session(&ws, &id).unwrap();
 
     writer
         .append(
@@ -71,7 +71,7 @@ fn agent_turn_tool_errors_roundtrips() {
         )
         .unwrap();
 
-    let entries = read_all(ws.notebook_file(&id)).unwrap();
+    let entries = read_all(ws.journal_file(&id)).unwrap();
     assert_eq!(entries.len(), 1);
     match &entries[0].kind {
         EntryKind::AgentTurn {
@@ -92,11 +92,11 @@ fn agent_turn_tool_errors_roundtrips() {
 
 #[test]
 fn agent_turn_without_tool_errors_field_deserializes_from_old_jsonl() {
-    // Old notebook lines won't have `tool_errors`. Construct the JSONL
+    // Old journal lines won't have `tool_errors`. Construct the JSONL
     // line by hand and parse it through the production reader.
     let ws = tmp_workspace();
     let id = SessionId::new_now().unwrap();
-    let path = ws.notebook_file(&id);
+    let path = ws.journal_file(&id);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let line = r#"{"id":"01OLD","ts":"2026-01-01T00:00:00Z","kind":{"type":"agent_turn","model":"m","duration_ms":5,"tool_calls":3}}"#;
     std::fs::write(&path, format!("{line}\n")).unwrap();

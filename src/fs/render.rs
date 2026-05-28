@@ -1,17 +1,17 @@
-//! Render notebook entries as XML for LLM context.
+//! Render journal entries as XML for LLM context.
 //!
 //! The renderer is a pure, streaming transformation: it walks an `Entry`
 //! iterator and yields one XML block per entry. Callers can concatenate
-//! (whole-notebook render) or feed the chunks into a budget-aware buffer.
+//! (whole-journal render) or feed the chunks into a budget-aware buffer.
 //!
-//! Tag shape follows `design/02-notebook-format.md`.
+//! Tag shape follows `design/02-journal-format.md`.
 
 use std::fmt::Write;
 
 use crate::files::glob::GlobResult;
 use crate::files::grep::GrepResult;
 use crate::files::read::ReadResult;
-use crate::fs::notebook::{
+use crate::fs::journal::{
     ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PermissionDecisionKind,
     PlanStep, ResultValue, ScriptEnvelopeRecord, ScriptStatus,
 };
@@ -582,8 +582,8 @@ fn write_entry(out: &mut String, entry: &Entry) {
             files,
         } => {
             let kind_str = match kind {
-                crate::fs::notebook::GitCommitKind::Sync => "sync",
-                crate::fs::notebook::GitCommitKind::Step => "step",
+                crate::fs::journal::GitCommitKind::Sync => "sync",
+                crate::fs::journal::GitCommitKind::Step => "step",
             };
             let _ = writeln!(
                 out,
@@ -610,8 +610,8 @@ fn write_entry(out: &mut String, entry: &Entry) {
             details,
         } => {
             let kind_str = match kind {
-                crate::fs::notebook::GitCommitKind::Sync => "sync",
-                crate::fs::notebook::GitCommitKind::Step => "step",
+                crate::fs::journal::GitCommitKind::Sync => "sync",
+                crate::fs::journal::GitCommitKind::Step => "step",
             };
             let _ = writeln!(
                 out,
@@ -983,7 +983,7 @@ fn escape_text(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::notebook::{Entry, EntryKind, PlanStep, ResultValue};
+    use crate::fs::journal::{Entry, EntryKind, PlanStep, ResultValue};
 
     fn entry(kind: EntryKind) -> Entry {
         Entry {

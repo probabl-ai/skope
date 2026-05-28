@@ -1,4 +1,4 @@
-//! skope — LLM-native sandboxed notebook with a plan-first agent.
+//! skope — LLM-native sandboxed Python session with a plan-first agent.
 //!
 //! The library entry point exists so integration tests and future binaries
 //! can reuse the same modules. The crate also ships a `skope` binary

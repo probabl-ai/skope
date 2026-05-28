@@ -14,7 +14,7 @@ use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
 
-/// skope — LLM-native sandboxed notebook with a plan-first agent.
+/// skope — LLM-native sandboxed Python session with a plan-first agent.
 #[derive(Debug, Parser)]
 #[command(name = "skope", version, about)]
 struct Cli {

@@ -8,7 +8,7 @@ mod common;
 use std::time::Duration;
 
 use common::{next_event, send_op, Daemon};
-use skope::fs::notebook::{EntryKind, PermissionDecisionKind};
+use skope::fs::journal::{EntryKind, PermissionDecisionKind};
 use skope::transport::proto::{Event, Op};
 use tokio::time::timeout;
 
@@ -52,7 +52,7 @@ async fn pending_approval_resolves_via_op() {
                 saw_l3 = true;
                 break;
             }
-            Event::NotebookEntry { entry } => {
+            Event::JournalEntry { entry } => {
                 if let EntryKind::AutonomyChanged { to, .. } = &entry.kind {
                     if to == "L3" {
                         // OK, keep looping for the live event.
@@ -72,7 +72,7 @@ async fn pending_approval_resolves_via_op() {
                 saw_l2 = true;
                 break;
             }
-            Event::NotebookEntry { .. } => {}
+            Event::JournalEntry { .. } => {}
             other => panic!("unexpected event: {other:?}"),
         }
     }
