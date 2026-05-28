@@ -114,7 +114,10 @@ pub fn acquire(paths: &WorkspacePaths, session_id: &str) -> Result<PathBuf> {
     Ok(sock)
 }
 
-fn pid_is_alive(pid: u32) -> bool {
+/// True if a process with `pid` is currently alive.
+///
+/// Uses `kill(pid, 0)`, the standard POSIX liveness probe.
+pub fn pid_is_alive(pid: u32) -> bool {
     // SAFETY: `kill(pid, 0)` is a standard POSIX liveness probe with no side
     // effects beyond setting errno. Always safe.
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }

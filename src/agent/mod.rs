@@ -16,6 +16,7 @@ pub mod plan_tool;
 pub mod provider;
 pub mod run;
 pub mod tools;
+pub mod util;
 
 pub use anthropic::AnthropicProvider;
 pub use provider::{Provider, ProviderError};

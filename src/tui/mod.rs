@@ -91,7 +91,7 @@ fn resolve_or_spawn(
     // Same probe as `ConnectTarget::resolve`, but we treat "no live
     // daemon" as a signal to spawn rather than fall through to the
     // default TCP port (which would fail with `Connection refused`).
-    use crate::fs::daemon::LockFile;
+    use crate::fs::daemon::{pid_is_alive, LockFile};
     use crate::fs::session::WorkspacePaths;
     let paths = WorkspacePaths::new(workspace.to_path_buf());
     if let Some(lock) = LockFile::read(&paths)? {
@@ -128,11 +128,6 @@ fn resolve_sock(workspace: &std::path::Path, sock: &std::path::Path) -> PathBuf 
     } else {
         workspace.join(sock)
     }
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    // SAFETY: standard POSIX liveness probe, no side effects.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {

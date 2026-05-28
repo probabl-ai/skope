@@ -30,7 +30,6 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use time::OffsetDateTime;
 
 use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
@@ -110,9 +109,7 @@ pub struct StepInput {
 /// Pull a required `Option<T>` field out of `PlanInput`, returning a
 /// well-shaped `ToolError::BadInput` if it's missing.
 fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
-    field.ok_or_else(|| ToolError::BadInput {
-        message: format!("plan.{op}: `{name}` is required"),
-    })
+    crate::agent::util::req(field, "plan", op, name)
 }
 
 // --- registry entry -----------------------------------------------------
@@ -752,11 +749,7 @@ async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcom
 
 // --- helpers ------------------------------------------------------------
 
-fn rfc3339_now() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "?".into())
-}
+use crate::agent::util::rfc3339_now;
 
 fn plan_store_err(e: PlanStoreError) -> ToolError {
     match e {

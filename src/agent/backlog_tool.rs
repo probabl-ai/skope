@@ -8,7 +8,6 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use time::OffsetDateTime;
 
 use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
@@ -54,9 +53,7 @@ pub struct BacklogInput {
 }
 
 fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
-    field.ok_or_else(|| ToolError::BadInput {
-        message: format!("backlog.{op}: `{name}` is required"),
-    })
+    crate::agent::util::req(field, "backlog", op, name)
 }
 
 // --- registry -----------------------------------------------------------
@@ -310,11 +307,7 @@ fn render_item(item: &BacklogItem, out: &mut String) {
 
 // --- helpers ------------------------------------------------------------
 
-fn rfc3339_now() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "?".into())
-}
+use crate::agent::util::rfc3339_now;
 
 fn store_err(e: BacklogStoreError) -> ToolError {
     match e {

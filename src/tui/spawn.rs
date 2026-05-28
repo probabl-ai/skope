@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::fs::daemon::LockFile;
+use crate::fs::daemon::{pid_is_alive, LockFile};
 use crate::fs::session::WorkspacePaths;
 
 /// Options forwarded to the spawned daemon. Mirrors the subset of
@@ -235,11 +235,6 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    // SAFETY: standard POSIX liveness probe, no side effects.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 fn send_signal(pid: u32, sig: libc::c_int) {

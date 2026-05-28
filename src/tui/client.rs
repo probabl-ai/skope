@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 
-use crate::fs::daemon::LockFile;
+use crate::fs::daemon::{pid_is_alive, LockFile};
 use crate::fs::session::WorkspacePaths;
 
 /// What we resolved the connection to: either a UDS path or a TCP addr.
@@ -117,11 +117,6 @@ pub async fn connect(target: ConnectTarget) -> Result<Connection> {
         }
     };
     Ok(Connection { ws })
-}
-
-fn pid_is_alive(pid: u32) -> bool {
-    // SAFETY: standard POSIX liveness probe, no side effects.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
 /// Type-erased async stream over either a UDS or TCP socket.
