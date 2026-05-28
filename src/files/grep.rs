@@ -9,10 +9,11 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use regex::Regex;
 
+use crate::files::error::FileError;
 use crate::files::paths::{canonicalize_within, is_blocked_read, relative_display};
 
 pub const MAX_MATCHES: usize = 200;
@@ -43,7 +44,10 @@ pub fn execute(root: &Path, pattern: &str, path: Option<&str>) -> Result<GrepRes
         None => canonical_root.clone(),
     };
     if !scope_root.exists() {
-        return Err(anyhow!("path does not exist: {}", scope_root.display()));
+        return Err(FileError::NotFound {
+            path: scope_root.display().to_string(),
+        }
+        .into());
     }
 
     // Walker visibility: every ignore-crate filter OFF; we rely on

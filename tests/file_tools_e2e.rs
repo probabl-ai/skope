@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use skope::files::create;
 use skope::files::delete;
+use skope::files::FileError;
 use skope::files::edit;
 use skope::files::glob;
 use skope::files::grep;
@@ -123,7 +124,10 @@ fn file_create_rejects_outside_allow_list() {
     std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
     let snap = Snapshots::for_session(&ws, &session);
     let err = create::execute(&root, &session, &snap, "data/secret.csv", "x").unwrap_err();
-    assert!(format!("{err:#}").contains("allow-list"));
+    assert!(matches!(
+        err.downcast_ref::<FileError>(),
+        Some(FileError::PathNotAllowed { .. })
+    ));
 }
 
 #[test]
@@ -178,7 +182,10 @@ fn file_edit_without_read_is_rejected() {
     std::fs::write(root.join("src/foo.py"), "a\n").unwrap();
 
     let err = edit::execute(&root, &session, &snap, &cache, "src/foo.py", "a", "b").unwrap_err();
-    assert!(format!("{err:#}").contains("must `read`"));
+    assert!(matches!(
+        err.downcast_ref::<FileError>(),
+        Some(FileError::NotReadFirst { .. })
+    ));
     // ReadRecord helper not used; ensure import resolves.
     let _ = ReadRecord {
         mtime: std::time::SystemTime::now(),

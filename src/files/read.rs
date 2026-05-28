@@ -12,6 +12,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::files::error::FileError;
 use crate::files::paths::{canonicalize_within, is_blocked_read, relative_display};
 use crate::files::read_cache::{ReadCache, ReadRecord};
 
@@ -47,11 +48,11 @@ pub fn execute(
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
     if is_blocked_read(&rel) {
-        return Err(anyhow!("read blocked: {rel} is on the block-list"));
+        return Err(FileError::PathBlocked { path: rel }.into());
     }
     let meta = std::fs::metadata(&abs).with_context(|| format!("stat {}", abs.display()))?;
     if !meta.is_file() {
-        return Err(anyhow!("{rel} is not a regular file"));
+        return Err(FileError::NotRegular { path: rel }.into());
     }
     let mtime = meta.modified().context("read mtime")?;
     let size = meta.len();

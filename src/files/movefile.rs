@@ -17,8 +17,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 
+use crate::files::error::FileError;
 use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
 use crate::files::read_cache::ReadCache;
 use crate::fs::session::SessionId;
@@ -49,32 +50,24 @@ pub fn execute(
     let rel_to = relative_display(root, &abs_to);
 
     if !is_writable_path(&rel_from, session) {
-        return Err(anyhow!(
-            "{rel_from} is not in the writable allow-list (cannot move out of it)"
-        ));
+        return Err(FileError::PathNotAllowed { path: rel_from }.into());
     }
     if !is_writable_path(&rel_to, session) {
-        return Err(anyhow!(
-            "{rel_to} is not in the writable allow-list (cannot move into it)"
-        ));
+        return Err(FileError::PathNotAllowed { path: rel_to }.into());
     }
     if !abs_from.exists() {
-        return Err(anyhow!("source {rel_from} does not exist"));
+        return Err(FileError::NotFound { path: rel_from }.into());
     }
     let meta =
         std::fs::metadata(&abs_from).with_context(|| format!("stat {}", abs_from.display()))?;
     if !meta.is_file() {
-        return Err(anyhow!("source {rel_from} is not a regular file"));
+        return Err(FileError::NotRegular { path: rel_from }.into());
     }
     if abs_to.exists() {
-        return Err(anyhow!(
-            "destination {rel_to} already exists; remove it first or pick another path"
-        ));
+        return Err(FileError::AlreadyExists { path: rel_to }.into());
     }
     if !cache.was_read(&abs_from) {
-        return Err(anyhow!(
-            "you must `read` {rel_from} before moving it; the read records the pre-state for revert"
-        ));
+        return Err(FileError::NotReadFirst { path: rel_from }.into());
     }
 
     let bytes = std::fs::read(&abs_from)
@@ -173,7 +166,10 @@ mod tests {
         std::fs::write(&from, "x").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "src/a.py", "data/a.py").unwrap_err();
-        assert!(format!("{err:#}").contains("allow-list"));
+        assert!(matches!(
+            err.downcast_ref::<FileError>(),
+            Some(FileError::PathNotAllowed { .. })
+        ));
     }
 
     #[test]
@@ -184,7 +180,10 @@ mod tests {
         std::fs::write(&from, "x").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "data/a.csv", "src/a.csv").unwrap_err();
-        assert!(format!("{err:#}").contains("allow-list"));
+        assert!(matches!(
+            err.downcast_ref::<FileError>(),
+            Some(FileError::PathNotAllowed { .. })
+        ));
     }
 
     #[test]
@@ -193,7 +192,10 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.py"), "x").unwrap();
         let err = execute(&root, &sid, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
-        assert!(format!("{err:#}").contains("must `read`"));
+        assert!(matches!(
+            err.downcast_ref::<FileError>(),
+            Some(FileError::NotReadFirst { .. })
+        ));
     }
 
     #[test]
@@ -205,6 +207,9 @@ mod tests {
         std::fs::write(root.join("src/b.py"), "y").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
-        assert!(format!("{err:#}").contains("already exists"));
+        assert!(matches!(
+            err.downcast_ref::<FileError>(),
+            Some(FileError::AlreadyExists { .. })
+        ));
     }
 }

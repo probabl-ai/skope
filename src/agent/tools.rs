@@ -19,7 +19,7 @@ use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
 use crate::files::paths::canonicalize_within;
-use crate::files::{create, delete, edit, glob, grep, movefile, read};
+use crate::files::{create, delete, edit, glob, grep, movefile, read, FileError};
 use crate::fs::journal::{CellStatus, Entry, EntryKind, ScriptStatus};
 use crate::fs::render::{render_entry, render_glob, render_grep, render_read};
 use crate::permissions::PermissionRequest;
@@ -349,90 +349,35 @@ impl ToolError {
 }
 
 /// Classify an `anyhow::Error` coming out of `src/files/*::execute` into a
-/// `ToolError`. Pattern-matches the (stable) strings used by the files
-/// modules; anything unrecognised becomes `ExecutionFailed { stage }`.
+/// `ToolError`.
+///
+/// File tools construct typed [`FileError`]s for precondition/validation
+/// failures, so the primary path is a structured downcast. Genuine I/O
+/// failures (open/read/write/rename) stay as `anyhow` and fall through to
+/// `ExecutionFailed { stage }`.
 fn classify_file_err(stage: &'static str, err: anyhow::Error) -> ToolError {
-    let msg = format!("{err:#}");
-    let m = msg.as_str();
-
-    if m.contains("not in the writable allow-list")
-        || m.contains("not inside the writable allow-list")
-        || m.contains("outside the workspace")
-        || m.contains("escapes the workspace")
-        || m.contains("escapes workspace root")
-        || m.contains("not allowed")
-    {
-        return ToolError::PathNotAllowed {
-            path: extract_path(m).unwrap_or_default(),
+    if let Some(fe) = err.downcast_ref::<FileError>() {
+        return match fe {
+            FileError::PathNotAllowed { path } => ToolError::PathNotAllowed { path: path.clone() },
+            FileError::PathBlocked { path } => ToolError::PathBlocked { path: path.clone() },
+            FileError::NotFound { path } => ToolError::NotFound { path: path.clone() },
+            FileError::AlreadyExists { path } => ToolError::AlreadyExists { path: path.clone() },
+            FileError::NotRegular { path } => ToolError::NotRegular { path: path.clone() },
+            FileError::NotReadFirst { path } => ToolError::NotReadFirst { path: path.clone() },
+            FileError::StaleRead { path } => ToolError::StaleRead { path: path.clone() },
+            FileError::Ambiguous { detail } => ToolError::Ambiguous {
+                detail: detail.clone(),
+            },
+            FileError::NoMatch { path } => ToolError::NoMatch { path: path.clone() },
+            FileError::EmptyEdit => ToolError::EmptyEdit,
         };
-    }
-    if m.contains("on the block-list") {
-        return ToolError::PathBlocked {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("does not exist") {
-        return ToolError::NotFound {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("already exists") {
-        return ToolError::AlreadyExists {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("is not a regular file") {
-        return ToolError::NotRegular {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("read it first")
-        || m.contains("must read")
-        || m.contains("not in the read-cache")
-        || m.contains("not been read")
-    {
-        return ToolError::NotReadFirst {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("changed since") || m.contains("stale") || m.contains("modified since you read") {
-        return ToolError::StaleRead {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("appears") && m.contains("times") {
-        return ToolError::Ambiguous { detail: msg };
-    }
-    if m.contains("not found in") || m.contains("no match") {
-        return ToolError::NoMatch {
-            path: extract_path(m).unwrap_or_default(),
-        };
-    }
-    if m.contains("must differ") {
-        return ToolError::EmptyEdit;
     }
 
     ToolError::ExecutionFailed {
         stage,
-        message: msg,
+        message: format!("{err:#}"),
     }
 }
-
-/// Heuristic extraction of a path token from an error string. Falls back to
-/// empty if nothing usable; the agent still gets the full message in the
-/// envelope's `message` attribute, so this is best-effort.
-fn extract_path(s: &str) -> Option<String> {
-    s.split_whitespace()
-        .find(|t| t.contains('/') || t.contains('.') || t.contains('\\'))
-        .map(|t| {
-            t.trim_matches(|c: char| {
-                !c.is_alphanumeric() && c != '/' && c != '.' && c != '_' && c != '-'
-            })
-            .to_string()
-        })
-        .filter(|t| !t.is_empty())
-}
-
 // --- outcome ------------------------------------------------------------
 
 /// Outcome of a tool dispatch.
@@ -1318,22 +1263,43 @@ mod tests {
 
     #[test]
     fn classifies_known_file_errors() {
-        let e = anyhow::anyhow!("path foo/bar.py does not exist");
-        let cls = classify_file_err("read", e);
+        let cls = classify_file_err(
+            "read",
+            FileError::NotFound {
+                path: "foo/bar.py".into(),
+            }
+            .into(),
+        );
         assert!(matches!(cls, ToolError::NotFound { .. }));
 
-        let e = anyhow::anyhow!("read it first: src/main.rs");
-        let cls = classify_file_err("file_edit", e);
+        let cls = classify_file_err(
+            "file_edit",
+            FileError::NotReadFirst {
+                path: "src/main.rs".into(),
+            }
+            .into(),
+        );
         assert!(matches!(cls, ToolError::NotReadFirst { .. }));
 
-        let e = anyhow::anyhow!("src/foo.py changed since you last read it");
-        let cls = classify_file_err("file_edit", e);
+        let cls = classify_file_err(
+            "file_edit",
+            FileError::StaleRead {
+                path: "src/foo.py".into(),
+            }
+            .into(),
+        );
         assert!(matches!(cls, ToolError::StaleRead { .. }));
 
-        let e = anyhow::anyhow!("old_string appears 3 times in src/main.rs");
-        let cls = classify_file_err("file_edit", e);
+        let cls = classify_file_err(
+            "file_edit",
+            FileError::Ambiguous {
+                detail: "appears 3 times".into(),
+            }
+            .into(),
+        );
         assert!(matches!(cls, ToolError::Ambiguous { .. }));
 
+        // A plain (non-FileError) anyhow falls through to ExecutionFailed.
         let e = anyhow::anyhow!("totally unrelated thing went wrong");
         let cls = classify_file_err("file_edit", e);
         assert!(matches!(

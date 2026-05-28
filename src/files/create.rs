@@ -9,8 +9,9 @@
 
 use std::path::Path;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 
+use crate::files::error::FileError;
 use crate::files::paths::{
     canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
 };
@@ -37,14 +38,10 @@ pub fn execute(
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
     if !is_writable_path(&rel, session) {
-        return Err(anyhow!(
-            "{rel} is not in the writable allow-list (see design/05 for the list)"
-        ));
+        return Err(FileError::PathNotAllowed { path: rel }.into());
     }
     if abs.exists() {
-        return Err(anyhow!(
-            "{rel} already exists; use file_edit to modify existing files"
-        ));
+        return Err(FileError::AlreadyExists { path: rel }.into());
     }
 
     let step_id = snapshots
@@ -102,7 +99,13 @@ mod tests {
     fn create_outside_allow_list_rejected() {
         let (root, sid, snap) = tmp_session();
         let err = execute(&root, &sid, &snap, "data/raw.csv", "x").unwrap_err();
-        assert!(format!("{err:#}").contains("allow-list"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::PathNotAllowed { .. })
+            ),
+            "got {err:#}"
+        );
     }
 
     #[test]
@@ -111,7 +114,13 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/exists.py"), "old\n").unwrap();
         let err = execute(&root, &sid, &snap, "src/exists.py", "new").unwrap_err();
-        assert!(format!("{err:#}").contains("already exists"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::AlreadyExists { .. })
+            ),
+            "got {err:#}"
+        );
         // File unchanged.
         let s = std::fs::read_to_string(root.join("src/exists.py")).unwrap();
         assert_eq!(s, "old\n");

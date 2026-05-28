@@ -14,8 +14,9 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 
+use crate::files::error::FileError;
 use crate::files::paths::{
     canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
 };
@@ -44,33 +45,23 @@ pub fn execute(
     new_string: &str,
 ) -> Result<EditResult> {
     if old_string == new_string {
-        return Err(anyhow!(
-            "old_string and new_string are identical; no edit to apply"
-        ));
+        return Err(FileError::EmptyEdit.into());
     }
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
     if !is_writable_path(&rel, session) {
-        return Err(anyhow!(
-            "{rel} is not in the writable allow-list (see design/05)"
-        ));
+        return Err(FileError::PathNotAllowed { path: rel }.into());
     }
     if !abs.exists() {
-        return Err(anyhow!(
-            "{rel} does not exist; use file_create for new files"
-        ));
+        return Err(FileError::NotFound { path: rel }.into());
     }
 
     // Read-before-edit: must be in cache and mtime-fresh.
     if !cache.was_read(&abs) {
-        return Err(anyhow!(
-            "you must `read` {rel} before editing it; the read populates the read-cache"
-        ));
+        return Err(FileError::NotReadFirst { path: rel }.into());
     }
     if !cache.is_fresh(&abs) {
-        return Err(anyhow!(
-            "{rel} has changed on disk since you last read it; please read it again before editing"
-        ));
+        return Err(FileError::StaleRead { path: rel }.into());
     }
 
     let original = std::fs::read_to_string(&abs)
@@ -79,17 +70,18 @@ pub fn execute(
 
     // SimpleReplacer: exact-string, must be unique.
     let Some(start) = original.find(old_string) else {
-        return Err(anyhow!(
-            "old_string not found in {rel}. The match must be exact (whitespace, indentation, line endings included)."
-        ));
+        return Err(FileError::NoMatch { path: rel }.into());
     };
     // Uniqueness: a second occurrence anywhere after the first means the
     // match is ambiguous.
     let next = start + old_string.len();
     if original[next..].contains(old_string) {
-        return Err(anyhow!(
-            "old_string is not unique in {rel}; it appears multiple times. Provide more surrounding context to disambiguate."
-        ));
+        return Err(FileError::Ambiguous {
+            detail: format!(
+                "old_string is not unique in {rel}; provide more surrounding context to disambiguate"
+            ),
+        }
+        .into());
     }
 
     let mut new_content =
@@ -189,7 +181,13 @@ mod tests {
         std::fs::write(root.join("src/x.py"), "a\n").unwrap();
         // No record_read call.
         let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a", "b").unwrap_err();
-        assert!(format!("{err:#}").contains("must `read`"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::NotReadFirst { .. })
+            ),
+            "got {err:#}"
+        );
     }
 
     #[test]
@@ -204,7 +202,10 @@ mod tests {
         std::fs::write(&p, "a-changed\n").unwrap();
         let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a-changed", "b").unwrap_err();
         assert!(
-            format!("{err:#}").contains("changed on disk"),
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::StaleRead { .. })
+            ),
             "got {err:#}"
         );
     }
@@ -217,7 +218,13 @@ mod tests {
         std::fs::write(&p, "hello\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "src/x.py", "world", "earth").unwrap_err();
-        assert!(format!("{err:#}").contains("not found"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::NoMatch { .. })
+            ),
+            "got {err:#}"
+        );
     }
 
     #[test]
@@ -241,7 +248,10 @@ mod tests {
         std::fs::write(&p, "a\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a", "a").unwrap_err();
-        assert!(format!("{err:#}").contains("identical"), "got {err:#}");
+        assert!(
+            matches!(err.downcast_ref::<FileError>(), Some(FileError::EmptyEdit)),
+            "got {err:#}"
+        );
     }
 
     #[test]
@@ -252,14 +262,26 @@ mod tests {
         std::fs::write(&p, "a\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
         let err = execute(&root, &sid, &snap, &cache, "data/x.csv", "a", "b").unwrap_err();
-        assert!(format!("{err:#}").contains("allow-list"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::PathNotAllowed { .. })
+            ),
+            "got {err:#}"
+        );
     }
 
     #[test]
     fn missing_file_rejected() {
         let (root, sid, snap, cache) = tmp_session();
         let err = execute(&root, &sid, &snap, &cache, "src/missing.py", "a", "b").unwrap_err();
-        assert!(format!("{err:#}").contains("does not exist"), "got {err:#}");
+        assert!(
+            matches!(
+                err.downcast_ref::<FileError>(),
+                Some(FileError::NotFound { .. })
+            ),
+            "got {err:#}"
+        );
     }
 
     #[test]

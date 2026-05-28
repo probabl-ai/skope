@@ -11,6 +11,7 @@
 pub mod create;
 pub mod delete;
 pub mod edit;
+pub mod error;
 pub mod glob;
 pub mod grep;
 pub mod movefile;
@@ -18,4 +19,5 @@ pub mod paths;
 pub mod read;
 pub mod read_cache;
 
+pub use error::FileError;
 pub use read_cache::{ReadCache, ReadRecord};

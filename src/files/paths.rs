@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 
 use crate::fs::session::SessionId;
 
@@ -42,11 +42,10 @@ pub fn canonicalize_within(root: &Path, candidate: &Path) -> Result<PathBuf> {
         canonical_existing.join(tail)
     };
     if !result.starts_with(&canonical_root) {
-        return Err(anyhow!(
-            "path {} escapes workspace root {}",
-            result.display(),
-            canonical_root.display()
-        ));
+        return Err(crate::files::error::FileError::PathNotAllowed {
+            path: format!("{} (escapes workspace root)", result.display()),
+        }
+        .into());
     }
     Ok(result)
 }
