@@ -1,9 +1,9 @@
 //! Workspace daemon state: directory bootstrap and the daemon lock file.
 //!
 //! On bootstrap we ensure the skope state layout exists under
-//! `.skope/`: `notebooks/`, `values/`, `daemon/`. Per-step snapshots
-//! live under `.skope/notebooks/<session>/snapshots/`. The lock file
-//! at `.skope/daemon/lock` records the running daemon's pid, socket
+//! `.skope/`: `notebooks/` and `daemon/`. Per-step snapshots live
+//! under `.skope/notebooks/<session>/snapshots/`. The lock file at
+//! `.skope/daemon/lock` records the running daemon's pid, socket
 //! path, session id, and start time so other clients can discover it.
 
 use std::fs;
@@ -16,12 +16,7 @@ use crate::fs::session::WorkspacePaths;
 
 /// Ensure every expected workspace directory exists. Idempotent.
 pub fn bootstrap(paths: &WorkspacePaths) -> Result<()> {
-    for dir in [
-        paths.skope_dir(),
-        paths.notebooks_dir(),
-        paths.values_dir(),
-        paths.daemon_dir(),
-    ] {
+    for dir in [paths.skope_dir(), paths.notebooks_dir(), paths.daemon_dir()] {
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     }
     Ok(())
@@ -145,7 +140,6 @@ mod tests {
         bootstrap(&ws).unwrap();
         assert!(ws.skope_dir().is_dir());
         assert!(ws.notebooks_dir().is_dir());
-        assert!(ws.values_dir().is_dir());
         assert!(ws.daemon_dir().is_dir());
     }
 

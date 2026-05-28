@@ -81,7 +81,7 @@ impl WorkspacePaths {
 
     /// Root of all skope internal state. Hidden so it doesn't clutter
     /// the user's project; ignored via a single `.gitignore` line.
-    /// Everything below — notebooks, values, state, per-session
+    /// Everything below — notebooks, daemon state, per-session
     /// snapshots — composes on top of this.
     pub fn skope_dir(&self) -> PathBuf {
         self.root.join(".skope")
@@ -89,10 +89,6 @@ impl WorkspacePaths {
 
     pub fn notebooks_dir(&self) -> PathBuf {
         self.skope_dir().join("notebooks")
-    }
-
-    pub fn values_dir(&self) -> PathBuf {
-        self.skope_dir().join("values")
     }
 
     pub fn daemon_dir(&self) -> PathBuf {
@@ -168,7 +164,6 @@ mod tests {
             ws.notebook_file(&id),
             PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl")
         );
-        assert_eq!(ws.values_dir(), PathBuf::from("/tmp/ws/.skope/values"));
         assert_eq!(ws.daemon_dir(), PathBuf::from("/tmp/ws/.skope/daemon"));
         // backlog.md remains at the workspace root — it ships in git
         // diffs alongside source.

@@ -101,7 +101,7 @@ pub fn count_lines(s: &str) -> u32 {
 /// (workspace-relative) path is forbidden regardless of autonomy level.
 ///
 /// `.skope/` is included: it's skope's own internal state (the
-/// notebook log, values, snapshots, lock/sock). The agent gets at
+/// notebook log, snapshots, lock/sock). The agent gets at
 /// notebook content via the normal context-builder, not by reading
 /// the JSONL as a file — a future render tool will surface it
 /// properly. Letting the agent grep its own log invites tail-chasing.
