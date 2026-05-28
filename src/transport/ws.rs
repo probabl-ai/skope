@@ -137,7 +137,6 @@ where
                     send_event(writer, &ack).await?;
                     *sub = Some(receiver);
                 }
-                OpOutcome::Disconnect => return Ok(false),
             }
         }
         Message::Binary(_) => {

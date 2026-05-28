@@ -26,10 +26,6 @@ pub enum OpOutcome {
         replay: Vec<Event>,
         ack: Event,
     },
-    /// Close the connection. Currently unused; reserved for future
-    /// permission/quit flows.
-    #[allow(dead_code)]
-    Disconnect,
 }
 
 pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
