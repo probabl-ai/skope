@@ -2,12 +2,12 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use std::sync::Arc;
 
-use skope::agent::{AnthropicProvider, Provider, ProviderError};
+use skope::agent::{AnthropicProvider, Provider};
 use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::{SessionId, WorkspacePaths};
@@ -206,10 +206,10 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     };
     info!(python = %python.as_path().display(), "python interpreter");
 
-    let (raw_provider, configured): (Option<Arc<dyn Provider>>, bool) =
+    let (provider, configured): (Option<Arc<dyn Provider>>, bool) =
         match std::env::var("ANTHROPIC_API_KEY") {
             Ok(key) if !key.is_empty() => {
-                info!(model = %args.model, "agent provider configured; validating key");
+                info!(model = %args.model, "agent provider configured");
                 let p: Arc<dyn Provider> = Arc::new(
                     AnthropicProvider::new(key, args.model.clone())
                         .context("build Anthropic provider")?,
@@ -227,64 +227,11 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
 
     let server_paths = paths.clone();
     let tcp_bind = args.http;
-    let model_name = args.model.clone();
+    let provider_status = ProviderStatus {
+        configured,
+        model: args.model.clone(),
+    };
     let result = runtime.block_on(async move {
-        // Eager probe: confirm the key and model id are good before the
-        // user types their first prompt. Bad key/model → disable the
-        // agent for this session; transient network → keep configured.
-        let (provider, provider_status) = match raw_provider {
-            Some(p) => match p.validate().await {
-                Ok(()) => {
-                    info!(model = %model_name, "agent provider validated");
-                    (
-                        Some(p),
-                        ProviderStatus {
-                            configured: true,
-                            ok: true,
-                            model: model_name.clone(),
-                            error: None,
-                        },
-                    )
-                }
-                Err(ProviderError::Permanent(msg)) => {
-                    error!(error = %msg, "agent provider validation failed; disabling agent for this session");
-                    (
-                        None,
-                        ProviderStatus {
-                            configured: true,
-                            ok: false,
-                            model: model_name.clone(),
-                            error: Some(msg),
-                        },
-                    )
-                }
-                Err(other) => {
-                    // Transient or cancelled: keep the provider so the
-                    // user can try anyway; surface the warning.
-                    let msg = format!("{other}");
-                    warn!(error = %msg, "agent provider probe inconclusive; keeping provider configured");
-                    (
-                        Some(p),
-                        ProviderStatus {
-                            configured: true,
-                            ok: false,
-                            model: model_name.clone(),
-                            error: Some(msg),
-                        },
-                    )
-                }
-            },
-            None => (
-                None,
-                ProviderStatus {
-                    configured,
-                    ok: false,
-                    model: model_name.clone(),
-                    error: None,
-                },
-            ),
-        };
-
         let shutdown = async {
             if let Err(e) = tokio::signal::ctrl_c().await {
                 error!(error = %e, "failed to install ctrl_c handler");

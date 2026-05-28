@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use tokio::net::UnixListener;
 use tracing::{error, info, info_span, warn, Instrument};
 
-use crate::agent::Provider;
+use crate::agent::{Provider, ProviderError};
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::git::GitRepo;
 use crate::kernel::{KernelHandle, PythonPath};
@@ -24,19 +24,52 @@ use crate::transport::{tcp, ws};
 
 pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 
-/// Outcome of the startup provider validation probe (`main.rs` does
-/// the probe; `core::run` broadcasts it as a `LiveEvent` once the
-/// session is ready).
+/// Probe the provider once and broadcast the result via `emit_live`. On
+/// a permanent error (bad key / bad model id) we also `disable_provider`
+/// so subsequent `AgentRun`s fail fast instead of hitting the API
+/// again. Transient errors keep the provider configured — the user can
+/// retry by sending a prompt.
 ///
-/// `configured=false` → no `ANTHROPIC_API_KEY` at boot; `ok` is
-/// meaningless in that case. `configured=true` plus `ok=false` →
-/// probe failed, agent disabled for this session.
+/// Extracted from `run` so it can be exercised by tests without
+/// standing up the full daemon (git repo, kernel, listeners).
+pub async fn run_provider_validation(
+    state: SessionHandle,
+    provider: std::sync::Arc<dyn Provider>,
+    model: String,
+) {
+    let (ok, error) = match provider.validate().await {
+        Ok(()) => {
+            info!(model = %model, "agent provider validated");
+            (true, None)
+        }
+        Err(ProviderError::Permanent(msg)) => {
+            error!(error = %msg, "agent provider validation failed; disabling agent");
+            state.disable_provider();
+            (false, Some(msg))
+        }
+        Err(other) => {
+            let msg = format!("{other}");
+            warn!(error = %msg, "agent provider probe inconclusive; keeping provider configured");
+            (false, Some(msg))
+        }
+    };
+    state.emit_live(LiveEvent::AgentProviderStatus {
+        configured: true,
+        ok,
+        model,
+        error,
+    });
+}
+
+/// Snapshot of the provider configuration at daemon boot. `core::run`
+/// kicks off validation in the background and broadcasts the probe
+/// outcome via `LiveEvent::AgentProviderStatus` once it's known.
+///
+/// `configured=false` → no `ANTHROPIC_API_KEY` at boot; no probe runs.
 #[derive(Debug, Clone)]
 pub struct ProviderStatus {
     pub configured: bool,
-    pub ok: bool,
     pub model: String,
-    pub error: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,16 +117,28 @@ where
         gate,
     )?;
 
-    // Broadcast the startup provider probe result as a live event so
-    // any client that connects after this point gets the agent status
-    // without waiting for the first `AgentRun`. The first subscriber
-    // can also receive a buffered copy.
+    // Announce the provider's *configured* state immediately so clients
+    // see "agent ready" while the network probe is in flight. The probe
+    // itself runs in the background (next block) and re-emits a fresh
+    // status when it resolves. This keeps daemon startup latency off the
+    // critical path of the TCP/UDS bind below.
     state.emit_live(LiveEvent::AgentProviderStatus {
         configured: provider_status.configured,
-        ok: provider_status.ok,
-        model: provider_status.model,
-        error: provider_status.error,
+        ok: provider_status.configured,
+        model: provider_status.model.clone(),
+        error: None,
     });
+
+    // Background validation: probe the provider, then re-broadcast the
+    // result. Off the critical path of the TCP/UDS bind below so the
+    // TUI client doesn't wait on a network round-trip to come up.
+    if let Some(p) = state.provider() {
+        tokio::spawn(run_provider_validation(
+            state.clone(),
+            p,
+            provider_status.model.clone(),
+        ));
+    }
 
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
@@ -152,4 +197,177 @@ where
         warn!(error = %e, "kernel shutdown failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::provider::{Message, ProviderEvent, ToolSpec};
+    use crate::agent::ProviderError;
+    use crate::fs::daemon::bootstrap;
+    use crate::kernel::{find_python, KernelHandle};
+    use crate::permissions::{Gate, PermissionStore};
+    use async_trait::async_trait;
+    use std::env;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use ulid::Ulid;
+
+    /// Test fake provider: `validate` returns whatever the test wired in.
+    /// `stream` is unimplemented since the tests never exercise it.
+    struct FakeProvider {
+        result: std::sync::Mutex<Option<Result<(), ProviderError>>>,
+    }
+
+    impl FakeProvider {
+        fn new(result: Result<(), ProviderError>) -> Self {
+            Self {
+                result: std::sync::Mutex::new(Some(result)),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for FakeProvider {
+        fn model(&self) -> &str {
+            "fake-model"
+        }
+        async fn stream(
+            &self,
+            _system: &str,
+            _messages: Vec<Message>,
+            _tools: Vec<ToolSpec>,
+            _events: mpsc::Sender<ProviderEvent>,
+        ) -> Result<(), ProviderError> {
+            unreachable!("FakeProvider::stream should not be called in validation tests")
+        }
+        async fn validate(&self) -> Result<(), ProviderError> {
+            // Tests build a fresh fake per case, so a single `.take()` is fine.
+            self.result
+                .lock()
+                .unwrap()
+                .take()
+                .expect("FakeProvider::validate called twice")
+        }
+    }
+
+    async fn build_state(provider: Option<Arc<dyn Provider>>) -> Option<SessionHandle> {
+        let python = find_python().ok()?;
+        let kernel = KernelHandle::start(python).await.ok()?;
+        let mut p = env::temp_dir();
+        p.push(format!("skope-core-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        let ws = WorkspacePaths::new(p);
+        bootstrap(&ws).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+        let store = Arc::new(PermissionStore::load(&ws).unwrap());
+        let gate = Gate::new(store, Autonomy::default());
+        Some(SessionHandle::new(ws, session, kernel, provider, gate).unwrap())
+    }
+
+    fn extract_status(ev: &LiveEvent) -> (bool, bool, &str, Option<&str>) {
+        match ev {
+            LiveEvent::AgentProviderStatus {
+                configured,
+                ok,
+                model,
+                error,
+            } => (*configured, *ok, model.as_str(), error.as_deref()),
+            other => panic!("expected AgentProviderStatus, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validation_ok_keeps_provider_and_emits_ok_status() {
+        let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(Ok(())));
+        let Some(state) = build_state(Some(provider.clone())).await else {
+            return;
+        };
+        let mut rx = state.subscribe_live();
+        run_provider_validation(state.clone(), provider, "m".into()).await;
+        let ev = rx.recv().await.expect("status broadcast");
+        let (configured, ok, model, error) = extract_status(&ev);
+        assert!(configured && ok && model == "m" && error.is_none());
+        // Provider is still configured for `AgentRun`.
+        assert!(state.provider().is_some(), "provider should remain enabled");
+        // Cache is populated for late subscribers.
+        let cached = state
+            .current_provider_status()
+            .expect("cached status present");
+        assert!(matches!(
+            cached,
+            LiveEvent::AgentProviderStatus { ok: true, .. }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validation_permanent_disables_provider() {
+        let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(Err(
+            ProviderError::Permanent("bad key".into()),
+        )));
+        let Some(state) = build_state(Some(provider.clone())).await else {
+            return;
+        };
+        let mut rx = state.subscribe_live();
+        run_provider_validation(state.clone(), provider, "m".into()).await;
+        let ev = rx.recv().await.expect("status broadcast");
+        let (_, ok, _, error) = extract_status(&ev);
+        assert!(!ok);
+        assert_eq!(error, Some("bad key"));
+        // Permanent error → provider dropped so the next AgentRun short-circuits.
+        assert!(
+            state.provider().is_none(),
+            "permanent error should disable provider"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validation_transient_keeps_provider() {
+        let provider: Arc<dyn Provider> = Arc::new(FakeProvider::new(Err(
+            ProviderError::Transient("network blip".into()),
+        )));
+        let Some(state) = build_state(Some(provider.clone())).await else {
+            return;
+        };
+        let mut rx = state.subscribe_live();
+        run_provider_validation(state.clone(), provider, "m".into()).await;
+        let ev = rx.recv().await.expect("status broadcast");
+        let (configured, ok, _, error) = extract_status(&ev);
+        assert!(configured);
+        assert!(!ok);
+        assert!(error.is_some());
+        // Transient → provider stays so the user can retry by sending a prompt.
+        assert!(
+            state.provider().is_some(),
+            "transient error should keep provider"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn current_provider_status_caches_latest_emit() {
+        let Some(state) = build_state(None).await else {
+            return;
+        };
+        assert!(state.current_provider_status().is_none());
+
+        state.emit_live(LiveEvent::AgentProviderStatus {
+            configured: true,
+            ok: false,
+            model: "m".into(),
+            error: Some("probing".into()),
+        });
+        state.emit_live(LiveEvent::AgentProviderStatus {
+            configured: true,
+            ok: true,
+            model: "m".into(),
+            error: None,
+        });
+
+        // Late subscriber would only see the second event via the cache,
+        // since `tokio::sync::broadcast` does not replay history.
+        let ev = state.current_provider_status().unwrap();
+        let (_, ok, _, error) = extract_status(&ev);
+        assert!(ok && error.is_none(), "cache should hold the latest emit");
+    }
 }

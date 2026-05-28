@@ -71,9 +71,7 @@ impl Daemon {
                 None, // no provider in tests
                 ProviderStatus {
                     configured: false,
-                    ok: false,
                     model: String::new(),
-                    error: None,
                 },
                 Autonomy::default(),
                 async {
@@ -138,10 +136,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use futures_util::StreamExt;
+    use skope::transport::proto::Event;
     loop {
         let msg = ws.next().await.expect("stream closed").expect("ws frame");
         if let Message::Text(text) = msg {
-            return serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad event {text}: {e}"));
+            let ev: Event =
+                serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad event {text}: {e}"));
+            // The daemon now forwards a cached `AgentProviderStatus` to
+            // every new client right after subscribe so late subscribers
+            // see the agent state. Integration tests that don't exercise
+            // the agent don't care about this packet; skip it transparently
+            // so existing `next_event` assertions stay readable.
+            if matches!(ev, Event::AgentProviderStatus { .. }) {
+                continue;
+            }
+            return ev;
         }
     }
 }

@@ -63,11 +63,11 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     // SIGTERM the daemon we spawned. If we attached to someone else's,
     // `owned` is `None` and we do nothing.
     if let Some(mut child) = owned {
-        // The daemon shuts down quickly itself, but its python kernel
-        // subprocess can take 4–5s to wind down cleanly. Give it
-        // enough headroom to avoid an unnecessary SIGKILL. Drop's own
-        // fallback uses 2s for panic paths where we can't block long.
-        if let Err(e) = child.shutdown(std::time::Duration::from_secs(10)) {
+        // The daemon teardown is fast: it sends Shutdown to the kernel,
+        // gives it ~200ms to exit, then SIGKILLs. A 2s headroom here
+        // covers that plus a bit of slack for the daemon to flush the
+        // journal and remove the lock.
+        if let Err(e) = child.shutdown(std::time::Duration::from_secs(2)) {
             tracing::warn!(error = %e, "shutdown owned daemon failed");
         }
         // Explicit drop so the `Drop` impl runs synchronously here

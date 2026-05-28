@@ -88,3 +88,72 @@ broadcast channel's buffer.
 2. **Cache the validation result across daemon restarts.** For now we
    always probe. If startup latency becomes a problem, add a
    `state/provider_cache.json` keyed by `(key_hash, model)`.
+
+## 2026-05 update: probe moved off the startup critical path
+
+The original "validate before binding the listener" flow was painful
+for the TUI client: launching the daemon and then waiting up to ten
+seconds for the Anthropic round trip to return before the WS socket
+even existed meant `skope tui` could feel cold even when the kernel and
+git repo were already warm. We now run the probe in the background.
+
+### What changed
+
+- `main.rs` no longer awaits `validate()`. It builds the provider
+  (purely local: parse the key, set up `reqwest`) and passes it
+  straight into `core::run`.
+- `ProviderStatus` is now a thin snapshot — `{ configured, model }`.
+  The `ok` and `error` fields moved off the struct because they're not
+  known yet when `core::run` starts.
+- `core::run` does two things right after creating the `SessionHandle`:
+  1. Emits an **optimistic** `LiveEvent::AgentProviderStatus { ok: configured, error: None }`. UIs that paint a status badge can render immediately; for the configured case this initially reads as "agent enabled, probing."
+  2. Spawns `run_provider_validation(state, provider, model)`. That helper calls `validate()`, then re-emits `AgentProviderStatus` with the real outcome. On `Permanent` it also calls `state.disable_provider()`, which atomically drops the `Arc<dyn Provider>` so the next `AgentRun` sees `None` and returns the same "agent disabled" error path as a fully unconfigured daemon.
+
+### The replay problem (and the cache)
+
+`tokio::sync::broadcast` does **not** replay history to subscribers
+that connect after a send. With validation now spawned on a separate
+task, a client that connects *between* the optimistic emit and the
+final emit will subscribe in time to receive the final one — but a
+client that connects *after* the final emit would otherwise see
+nothing. The original synchronous design hid this because the only
+relevant event fired late, after all early subscribers existed.
+
+To fix that, `SessionHandle` keeps the most recently emitted
+`AgentProviderStatus` in a `Mutex<Option<LiveEvent>>`. `emit_live`
+special-cases the variant and writes the cache. `ws::drive` reads
+`current_provider_status()` immediately after subscribing and forwards
+it to the client before entering the receive loop. New clients now see
+the same status as old ones regardless of when they arrive.
+
+### Updated wire protocol expectations
+
+The event shape is unchanged, but clients should expect **at least
+two** `agent_provider_status` events during a typical session:
+
+1. The optimistic one on first connection (`ok` mirrors `configured`,
+   `error: null`).
+2. The probe result, with the real `ok` / `error`.
+
+A client connecting after the probe finishes sees only the cached
+final value (1 event).
+
+### Why we didn't switch the `provider` field to `arc-swap`
+
+The `disable_provider` path needs to atomically null out an
+`Arc<dyn Provider>`. `arc-swap::ArcSwapOption` would have been the
+ideal fit but `RefCnt` requires `Sized`, which a trait object isn't.
+Wrapping in another `Arc` to satisfy the bound buys nothing over the
+existing `Mutex` — reads happen at most once per `AgentRun`, which is
+already gated on the user typing a prompt. We kept the `Mutex`.
+
+### Tests
+
+`src/core/mod.rs` has unit tests for the three branches via a fake
+`Provider`:
+
+- `validation_ok_keeps_provider_and_emits_ok_status`
+- `validation_permanent_disables_provider`
+- `validation_transient_keeps_provider`
+- `current_provider_status_caches_latest_emit` covers the broadcast
+  replay fix.

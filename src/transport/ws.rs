@@ -26,6 +26,20 @@ where
     let mut sub: Option<broadcast::Receiver<Entry>> = None;
     let mut live = state.subscribe_live();
 
+    // `tokio::sync::broadcast` doesn't replay history to subscribers that
+    // connect after a send. The startup provider probe runs in the
+    // background and emits `AgentProviderStatus` once it resolves, so
+    // any client that arrives after that point would otherwise never
+    // learn the agent's real state. The session caches the latest
+    // status; forward it now so late subscribers get the same view as
+    // early ones.
+    if let Some(ev) = state.current_provider_status() {
+        let ev: Event = ev.into();
+        if send_event(&mut writer, &ev).await.is_err() {
+            return Ok(());
+        }
+    }
+
     loop {
         let next_broadcast = async {
             match sub.as_mut() {

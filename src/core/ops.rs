@@ -130,7 +130,7 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             OpOutcome::Send(Vec::new())
         }
         Op::AgentRun { prompt } => {
-            let Some(provider) = state.provider().cloned() else {
+            let Some(provider) = state.provider() else {
                 return OpOutcome::Send(vec![Event::Error {
                     message: "agent disabled: no provider configured".into(),
                     op: Some("agent_run".into()),
