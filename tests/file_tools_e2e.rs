@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use skope::files::create;
 use skope::files::delete;
-use skope::files::FileError;
 use skope::files::edit;
 use skope::files::glob;
 use skope::files::grep;
 use skope::files::movefile;
 use skope::files::read;
 use skope::files::read_cache::ReadRecord;
+use skope::files::FileError;
 use skope::files::ReadCache;
 use skope::fs::daemon::bootstrap;
 use skope::fs::session::{SessionId, WorkspacePaths};
