@@ -312,6 +312,109 @@ pub enum Event {
     },
 }
 
+/// Transcribe an in-process [`LiveEvent`](crate::core::session::LiveEvent)
+/// into its wire [`Event`]. The two enums are intentionally structurally
+/// identical for the live-event subset; this is the single point that maps
+/// between them so the transport loop stays a one-liner.
+impl From<crate::core::session::LiveEvent> for Event {
+    fn from(ev: crate::core::session::LiveEvent) -> Self {
+        use crate::core::session::LiveEvent as L;
+        match ev {
+            L::CellStdout { cell_id, chunk } => Event::CellStdout { cell_id, chunk },
+            L::CellStderr { cell_id, chunk } => Event::CellStderr { cell_id, chunk },
+            L::ScriptStdout { script_id, chunk } => Event::ScriptStdout { script_id, chunk },
+            L::ScriptStderr { script_id, chunk } => Event::ScriptStderr { script_id, chunk },
+            L::AgentToken { delta } => Event::AgentToken { delta },
+            L::AgentProviderRequest {
+                turn,
+                attempt,
+                model,
+                system,
+                messages,
+                tools,
+            } => Event::AgentProviderRequest {
+                turn,
+                attempt,
+                model,
+                system,
+                messages,
+                tools,
+            },
+            L::AgentProviderResponse {
+                turn,
+                attempt,
+                duration_ms,
+                text,
+                tool_uses,
+                input_tokens,
+                output_tokens,
+                stop_reason,
+                error,
+            } => Event::AgentProviderResponse {
+                turn,
+                attempt,
+                duration_ms,
+                text,
+                tool_uses,
+                input_tokens,
+                output_tokens,
+                stop_reason,
+                error,
+            },
+            L::PermissionPending {
+                request_id,
+                tool,
+                scope,
+                rationale,
+                plan,
+                plan_markdown,
+            } => Event::PermissionPending {
+                request_id,
+                tool,
+                scope,
+                rationale,
+                plan,
+                plan_markdown,
+            },
+            L::PermissionResolved {
+                request_id,
+                decision,
+            } => Event::PermissionResolved {
+                request_id,
+                decision,
+            },
+            L::AutonomyChanged { level } => Event::AutonomyChanged { level },
+            L::PlanUpdated { plan, warnings } => Event::PlanUpdated { plan, warnings },
+            L::BacklogUpdated { backlog, warnings } => Event::BacklogUpdated { backlog, warnings },
+            L::AgentProviderStatus {
+                configured,
+                ok,
+                model,
+                error,
+            } => Event::AgentProviderStatus {
+                configured,
+                ok,
+                model,
+                error,
+            },
+            L::AgentTurnBudgetReset {
+                iterations_used,
+                resets_remaining,
+            } => Event::AgentTurnBudgetReset {
+                iterations_used,
+                resets_remaining,
+            },
+            L::AgentTurnBudgetExhausted {
+                total_iterations,
+                resets_used,
+            } => Event::AgentTurnBudgetExhausted {
+                total_iterations,
+                resets_used,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

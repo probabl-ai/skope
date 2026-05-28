@@ -13,7 +13,6 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 use crate::core::ops::{dispatch, OpOutcome};
-use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
 use crate::fs::journal::Entry;
 use crate::transport::proto::{Event, Op};
@@ -53,78 +52,8 @@ where
             }
             live_msg = live.recv() => {
                 match live_msg {
-                    Ok(LiveEvent::CellStdout { cell_id, chunk }) => {
-                        let ev = Event::CellStdout { cell_id, chunk };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::CellStderr { cell_id, chunk }) => {
-                        let ev = Event::CellStderr { cell_id, chunk };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::ScriptStdout { script_id, chunk }) => {
-                        let ev = Event::ScriptStdout { script_id, chunk };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::ScriptStderr { script_id, chunk }) => {
-                        let ev = Event::ScriptStderr { script_id, chunk };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentToken { delta }) => {
-                        let ev = Event::AgentToken { delta };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentProviderRequest {
-                        turn, attempt, model, system, messages, tools,
-                    }) => {
-                        let ev = Event::AgentProviderRequest {
-                            turn, attempt, model, system, messages, tools,
-                        };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentProviderResponse {
-                        turn, attempt, duration_ms, text, tool_uses,
-                        input_tokens, output_tokens, stop_reason, error,
-                    }) => {
-                        let ev = Event::AgentProviderResponse {
-                            turn, attempt, duration_ms, text, tool_uses,
-                            input_tokens, output_tokens, stop_reason, error,
-                        };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::PermissionPending {
-                        request_id, tool, scope, rationale, plan, plan_markdown,
-                    }) => {
-                        let ev = Event::PermissionPending {
-                            request_id, tool, scope, rationale, plan, plan_markdown,
-                        };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::PermissionResolved { request_id, decision }) => {
-                        let ev = Event::PermissionResolved { request_id, decision };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AutonomyChanged { level }) => {
-                        let ev = Event::AutonomyChanged { level };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::PlanUpdated { plan, warnings }) => {
-                        let ev = Event::PlanUpdated { plan, warnings };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::BacklogUpdated { backlog, warnings }) => {
-                        let ev = Event::BacklogUpdated { backlog, warnings };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentProviderStatus { configured, ok, model, error }) => {
-                        let ev = Event::AgentProviderStatus { configured, ok, model, error };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentTurnBudgetReset { iterations_used, resets_remaining }) => {
-                        let ev = Event::AgentTurnBudgetReset { iterations_used, resets_remaining };
-                        if send_event(&mut writer, &ev).await.is_err() { break; }
-                    }
-                    Ok(LiveEvent::AgentTurnBudgetExhausted { total_iterations, resets_used }) => {
-                        let ev = Event::AgentTurnBudgetExhausted { total_iterations, resets_used };
+                    Ok(live_ev) => {
+                        let ev: Event = live_ev.into();
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
