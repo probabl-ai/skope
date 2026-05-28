@@ -13,7 +13,7 @@ use crate::core::session::SessionHandle;
 use crate::fs::journal::{Entry, PermissionDecisionKind};
 use crate::kernel::proto::KernelCommand;
 use crate::permissions::{Autonomy, Decision};
-use crate::transport::proto::{Event, Op};
+use crate::transport::proto::{Event, Op, PlanApprovalAction};
 
 /// Result of dispatching a single op.
 #[allow(clippy::large_enum_variant)] // Subscribe carries replay+ack, fine.
@@ -173,6 +173,37 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
                 debug!(
                     request_id = %request_id,
                     "approve_permission: no pending request (already resolved?)"
+                );
+            }
+            OpOutcome::Send(Vec::new())
+        }
+        Op::ApprovePlan { request_id, action } => {
+            debug!(request_id = %request_id, ?action, "approve_plan");
+            let decision = match action {
+                PlanApprovalAction::Approve => Decision::AllowOnce,
+                PlanApprovalAction::Deny => Decision::Deny,
+            };
+            let delivered = state.prompter().resolve(&request_id, decision);
+            if !delivered {
+                debug!(
+                    request_id = %request_id,
+                    "approve_plan: no pending request (already resolved?)"
+                );
+            }
+            OpOutcome::Send(Vec::new())
+        }
+        Op::EditPlan {
+            request_id,
+            content,
+        } => {
+            debug!(request_id = %request_id, "edit_plan");
+            // Non-terminal: rewrite plan.md + re-broadcast, approval stays
+            // pending. Does not resolve the prompter.
+            let applied = state.edit_pending_plan(&request_id, &content);
+            if !applied {
+                debug!(
+                    request_id = %request_id,
+                    "edit_plan: no pending plan approval (already resolved?)"
                 );
             }
             OpOutcome::Send(Vec::new())

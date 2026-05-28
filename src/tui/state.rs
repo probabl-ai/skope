@@ -1,0 +1,614 @@
+//! TUI application state and reducer.
+//!
+//! Pure data + a pure `apply` function so the reducer is unit-testable
+//! without crossterm or a real WS. The `app` module wires this to live
+//! events and key presses.
+
+use std::collections::HashMap;
+
+use crate::fs::journal::{Entry, EntryKind, PermissionDecisionKind};
+use crate::transport::proto::Event;
+
+/// Top-level UI mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Send the buffer as `Op::AgentRun { prompt }`.
+    #[default]
+    Ask,
+    /// Send the buffer as `Op::CellRun { language: "python", code }`.
+    Code,
+}
+
+impl Mode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Mode::Ask => Mode::Code,
+            Mode::Code => Mode::Ask,
+        }
+    }
+
+    pub fn prompt(self) -> &'static str {
+        match self {
+            Mode::Ask => "ask> ",
+            Mode::Code => "code> ",
+        }
+    }
+}
+
+/// A pending permission card. The daemon only ever has one in flight at
+/// a time, so a single `Option` is enough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPermission {
+    pub request_id: String,
+    pub tool: String,
+    pub scope: String,
+    pub rationale: Option<String>,
+    /// True for plan approvals (`plan.create` / `plan.finish`): the TUI
+    /// shows the full-plan overlay with `[a]pprove [d]eny [e]dit`.
+    pub plan: bool,
+    /// Raw `plan.md` markdown to seed `$EDITOR` on edit.
+    pub plan_markdown: Option<String>,
+}
+
+/// A centered plan window drawn over the whole TUI. Either an approval
+/// (when `request_id` is set: shows Approve / Deny / Edit) or a read-only
+/// viewer opened via `/plan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanOverlay {
+    /// The pending approval this overlay decides, or `None` for a viewer.
+    pub request_id: Option<String>,
+    /// Raw plan markdown shown in the window (refreshed on edits).
+    pub markdown: String,
+    /// Vertical scroll offset within the window body.
+    pub scroll: usize,
+}
+
+/// Snapshot of session state we mirror locally for the status line and
+/// `/plan`, `/backlog`, `/status` slash commands.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub session_id: String,
+    pub pid: u32,
+    pub version: String,
+    pub autonomy: String, // "L2" | "L3"
+    pub plan: Option<crate::plans::Plan>,
+    pub backlog: Option<crate::backlog::Backlog>,
+    pub agent_running: bool,
+    pub cell_running: bool,
+    pub footer_note: Option<String>,
+}
+
+/// In-memory state for the TUI.
+pub struct App {
+    pub snapshot: Snapshot,
+    pub entries: Vec<Entry>,
+    /// Last seen entry id (for resume-on-reconnect — wired later, not
+    /// used yet in v0 since reconnect is out of scope for this PR).
+    pub last_entry_id: Option<String>,
+    /// Live agent streaming buffer (accumulates `agent_token` deltas
+    /// until the matching `agent_text` arrives).
+    pub streaming_agent: Option<String>,
+    /// cell_id → accumulated stdout (live stream).
+    pub cell_stdout: HashMap<String, String>,
+    pub cell_stderr: HashMap<String, String>,
+    /// IDs of cells we know are still running (started but not exec'd).
+    pub running_cells: Vec<String>,
+    /// Reasoning entries the user explicitly expanded via `/show <id>`.
+    pub expanded: std::collections::HashSet<String>,
+    /// Single pending permission card.
+    pub pending_permission: Option<PendingPermission>,
+    /// Centered plan window (approval or viewer), drawn over everything.
+    pub plan_overlay: Option<PlanOverlay>,
+    /// Set when the user pressed Edit: the event loop opens `$EDITOR`
+    /// outside the input-stream poll (so stdin can be handed to the
+    /// editor). `(request_id, seed_markdown)`.
+    pub pending_editor: Option<(String, String)>,
+    /// User input.
+    pub composer: Composer,
+    /// Vertical scroll offset from the live tail. `0` = tail.
+    pub scroll_offset: usize,
+    /// Track Ctrl-C double-press for quit confirmation.
+    pub last_ctrl_c_at: Option<std::time::Instant>,
+    /// True once the user has asked to quit; the event loop reads it.
+    pub should_quit: bool,
+    /// True until the initial `Subscribed` event arrives (so the
+    /// status bar can show `replaying…`).
+    pub replaying: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            snapshot: Snapshot::default(),
+            entries: Vec::new(),
+            last_entry_id: None,
+            streaming_agent: None,
+            cell_stdout: HashMap::new(),
+            cell_stderr: HashMap::new(),
+            running_cells: Vec::new(),
+            expanded: Default::default(),
+            pending_permission: None,
+            plan_overlay: None,
+            pending_editor: None,
+            composer: Composer::default(),
+            scroll_offset: 0,
+            last_ctrl_c_at: None,
+            should_quit: false,
+            replaying: true,
+        }
+    }
+}
+
+/// Composer (the input line).
+#[derive(Debug, Clone, Default)]
+pub struct Composer {
+    pub mode: Mode,
+    pub buffer: String,
+    /// Caret position in characters (not bytes) within `buffer`.
+    pub cursor: usize,
+}
+
+impl Composer {
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    pub fn insert(&mut self, ch: char) {
+        let byte_idx = self
+            .buffer
+            .char_indices()
+            .nth(self.cursor)
+            .map(|(i, _)| i)
+            .unwrap_or(self.buffer.len());
+        self.buffer.insert(byte_idx, ch);
+        self.cursor += 1;
+    }
+
+    #[cfg(test)]
+    pub fn insert_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.insert(ch);
+        }
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.cursor - 1;
+        let (start, ch) = self.buffer.char_indices().nth(prev).unwrap();
+        let end = start + ch.len_utf8();
+        self.buffer.replace_range(start..end, "");
+        self.cursor = prev;
+    }
+
+    pub fn delete(&mut self) {
+        let chars: Vec<(usize, char)> = self.buffer.char_indices().collect();
+        if self.cursor >= chars.len() {
+            return;
+        }
+        let (start, ch) = chars[self.cursor];
+        let end = start + ch.len_utf8();
+        self.buffer.replace_range(start..end, "");
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn move_right(&mut self) {
+        let len = self.buffer.chars().count();
+        if self.cursor < len {
+            self.cursor += 1;
+        }
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+    }
+
+    pub fn take(&mut self) -> String {
+        let out = std::mem::take(&mut self.buffer);
+        self.cursor = 0;
+        out
+    }
+}
+
+/// Apply a server event to the state.
+///
+/// Returns `true` if the change should trigger an immediate repaint.
+pub fn apply_event(app: &mut App, event: &Event) -> bool {
+    match event {
+        Event::Welcome {
+            session_id,
+            pid,
+            version,
+            plan,
+            backlog,
+            ..
+        } => {
+            app.snapshot.session_id = session_id.clone();
+            app.snapshot.pid = *pid;
+            app.snapshot.version = version.clone();
+            app.snapshot.plan = plan.clone();
+            app.snapshot.backlog = backlog.clone();
+        }
+        Event::Subscribed { .. } => {
+            app.replaying = false;
+        }
+        Event::JournalEntry { entry } => {
+            apply_entry(app, entry);
+            app.last_entry_id = Some(entry.id.clone());
+        }
+        Event::Pong => {}
+        Event::Status { .. } => {
+            // /status command renders its own line; nothing to do here.
+        }
+        Event::Error { message, op } => {
+            let label = match op {
+                Some(o) => format!("error ({o}): {message}"),
+                None => format!("error: {message}"),
+            };
+            app.snapshot.footer_note = Some(label);
+        }
+        Event::CellStdout { cell_id, chunk } => {
+            app.cell_stdout
+                .entry(cell_id.clone())
+                .or_default()
+                .push_str(chunk);
+        }
+        Event::CellStderr { cell_id, chunk } => {
+            app.cell_stderr
+                .entry(cell_id.clone())
+                .or_default()
+                .push_str(chunk);
+        }
+        Event::ScriptStdout { .. } | Event::ScriptStderr { .. } => {
+            // Matches web: ignored.
+        }
+        Event::AgentToken { delta } => {
+            app.streaming_agent
+                .get_or_insert_with(String::new)
+                .push_str(delta);
+        }
+        Event::AgentProviderRequest { .. } | Event::AgentProviderResponse { .. } => {
+            // Debug-only on web; ignored in v0 TUI.
+        }
+        Event::PermissionPending {
+            request_id,
+            tool,
+            scope,
+            rationale,
+            plan,
+            plan_markdown,
+        } => {
+            app.pending_permission = Some(PendingPermission {
+                request_id: request_id.clone(),
+                tool: tool.clone(),
+                scope: scope.clone(),
+                rationale: rationale.clone(),
+                plan: *plan,
+                plan_markdown: plan_markdown.clone(),
+            });
+            // Plan approvals open the centered window instead of relying on
+            // the inline card for the decision.
+            if *plan {
+                app.plan_overlay = Some(PlanOverlay {
+                    request_id: Some(request_id.clone()),
+                    markdown: plan_markdown.clone().unwrap_or_default(),
+                    scroll: 0,
+                });
+            }
+        }
+        Event::PermissionResolved { request_id, .. } => {
+            if app
+                .pending_permission
+                .as_ref()
+                .map(|p| &p.request_id == request_id)
+                .unwrap_or(false)
+            {
+                app.pending_permission = None;
+            }
+            // Close the approval window if this resolves it.
+            if app
+                .plan_overlay
+                .as_ref()
+                .and_then(|o| o.request_id.as_ref())
+                .map(|id| id == request_id)
+                .unwrap_or(false)
+            {
+                app.plan_overlay = None;
+            }
+        }
+        Event::AutonomyChanged { level } => {
+            app.snapshot.autonomy = level.clone();
+        }
+        Event::PlanUpdated { plan, .. } => {
+            app.snapshot.plan = Some(plan.clone());
+            // If an approval window is open, refresh its body so a user
+            // edit shows up immediately (the approval stays pending).
+            if let Some(o) = app.plan_overlay.as_mut() {
+                if o.request_id.is_some() {
+                    o.markdown = crate::plans::render(plan);
+                }
+            }
+        }
+        Event::BacklogUpdated { backlog, .. } => {
+            app.snapshot.backlog = Some(backlog.clone());
+        }
+        Event::AgentProviderStatus {
+            configured,
+            ok,
+            error,
+            ..
+        } => {
+            if *configured && !*ok {
+                app.snapshot.footer_note = error
+                    .clone()
+                    .or_else(|| Some("agent disabled (provider probe failed)".into()));
+            }
+        }
+        Event::AgentTurnBudgetReset { .. } | Event::AgentTurnBudgetExhausted { .. } => {
+            // Surfaced via the corresponding journal entry; nothing
+            // extra to do at the ephemeral-event level.
+        }
+    }
+    true
+}
+
+fn apply_entry(app: &mut App, entry: &Entry) {
+    match &entry.kind {
+        EntryKind::AgentText { .. } => {
+            // The streamed agent text is now finalized; drop the live
+            // placeholder.
+            app.streaming_agent = None;
+        }
+        EntryKind::CellStarted { cell_id, .. } => {
+            app.snapshot.cell_running = true;
+            app.running_cells.push(cell_id.clone());
+        }
+        EntryKind::CellExec { cell_id, .. } | EntryKind::CellAborted { cell_id, .. } => {
+            app.running_cells.retain(|c| c != cell_id);
+            if app.running_cells.is_empty() {
+                app.snapshot.cell_running = false;
+            }
+            app.cell_stdout.remove(cell_id);
+            app.cell_stderr.remove(cell_id);
+        }
+        EntryKind::PermissionDecision { decision, .. } => {
+            // Belt-and-suspenders: a synchronous reading of the journal
+            // (no `permission_resolved` event seen yet) still clears the
+            // card.
+            if app.pending_permission.is_some() {
+                app.pending_permission = None;
+            }
+            let _ = decision;
+        }
+        EntryKind::AutonomyChanged { to, .. } => {
+            app.snapshot.autonomy = to.clone();
+        }
+        EntryKind::UserIntent { .. } => {
+            // Submitting a prompt resets agent_running flag soon after
+            // through `agent_turn`; nothing to do at submit-receipt time.
+        }
+        EntryKind::AgentTurn { .. } => {
+            app.snapshot.agent_running = false;
+        }
+        _ => {}
+    }
+    app.entries.push(entry.clone());
+}
+
+/// Helpers for the input layer.
+impl App {
+    /// Mark that the agent run we initiated should now be considered
+    /// in-flight (until an `agent_turn` entry says otherwise).
+    pub fn mark_agent_started(&mut self) {
+        self.snapshot.agent_running = true;
+    }
+
+    pub fn mark_cell_started(&mut self) {
+        self.snapshot.cell_running = true;
+    }
+
+    /// Pretty-print the pending permission decision shorthand.
+    pub fn decision_label(d: PermissionDecisionKind) -> &'static str {
+        match d {
+            PermissionDecisionKind::AllowOnce => "allow_once",
+            PermissionDecisionKind::AllowSession => "allow_session",
+            PermissionDecisionKind::AllowAlways => "allow_always",
+            PermissionDecisionKind::Deny => "deny",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::journal::{Entry, EntryKind};
+
+    fn entry(kind: EntryKind) -> Entry {
+        Entry::new(kind).unwrap()
+    }
+
+    #[test]
+    fn welcome_populates_snapshot() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::Welcome {
+                session_id: "S".into(),
+                pid: 42,
+                version: "0.0.1".into(),
+                plan: None,
+                plan_warnings: Vec::new(),
+                backlog: None,
+                backlog_warnings: Vec::new(),
+            },
+        );
+        assert_eq!(app.snapshot.session_id, "S");
+        assert_eq!(app.snapshot.pid, 42);
+        assert!(app.replaying);
+
+        apply_event(
+            &mut app,
+            &Event::Subscribed {
+                from: None,
+                replayed: 0,
+            },
+        );
+        assert!(!app.replaying);
+    }
+
+    #[test]
+    fn streaming_agent_accumulates_then_clears_on_agent_text() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::AgentToken {
+                delta: "hel".into(),
+            },
+        );
+        apply_event(&mut app, &Event::AgentToken { delta: "lo".into() });
+        assert_eq!(app.streaming_agent.as_deref(), Some("hello"));
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::AgentText {
+                    text: "hello".into(),
+                })),
+            },
+        );
+        assert!(app.streaming_agent.is_none());
+    }
+
+    #[test]
+    fn pending_permission_set_and_cleared() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::PermissionPending {
+                request_id: "r1".into(),
+                tool: "files.write".into(),
+                scope: "workspace".into(),
+                rationale: None,
+                plan: false,
+                plan_markdown: None,
+            },
+        );
+        assert!(app.pending_permission.is_some());
+        assert!(
+            app.plan_overlay.is_none(),
+            "non-plan should not open window"
+        );
+        apply_event(
+            &mut app,
+            &Event::PermissionResolved {
+                request_id: "r1".into(),
+                decision: PermissionDecisionKind::AllowOnce,
+            },
+        );
+        assert!(app.pending_permission.is_none());
+    }
+
+    #[test]
+    fn plan_pending_opens_window_and_resolve_closes_it() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::PermissionPending {
+                request_id: "p1".into(),
+                tool: "plan.create".into(),
+                scope: "goal".into(),
+                rationale: None,
+                plan: true,
+                plan_markdown: Some("# Plan\n".into()),
+            },
+        );
+        let o = app.plan_overlay.as_ref().expect("window opened");
+        assert_eq!(o.request_id.as_deref(), Some("p1"));
+        assert_eq!(o.markdown, "# Plan\n");
+
+        apply_event(
+            &mut app,
+            &Event::PermissionResolved {
+                request_id: "p1".into(),
+                decision: PermissionDecisionKind::AllowOnce,
+            },
+        );
+        assert!(app.plan_overlay.is_none());
+    }
+
+    #[test]
+    fn cell_lifecycle_clears_streams() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::CellStarted {
+                    cell_id: "c1".into(),
+                    language: "python".into(),
+                    code: "1+1".into(),
+                })),
+            },
+        );
+        assert!(app.snapshot.cell_running);
+        apply_event(
+            &mut app,
+            &Event::CellStdout {
+                cell_id: "c1".into(),
+                chunk: "2\n".into(),
+            },
+        );
+        assert_eq!(app.cell_stdout.get("c1").map(|s| s.as_str()), Some("2\n"));
+
+        // CellAborted clears too.
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::CellAborted {
+                    cell_id: "c1".into(),
+                    reason: "user".into(),
+                })),
+            },
+        );
+        assert!(!app.snapshot.cell_running);
+        assert!(!app.cell_stdout.contains_key("c1"));
+    }
+
+    #[test]
+    fn composer_basic_editing() {
+        let mut c = Composer::default();
+        c.insert_str("hello");
+        assert_eq!(c.buffer, "hello");
+        assert_eq!(c.cursor, 5);
+        c.move_left();
+        c.backspace(); // delete the 'l' before the 'o'
+        assert_eq!(c.buffer, "helo");
+        c.move_home();
+        c.delete(); // delete 'h'
+        c.insert('H');
+        assert_eq!(c.buffer, "Helo");
+        let taken = c.take();
+        assert_eq!(taken, "Helo");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn composer_handles_unicode() {
+        let mut c = Composer::default();
+        c.insert_str("héllo");
+        assert_eq!(c.buffer.chars().count(), 5);
+        c.move_home();
+        c.move_right(); // after 'h'
+        c.delete(); // remove 'é'
+        assert_eq!(c.buffer, "hllo");
+    }
+}

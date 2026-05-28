@@ -138,3 +138,37 @@ async fn approve_permission_for_unknown_request_is_silent_noop() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_plan_for_unknown_request_is_silent_noop() {
+    let Some(daemon) = Daemon::spawn().await else {
+        eprintln!("skip: python interpreter not available");
+        return;
+    };
+
+    let mut ws = daemon.ws_uds().await;
+    send_op(
+        &mut ws,
+        &Op::Hello {
+            client: Some("test".into()),
+        },
+    )
+    .await;
+    let _ = next_event(&mut ws).await;
+
+    send_op(
+        &mut ws,
+        &Op::EditPlan {
+            request_id: "01-does-not-exist".into(),
+            content: "# Plan\n".into(),
+        },
+    )
+    .await;
+    send_op(&mut ws, &Op::Ping).await;
+    match next_event(&mut ws).await {
+        Event::Pong => {}
+        other => panic!("expected Pong, got {other:?}"),
+    }
+
+    daemon.shutdown().await;
+}

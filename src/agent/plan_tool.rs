@@ -236,11 +236,38 @@ async fn run_create(
         rationale.push_str(&format!("\n  {}. {} — {q}", i + 1, s.id));
     }
 
+    // Render the proposed plan as markdown so a client can pre-seed its
+    // editor. Timestamps are recomputed inside the action on approval;
+    // this preview only needs to be human-editable.
+    let preview_plan = Plan {
+        goal: goal.clone(),
+        created_at: rfc3339_now(),
+        approved_at: "pending".into(),
+        steps: steps
+            .iter()
+            .map(|s| PlanStep {
+                id: s.id.clone(),
+                status: StepStatus::Planned,
+                question: s.question.clone(),
+                method: s.method.clone(),
+                risks: s.risks.clone().unwrap_or_default(),
+                result: String::new(),
+                refs: Vec::new(),
+                reason: String::new(),
+                commit_sha: String::new(),
+                sync_commit_sha: String::new(),
+            })
+            .collect(),
+        finished: false,
+        finish_summary: String::new(),
+    };
     let req = PermissionRequest {
         tool: "plan.create".into(),
         scope: goal.clone(),
         rationale: Some(rationale),
         require_approval: false,
+        plan_approval: true,
+        plan_markdown: Some(crate::plans::render(&preview_plan)),
     };
 
     let state_for_action = state.clone();
@@ -652,11 +679,18 @@ async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcom
     }
 
     let rationale = format!("Finish current plan.\n\nSummary: {summary}");
+    let plan_markdown = state
+        .plan_store()
+        .current()
+        .ok()
+        .map(|(plan, _)| crate::plans::render(&plan));
     let req = PermissionRequest {
         tool: "plan.finish".into(),
         scope: summary.clone(),
         rationale: Some(rationale),
         require_approval: false,
+        plan_approval: true,
+        plan_markdown,
     };
 
     let state_for_action = state.clone();

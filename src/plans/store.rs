@@ -147,6 +147,43 @@ impl PlanStore {
         Ok(())
     }
 
+    /// Atomically write raw markdown to `plan.md`, re-parse it, and refresh
+    /// the cache + observed mtime. Used when a user edits the plan through
+    /// the approval UI: the markdown is the source of truth, so we do not
+    /// run the stale-read guard (the user is the one writing).
+    pub fn save_markdown(
+        &self,
+        markdown: &str,
+    ) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut tmp = self.path.clone();
+        let file_name = tmp
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "plan.md".into());
+        tmp.set_file_name(format!(".{file_name}.tmp"));
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(markdown.as_bytes())?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+
+        let ParseResult { plan, warnings } = parse(markdown);
+        let mtime = fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        state.loaded = Some(LoadedPlan {
+            plan: plan.clone(),
+            warnings: warnings.clone(),
+            mtime,
+        });
+        Ok((plan, warnings))
+    }
+
     /// Forget the cached plan; the next `current()` reloads from disk.
     /// Used after the agent observes an externally-edited file.
     pub fn invalidate(&self) {
@@ -228,6 +265,35 @@ mod tests {
         assert_eq!(loaded.goal, "test");
         assert_eq!(loaded.steps.len(), 1);
         assert!(warns.is_empty(), "warns: {:?}", warns);
+    }
+
+    #[test]
+    fn save_markdown_writes_and_reparses() {
+        let dir = Tmp::new();
+        let s = store_in(dir.path());
+        let md = "# Plan\n\n## Status\n- Goal: edited via modal\n\n## Steps\n\n### 01_a — planned\n**Question:** q\n**Method:** m\n**Risks:** —\n**Result:** —\n**Refs:** —\n**Commit:** —\n";
+        let (plan, _warns) = s.save_markdown(md).unwrap();
+        assert_eq!(plan.goal, "edited via modal");
+        assert_eq!(plan.steps.len(), 1);
+        // The cached current() reflects the write without a reload.
+        let (cur, _) = s.current().unwrap();
+        assert_eq!(cur.goal, "edited via modal");
+        // And it is durable on disk.
+        s.invalidate();
+        let (reloaded, _) = s.load().unwrap();
+        assert_eq!(reloaded.goal, "edited via modal");
+    }
+
+    #[test]
+    fn save_markdown_ignores_stale_guard() {
+        // Unlike save(), save_markdown is the user writing directly, so it
+        // must not error even when the on-disk mtime advanced.
+        let dir = Tmp::new();
+        let s = store_in(dir.path());
+        s.load().unwrap();
+        fs::write(dir.path().join("plan.md"), "# Plan\n## Status\n- Goal: x\n").unwrap();
+        let res = s.save_markdown("# Plan\n## Status\n- Goal: y\n");
+        assert!(res.is_ok());
     }
 
     #[test]

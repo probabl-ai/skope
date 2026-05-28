@@ -1,0 +1,551 @@
+//! Keyboard input handling + slash-command parsing.
+//!
+//! `dispatch` is a pure function: given the current `App` state and a
+//! `KeyEvent`, it returns an `Action` that the app loop interprets.
+//! This keeps the event-loop wiring simple and the key-binding rules
+//! unit-testable.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::fs::journal::PermissionDecisionKind;
+use crate::tui::state::{App, Mode};
+
+/// What the event loop should do in response to a key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    /// Repaint, no other side-effect.
+    Repaint,
+    /// Do nothing (key ignored).
+    None,
+    /// Begin clean shutdown.
+    Quit,
+    /// Send the buffered prompt as `agent_run`.
+    SendAgent(String),
+    /// Send the buffered code as `cell_run`.
+    SendCell(String),
+    /// `agent_cancel` + best-effort `cell_cancel`.
+    CancelRunning,
+    /// Toggle autonomy L2 ⇄ L3 (the app loop knows the new value).
+    ToggleAutonomy,
+    /// Set autonomy to the given level.
+    SetAutonomy(String),
+    /// Respond to the current pending permission.
+    ApprovePermission(String, PermissionDecisionKind),
+    /// Approve a pending plan as-is (`request_id`).
+    ApprovePlan(String),
+    /// Deny a pending plan (`request_id`).
+    DenyPlan(String),
+    /// Open `$EDITOR` on the pending plan markdown, then approve with the
+    /// edited contents (`request_id`, seed markdown).
+    EditPlan(String, String),
+    /// Request `Op::Status` from the server.
+    RequestStatus,
+    /// Expand a previously-collapsed `agent_reasoning` entry in place.
+    ShowEntry(String),
+    /// Print backlog snapshot to the footer.
+    PrintBacklog,
+    /// Print `/help` text.
+    PrintHelp,
+}
+
+/// Map a key press onto an `Action`. Mutates the composer (insert /
+/// backspace / cursor moves) and may flip flags on `App` (mode, etc.).
+pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
+    use KeyCode::*;
+
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let _alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // Ctrl-C: cancel running ops, or quit on double-press.
+    if ctrl && matches!(key.code, Char('c')) {
+        let now = std::time::Instant::now();
+        let double = app
+            .last_ctrl_c_at
+            .map(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+            .unwrap_or(false);
+        app.last_ctrl_c_at = Some(now);
+        if double {
+            return Action::Quit;
+        }
+        if app.snapshot.agent_running || app.snapshot.cell_running {
+            app.snapshot.footer_note = Some("cancelling… press Ctrl-C again to quit".into());
+            return Action::CancelRunning;
+        }
+        app.snapshot.footer_note = Some("press Ctrl-C again to quit".into());
+        return Action::Repaint;
+    } else {
+        // Any other key resets the double-press timer.
+        app.last_ctrl_c_at = None;
+    }
+
+    // Plan window overlay captures keys before anything else (except
+    // Ctrl-C handled above). Approve / Deny / Edit + scroll + Esc.
+    if let Some(overlay) = app.plan_overlay.as_ref() {
+        let req = overlay.request_id.clone();
+        match key.code {
+            Char('a') if req.is_some() => return Action::ApprovePlan(req.unwrap()),
+            Char('d') if req.is_some() => return Action::DenyPlan(req.unwrap()),
+            Char('e') if req.is_some() => {
+                let md = overlay.markdown.clone();
+                return Action::EditPlan(req.unwrap(), md);
+            }
+            PageUp | Up => {
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = o.scroll.saturating_add(3);
+                }
+                return Action::Repaint;
+            }
+            PageDown | Down => {
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = o.scroll.saturating_sub(3);
+                }
+                return Action::Repaint;
+            }
+            Esc => {
+                // Viewer closes; a pending approval stays open (decide
+                // explicitly with a / d).
+                if req.is_none() {
+                    app.plan_overlay = None;
+                }
+                return Action::Repaint;
+            }
+            _ => return Action::None,
+        }
+    }
+
+    // Ctrl-D on empty buffer: quit.
+    if ctrl && matches!(key.code, Char('d')) {
+        if app.composer.is_empty() {
+            return Action::Quit;
+        }
+        // Otherwise: delete-forward.
+        app.composer.delete();
+        return Action::Repaint;
+    }
+
+    // Ctrl-S: force-send (works in any mode, single- or multi-line).
+    if ctrl && matches!(key.code, Char('s')) {
+        return submit(app);
+    }
+
+    // F2 toggles autonomy; F10 quits.
+    match key.code {
+        F(2) => return Action::ToggleAutonomy,
+        F(10) => return Action::Quit,
+        Tab => {
+            app.composer.mode = app.composer.mode.toggled();
+            return Action::Repaint;
+        }
+        Esc => {
+            if !app.composer.is_empty() {
+                app.composer.clear();
+                return Action::Repaint;
+            }
+            return Action::None;
+        }
+        PageUp => {
+            app.scroll_offset = app.scroll_offset.saturating_add(5);
+            return Action::Repaint;
+        }
+        PageDown => {
+            app.scroll_offset = app.scroll_offset.saturating_sub(5);
+            return Action::Repaint;
+        }
+        End => {
+            app.scroll_offset = 0;
+            return Action::Repaint;
+        }
+        Home => {
+            app.composer.move_home();
+            return Action::Repaint;
+        }
+        Left => {
+            app.composer.move_left();
+            return Action::Repaint;
+        }
+        Right => {
+            app.composer.move_right();
+            return Action::Repaint;
+        }
+        Backspace => {
+            app.composer.backspace();
+            return Action::Repaint;
+        }
+        Delete => {
+            app.composer.delete();
+            return Action::Repaint;
+        }
+        _ => {}
+    }
+
+    // Enter: smart send.
+    if matches!(key.code, Enter) {
+        // Shift-Enter / Alt-Enter inserts a newline explicitly.
+        if shift || _alt {
+            app.composer.insert('\n');
+            return Action::Repaint;
+        }
+        // If the buffer already has a newline, this Enter inserts
+        // another; user must press Ctrl-S to send.
+        if app.composer.buffer.contains('\n') {
+            app.composer.insert('\n');
+            return Action::Repaint;
+        }
+        return submit(app);
+    }
+
+    // Permission hotkeys: only when buffer is empty AND a permission is
+    // pending.
+    if app.composer.is_empty() {
+        if let (Some(pending), Char(c)) = (app.pending_permission.as_ref(), key.code) {
+            let id = pending.request_id.clone();
+            if pending.plan {
+                // Plan approvals: Approve / Deny / Edit.
+                match c {
+                    'a' => return Action::ApprovePlan(id),
+                    'd' => return Action::DenyPlan(id),
+                    'e' => {
+                        let md = pending.plan_markdown.clone().unwrap_or_default();
+                        return Action::EditPlan(id, md);
+                    }
+                    _ => {}
+                }
+            } else {
+                let decision = match c {
+                    'a' => Some(PermissionDecisionKind::AllowOnce),
+                    's' => Some(PermissionDecisionKind::AllowSession),
+                    'w' => Some(PermissionDecisionKind::AllowAlways),
+                    'd' => Some(PermissionDecisionKind::Deny),
+                    _ => None,
+                };
+                if let Some(d) = decision {
+                    return Action::ApprovePermission(id, d);
+                }
+            }
+        }
+    }
+
+    // Plain character → insert into the composer.
+    if let Char(c) = key.code {
+        // Ignore stray control combos we didn't recognize.
+        if ctrl {
+            return Action::None;
+        }
+        app.composer.insert(c);
+        return Action::Repaint;
+    }
+
+    Action::None
+}
+
+/// Submit the composer buffer (Enter on single-line, or Ctrl-S always).
+/// Returns the corresponding `Action`.
+fn submit(app: &mut App) -> Action {
+    let buf = app.composer.take();
+    let trimmed = buf.trim();
+    if trimmed.is_empty() {
+        return Action::None;
+    }
+
+    // Slash-commands.
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        return parse_slash(app, rest);
+    }
+
+    match app.composer.mode {
+        Mode::Ask => Action::SendAgent(trimmed.to_string()),
+        Mode::Code => Action::SendCell(buf), // preserve original whitespace
+    }
+}
+
+fn parse_slash(app: &mut App, rest: &str) -> Action {
+    let mut it = rest.split_whitespace();
+    let cmd = match it.next() {
+        Some(c) => c,
+        None => return Action::None,
+    };
+    match cmd {
+        "quit" | "q" | "exit" => Action::Quit,
+        "help" | "h" => Action::PrintHelp,
+        "status" => Action::RequestStatus,
+        "plan" => {
+            // Open a read-only plan window from the cached plan snapshot.
+            match &app.snapshot.plan {
+                Some(p) if !p.goal.is_empty() || !p.steps.is_empty() => {
+                    app.plan_overlay = Some(crate::tui::state::PlanOverlay {
+                        request_id: None,
+                        markdown: crate::plans::render(p),
+                        scroll: 0,
+                    });
+                    Action::Repaint
+                }
+                _ => note(app, "no plan yet"),
+            }
+        }
+        "backlog" => Action::PrintBacklog,
+        "auto" => match it.next() {
+            Some(level @ ("L2" | "L3")) => Action::SetAutonomy(level.to_string()),
+            _ => note(app, "usage: /auto L2|L3"),
+        },
+        "cancel" => match it.next() {
+            Some("agent") | Some("cell") | None => Action::CancelRunning,
+            Some(other) => note(app, &format!("unknown cancel target: {other}")),
+        },
+        "show" => match it.next() {
+            Some(id) => {
+                // Match by short prefix too: find the journal entry id
+                // that contains this string.
+                if let Some(found) = app
+                    .entries
+                    .iter()
+                    .find(|e| e.id.contains(id))
+                    .map(|e| e.id.clone())
+                {
+                    app.expanded.insert(found.clone());
+                    Action::ShowEntry(found)
+                } else {
+                    note(app, &format!("no entry matches `{id}`"))
+                }
+            }
+            None => note(app, "usage: /show <entry_id>"),
+        },
+        "allow" => parse_allow(app, &mut it, false),
+        "deny" => {
+            let id = match it.next() {
+                Some(s) => s.to_string(),
+                None => return note(app, "usage: /deny <request_id>"),
+            };
+            Action::ApprovePermission(id, PermissionDecisionKind::Deny)
+        }
+        other => note(app, &format!("unknown command: /{other} (try /help)")),
+    }
+}
+
+fn parse_allow(app: &mut App, it: &mut std::str::SplitWhitespace<'_>, _unused: bool) -> Action {
+    let id = match it.next() {
+        Some(s) => s.to_string(),
+        None => return note(app, "usage: /allow <request_id> [once|session|always]"),
+    };
+    let decision = match it.next() {
+        None | Some("once") => PermissionDecisionKind::AllowOnce,
+        Some("session") => PermissionDecisionKind::AllowSession,
+        Some("always") => PermissionDecisionKind::AllowAlways,
+        Some(other) => {
+            return note(
+                app,
+                &format!("unknown allow scope `{other}` (once|session|always)"),
+            );
+        }
+    };
+    Action::ApprovePermission(id, decision)
+}
+
+fn note(app: &mut App, msg: &str) -> Action {
+    app.snapshot.footer_note = Some(msg.to_string());
+    Action::Repaint
+}
+
+/// Help text printed by `/help`. Returned by the app loop as a footer
+/// note for now; pretty rendering is a follow-up.
+pub fn help_text() -> &'static str {
+    "Enter send · Tab mode · Esc clear · Ctrl-S send (multi) · Ctrl-C cancel/quit · F2 autonomy · F10 quit · PgUp/PgDn scroll | /status /plan /backlog /auto L2|L3 /cancel /show <id> /allow <id> [once|session|always] /deny <id> /help /quit (/exit)"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn k(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+    fn kc(code: KeyCode, m: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, m)
+    }
+
+    #[test]
+    fn enter_on_single_line_sends() {
+        let mut app = App::default();
+        app.composer.insert_str("hello");
+        let action = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(action, Action::SendAgent("hello".into()));
+    }
+
+    #[test]
+    fn enter_on_multiline_inserts_newline() {
+        let mut app = App::default();
+        app.composer.insert_str("line1\n");
+        let before = app.composer.buffer.clone();
+        let action = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(action, Action::Repaint);
+        assert!(app.composer.buffer.len() > before.len());
+    }
+
+    #[test]
+    fn ctrl_s_sends_multiline() {
+        let mut app = App::default();
+        app.composer.insert_str("foo\nbar");
+        let action = dispatch(&mut app, kc(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(action, Action::SendAgent("foo\nbar".into()));
+    }
+
+    #[test]
+    fn tab_toggles_mode() {
+        let mut app = App::default();
+        assert_eq!(app.composer.mode, Mode::Ask);
+        dispatch(&mut app, k(KeyCode::Tab));
+        assert_eq!(app.composer.mode, Mode::Code);
+    }
+
+    #[test]
+    fn ctrl_c_double_quits() {
+        let mut app = App::default();
+        app.snapshot.agent_running = false;
+        let a1 = dispatch(&mut app, kc(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(a1, Action::Repaint); // first press: arms quit
+        let a2 = dispatch(&mut app, kc(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(a2, Action::Quit);
+    }
+
+    #[test]
+    fn ctrl_c_while_running_cancels_first() {
+        let mut app = App::default();
+        app.snapshot.agent_running = true;
+        let a = dispatch(&mut app, kc(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(a, Action::CancelRunning);
+    }
+
+    #[test]
+    fn permission_hotkey_on_empty_buffer() {
+        let mut app = App {
+            pending_permission: Some(crate::tui::state::PendingPermission {
+                request_id: "r1".into(),
+                tool: "x".into(),
+                scope: "y".into(),
+                rationale: None,
+                plan: false,
+                plan_markdown: None,
+            }),
+            ..Default::default()
+        };
+        let a = dispatch(&mut app, k(KeyCode::Char('a')));
+        assert_eq!(
+            a,
+            Action::ApprovePermission("r1".into(), PermissionDecisionKind::AllowOnce)
+        );
+    }
+
+    #[test]
+    fn permission_hotkey_ignored_when_buffer_nonempty() {
+        let mut app = App {
+            pending_permission: Some(crate::tui::state::PendingPermission {
+                request_id: "r1".into(),
+                tool: "x".into(),
+                scope: "y".into(),
+                rationale: None,
+                plan: false,
+                plan_markdown: None,
+            }),
+            ..Default::default()
+        };
+        app.composer.insert('h');
+        let a = dispatch(&mut app, k(KeyCode::Char('a')));
+        assert_eq!(a, Action::Repaint);
+        assert_eq!(app.composer.buffer, "ha");
+    }
+
+    #[test]
+    fn plan_approval_hotkeys() {
+        // An approval window captures a/d/e.
+        let mk = || App {
+            plan_overlay: Some(crate::tui::state::PlanOverlay {
+                request_id: Some("p1".into()),
+                markdown: "# Plan\n".into(),
+                scroll: 0,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch(&mut mk(), k(KeyCode::Char('a'))),
+            Action::ApprovePlan("p1".into())
+        );
+        assert_eq!(
+            dispatch(&mut mk(), k(KeyCode::Char('d'))),
+            Action::DenyPlan("p1".into())
+        );
+        assert_eq!(
+            dispatch(&mut mk(), k(KeyCode::Char('e'))),
+            Action::EditPlan("p1".into(), "# Plan\n".into())
+        );
+    }
+
+    #[test]
+    fn plan_viewer_esc_closes_but_approval_does_not() {
+        use crate::tui::state::PlanOverlay;
+        // Viewer (no request_id): Esc closes.
+        let mut viewer = App {
+            plan_overlay: Some(PlanOverlay {
+                request_id: None,
+                markdown: "# Plan\n".into(),
+                scroll: 0,
+            }),
+            ..Default::default()
+        };
+        dispatch(&mut viewer, k(KeyCode::Esc));
+        assert!(viewer.plan_overlay.is_none());
+
+        // Approval: Esc is a no-op (must decide with a/d).
+        let mut approval = App {
+            plan_overlay: Some(PlanOverlay {
+                request_id: Some("p1".into()),
+                markdown: "# Plan\n".into(),
+                scroll: 0,
+            }),
+            ..Default::default()
+        };
+        dispatch(&mut approval, k(KeyCode::Esc));
+        assert!(approval.plan_overlay.is_some());
+    }
+
+    #[test]
+    fn plan_overlay_scroll_keys() {
+        use crate::tui::state::PlanOverlay;
+        let mut app = App {
+            plan_overlay: Some(PlanOverlay {
+                request_id: Some("p1".into()),
+                markdown: "# Plan\n".into(),
+                scroll: 0,
+            }),
+            ..Default::default()
+        };
+        dispatch(&mut app, k(KeyCode::PageDown));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 0); // clamped at 0
+        dispatch(&mut app, k(KeyCode::PageUp));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 3);
+    }
+
+    #[test]
+    fn slash_quit() {
+        let mut app = App::default();
+        app.composer.insert_str("/quit");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::Quit);
+    }
+
+    #[test]
+    fn slash_exit_is_quit_alias() {
+        let mut app = App::default();
+        app.composer.insert_str("/exit");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::Quit);
+    }
+
+    #[test]
+    fn slash_auto_sets_autonomy() {
+        let mut app = App::default();
+        app.composer.insert_str("/auto L3");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::SetAutonomy("L3".into()));
+    }
+}

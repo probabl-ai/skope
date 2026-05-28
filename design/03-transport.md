@@ -42,6 +42,12 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 {"op": "prompt",   "text": "Build a baseline on data/customers.csv"}
 {"op": "approve",  "request_id": "r1", "decision": "allow"}
 {"op": "deny",     "request_id": "r1", "reason": "wrong path"}
+// Plan approvals (plan.create / plan.finish) use dedicated ops. approve_plan
+// is the terminal decision; edit_plan rewrites plan.md but leaves the
+// approval pending (non-terminal). See design/16.
+{"op": "approve_plan", "request_id": "r1", "action": "approve"}
+{"op": "approve_plan", "request_id": "r1", "action": "deny"}
+{"op": "edit_plan",    "request_id": "r1", "content": "# Plan\n..."}
 {"op": "cancel"}                                     // cancel current run
 {"op": "autonomy", "level": "L2"}                    // change autonomy
 {"op": "subscribe", "from": null}                    // replay full journal on connect
@@ -53,6 +59,9 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 ```jsonc
 {"event": "journal_entry",     "entry": { /* JSONL entry, verbatim */ }}
 {"event": "approval_required",  "request": {"id": "r1", "permission": "file.author", "patterns": ["src/**"], "metadata": {"path":"src/features.py","diff":"..."}}}
+// Plan approvals carry plan:true plus the raw plan.md so clients can seed
+// the editor; they reply with approve_plan instead of approve/deny.
+{"event": "permission_pending", "request_id": "r1", "tool": "plan.create", "scope": "...", "plan": true, "plan_markdown": "# Plan\n..."}
 {"event": "kernel_state",       "state": "idle" | "running" | "stalled"}
 {"event": "loop_state",         "state": "idle" | "thinking" | "tool" | "waiting_approval"}
 {"event": "error",              "where": "loop"|"kernel"|"daemon", "message": "..."}

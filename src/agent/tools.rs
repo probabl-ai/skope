@@ -563,6 +563,7 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: "*".into(),
         rationale: parsed.rationale.clone(),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
     let code = parsed.code.clone();
 
@@ -678,6 +679,7 @@ async fn run_script_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         scope: path_relative.clone(),
         rationale: Some(parsed.rationale.clone()),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
 
     let state_for_action = state.clone();
@@ -769,6 +771,7 @@ async fn run_read_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: parsed.path.clone(),
         rationale: None,
         require_approval: false,
+        ..Default::default()
     };
     let state_for_action = state.clone();
     let path = parsed.path.clone();
@@ -825,6 +828,7 @@ async fn run_glob_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: parsed.pattern.clone(),
         rationale: None,
         require_approval: false,
+        ..Default::default()
     };
     let state_for_action = state.clone();
     let pattern = parsed.pattern.clone();
@@ -880,6 +884,7 @@ async fn run_grep_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: parsed.path.clone().unwrap_or_else(|| "*".into()),
         rationale: None,
         require_approval: false,
+        ..Default::default()
     };
     let state_for_action = state.clone();
     let pattern = parsed.pattern.clone();
@@ -937,6 +942,7 @@ async fn run_create_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         scope: parsed.path.clone(),
         rationale: Some(parsed.rationale.clone()),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
 
     let state_for_action = state.clone();
@@ -1004,6 +1010,7 @@ async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: parsed.path.clone(),
         rationale: Some(parsed.rationale.clone()),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
 
     let state_for_action = state.clone();
@@ -1084,6 +1091,7 @@ async fn run_delete_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         scope: parsed.path.clone(),
         rationale: Some(parsed.rationale.clone()),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
 
     let state_for_action = state.clone();
@@ -1151,6 +1159,7 @@ async fn run_move_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         scope: format!("{} -> {}", parsed.from, parsed.to),
         rationale: Some(parsed.rationale.clone()),
         require_approval: parsed.require_approval,
+        ..Default::default()
     };
 
     let state_for_action = state.clone();

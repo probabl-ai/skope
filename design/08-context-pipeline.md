@@ -90,6 +90,28 @@ Tag rules:
 - Content in element body (CDATA-safe via XML escaping).
 - No self-attribution by the renderer (the LLM never sees "rendered by skope").
 
+## Provider message invariants
+
+The journal is transport-agnostic, but the Anthropic Messages API has
+hard structural rules. `build_messages` + the inject/normalize steps in
+`agent::run` enforce them:
+
+1. **Conversation starts with `user`.** A cell the user ran directly
+   (TUI code mode) before any prompt maps to a leading assistant
+   `tool_use`. `ensure_user_first` prepends a synthetic user turn so the
+   structure is valid.
+2. **Conversation ends with `user`.** `ensure_user_last` appends a
+   "continue" turn if the tail is assistant (no prefill support).
+3. **`tool_result` is the first block of the user message that responds
+   to a `tool_use`.** `inject_env_block` therefore inserts the `<env>`
+   prefix *after* any leading `tool_result` blocks rather than at index
+   0 — otherwise the API rejects the turn with "tool_use ids were found
+   without tool_result blocks immediately after".
+
+These hold regardless of how cells, prompts, and tool calls interleave
+in the journal, including user-initiated cells which are replayed as if
+the model had called `cell_run`.
+
 ## What's not in the pipeline
 
 - **Snapshot management** — the agent core takes snapshots before file-author steps; not a context concern.

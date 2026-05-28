@@ -65,6 +65,30 @@ fn ensure_user_last(messages: &mut Vec<Message>) {
     }
 }
 
+/// Anthropic requires the conversation to start with a `user` message.
+///
+/// This breaks when the user runs a cell *directly* (code mode) before
+/// ever sending an agent prompt: `build_messages` maps that `cell_exec`
+/// to a leading assistant `tool_use`, so the conversation opens with an
+/// assistant turn. Prepend a synthetic user message so the structure is
+/// valid; the text gives the model honest context about what happened.
+fn ensure_user_first(messages: &mut Vec<Message>) {
+    if let Some(first) = messages.first() {
+        if first.role == Role::Assistant {
+            messages.insert(
+                0,
+                Message {
+                    role: Role::User,
+                    content: vec![MessageBlock::Text {
+                        text: "(session resumed; earlier cells were run directly by the user)"
+                            .into(),
+                    }],
+                },
+            );
+        }
+    }
+}
+
 /// Doom-loop key derived from *what came back*, not what was asked.
 ///
 /// The old input-based key was easily defeated by tiny argument
@@ -254,6 +278,11 @@ async fn run_agent_inner(
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
         }
+        // Anthropic requires the conversation to start with a user
+        // message. A user-run cell (code mode) before any prompt maps to
+        // a leading assistant tool_use; prepend a synthetic user turn so
+        // the structure is valid.
+        ensure_user_first(&mut messages);
         // Anthropic refuses requests that end with an assistant message
         // ("This model does not support assistant message prefill").
         // If the last message is assistant (no plan, no pending tool
@@ -608,7 +637,9 @@ async fn stream_with_retry(
 
 #[cfg(test)]
 mod tests {
-    use super::{doom_key_for_outcome, ensure_user_last, Message, MessageBlock, Role};
+    use super::{
+        doom_key_for_outcome, ensure_user_first, ensure_user_last, Message, MessageBlock, Role,
+    };
     use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 
     /// Observe `key` `n` times and return the final result.
@@ -653,6 +684,51 @@ mod tests {
     fn ensure_user_last_no_op_when_empty() {
         let mut msgs: Vec<Message> = Vec::new();
         ensure_user_last(&mut msgs);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
+    fn ensure_user_first_prepends_when_first_is_assistant() {
+        // User ran a cell directly: conversation opens with an assistant
+        // tool_use. Must prepend a synthetic user turn.
+        let mut msgs = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::ToolUse {
+                    id: "toolu_cell_c1".into(),
+                    name: "cell_run".into(),
+                    input: serde_json::json!({ "code": "1+1" }),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![MessageBlock::ToolResult {
+                    tool_use_id: "toolu_cell_c1".into(),
+                    content: "<cell_exec/>".into(),
+                    is_error: false,
+                }],
+            },
+        ];
+        ensure_user_first(&mut msgs);
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs[1].role, Role::Assistant);
+    }
+
+    #[test]
+    fn ensure_user_first_no_op_when_first_is_user() {
+        let mut msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text { text: "hi".into() }],
+        }];
+        ensure_user_first(&mut msgs);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    fn ensure_user_first_no_op_when_empty() {
+        let mut msgs: Vec<Message> = Vec::new();
+        ensure_user_first(&mut msgs);
         assert!(msgs.is_empty());
     }
 

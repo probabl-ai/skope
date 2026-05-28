@@ -110,10 +110,47 @@ to the journal.
 | `finish` | user approval | auto |
 
 `update` is bookkeeping; the user does not re-approve status flips.
-Direction-level changes (`create`, `finish`) require a human at L2 — and
-only with the approval card shape "Allow once / Deny", because the
-notion of `Allow session` / `Allow always` is meaningless for a
-per-plan decision.
+Direction-level changes (`create`, `finish`) require a human at L2.
+
+### Approval UI — Approve / Deny / Edit
+
+Plan approvals do **not** use the generic once/session/always permission
+card; `Allow session` / `Allow always` are meaningless for a per-plan
+decision. Instead the daemon flags the pending approval as a plan
+approval and ships the proposed `plan.md` markdown to clients, which
+render a focused modal (web) / full-plan overlay (TUI) with three
+choices:
+
+- **Approve** — accept the plan as drafted (or as last edited).
+- **Deny** — reject it.
+- **Edit** — open an editor on the raw `plan.md` markdown. Web shows a
+  `<textarea>`; the TUI launches `$EDITOR` (falling back to `vi`).
+  **Edit is non-terminal**: saving writes the edited markdown to
+  `plan.md` and re-broadcasts `PlanUpdated`, but the approval **stays
+  pending**. The window refreshes to show the edited plan; the user then
+  explicitly Approves or Denies. (Edit does *not* auto-approve.)
+
+The drawer (web) / compact cards (TUI) keep tracking live plan progress;
+the modal (web) / centered window (TUI) is the approval + edit surface.
+The TUI window is drawn over the whole interface (centered, bordered);
+plan approvals do **not** render as inline transcript cards — only a
+one-line breadcrumb is left in the transcript for history. `/plan` opens
+the same window read-only.
+
+Wire shapes (see `design/03-transport.md`):
+
+- `Event::PermissionPending` gains `plan: bool` and
+  `plan_markdown: Option<String>` (set only for plan approvals).
+- Terminal decision: `Op::ApprovePlan { request_id, action }` where
+  `action` is `approve` | `deny`.
+- Non-terminal edit: `Op::EditPlan { request_id, content }` rewrites
+  `plan.md` and re-broadcasts without resolving the approval.
+
+An edit goes through `PlanStore::save_markdown`, which writes the raw
+markdown directly and re-parses it — bypassing the stale-read guard
+because the *user* is the writer. The daemon keeps the in-flight
+editable markdown per pending approval so reconnecting clients re-seed
+the editor.
 
 Per-action gates for write tools fire independently of plan approval —
 the plan is the *direction*; the file gate is the *detail*.

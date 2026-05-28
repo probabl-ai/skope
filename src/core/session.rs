@@ -277,12 +277,16 @@ pub enum LiveEvent {
         stop_reason: Option<String>,
         error: Option<String>,
     },
-    /// A tool is waiting for approval. UIs render an inline card.
+    /// A tool is waiting for approval. UIs render an inline card, or — for
+    /// plan approvals (`plan` == true) — the plan modal seeded with
+    /// `plan_markdown`.
     PermissionPending {
         request_id: String,
         tool: String,
         scope: String,
         rationale: Option<String>,
+        plan: bool,
+        plan_markdown: Option<String>,
     },
     /// A pending approval has been resolved (so UIs can drop the card).
     PermissionResolved {
@@ -348,6 +352,10 @@ struct Inner {
     next_client_id: AtomicU64,
     gate: Gate,
     prompter: Arc<Prompter>,
+    /// request_id -> current editable `plan.md` markdown for an in-flight
+    /// plan approval. Seeded when `PermissionPending { plan: true }` is
+    /// emitted, mutated by `Op::EditPlan`, cleared on resolve.
+    pending_plan_md: std::sync::Mutex<std::collections::HashMap<String, String>>,
     read_cache: Arc<ReadCache>,
     snapshots: Arc<Snapshots>,
     plan_store: Arc<PlanStore>,
@@ -398,6 +406,7 @@ impl SessionHandle {
                 next_client_id: AtomicU64::new(0),
                 gate,
                 prompter: Arc::new(Prompter::new()),
+                pending_plan_md: std::sync::Mutex::new(std::collections::HashMap::new()),
                 read_cache: Arc::new(ReadCache::new()),
                 snapshots,
                 plan_store,
@@ -426,6 +435,35 @@ impl SessionHandle {
 
     pub fn plan_store(&self) -> &Arc<PlanStore> {
         &self.inner.plan_store
+    }
+
+    /// Apply a user edit to the in-flight plan approval `request_id`.
+    /// Writes the markdown to `plan.md`, broadcasts `PlanUpdated`, and
+    /// updates the stored editable markdown — **without** resolving the
+    /// approval (edit is non-terminal; the user still Approves / Denies).
+    /// Returns `false` if there is no pending plan approval for that id.
+    pub fn edit_pending_plan(&self, request_id: &str, markdown: &str) -> bool {
+        {
+            let mut map = self
+                .inner
+                .pending_plan_md
+                .lock()
+                .expect("pending_plan_md poisoned");
+            if !map.contains_key(request_id) {
+                return false;
+            }
+            map.insert(request_id.to_string(), markdown.to_string());
+        }
+        match self.inner.plan_store.save_markdown(markdown) {
+            Ok((plan, warnings)) => {
+                self.emit_live(LiveEvent::PlanUpdated { plan, warnings });
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "plan edit save failed");
+                false
+            }
+        }
     }
 
     pub fn backlog_store(&self) -> &Arc<BacklogStore> {
@@ -517,17 +555,33 @@ impl SessionHandle {
                     rationale: req.rationale.clone(),
                 })
                 .await?;
+                if req.plan_approval {
+                    if let Some(md) = req.plan_markdown.clone() {
+                        self.inner
+                            .pending_plan_md
+                            .lock()
+                            .expect("pending_plan_md poisoned")
+                            .insert(request_id.clone(), md);
+                    }
+                }
                 self.emit_live(LiveEvent::PermissionPending {
                     request_id: request_id.clone(),
                     tool: req.tool.clone(),
                     scope: req.scope.clone(),
                     rationale: req.rationale.clone(),
+                    plan: req.plan_approval,
+                    plan_markdown: req.plan_markdown.clone(),
                 });
 
                 let decision = match pending.receiver.await {
                     Ok(d) => d,
                     Err(_) => {
                         // Prompter cancelled (e.g. agent cancel).
+                        self.inner
+                            .pending_plan_md
+                            .lock()
+                            .expect("pending_plan_md poisoned")
+                            .remove(&request_id);
                         self.append(EntryKind::PermissionDecision {
                             request_id: request_id.clone(),
                             tool: req.tool.clone(),
@@ -571,6 +625,11 @@ impl SessionHandle {
                     actor: "user".into(),
                 })
                 .await?;
+                self.inner
+                    .pending_plan_md
+                    .lock()
+                    .expect("pending_plan_md poisoned")
+                    .remove(&request_id);
                 self.emit_live(LiveEvent::PermissionResolved {
                     request_id,
                     decision: kind,

@@ -135,6 +135,7 @@ async fn run_add(
         scope: item.clone(),
         rationale: source.clone(),
         require_approval: false,
+        ..Default::default()
     };
     let state_for_action = state.clone();
     let doom_for_action = doom.clone();

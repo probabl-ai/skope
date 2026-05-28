@@ -22,6 +22,11 @@ just build                              # cargo build
 just run -- version                     # run the CLI
 just run -- daemon --workspace . --debug
 # → open http://127.0.0.1:8765/  (override with --http 127.0.0.1:N)
+just run -- tui --workspace .           # terminal client; auto-spawns the
+                                        # daemon if none is running. Pass
+                                        # --python / --http / --model /
+                                        # --autonomy to forward to it.
+                                        # See design/24-tui.md.
 just check                              # fmt-check + clippy + tests
 ```
 

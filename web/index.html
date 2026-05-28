@@ -13,6 +13,8 @@
       <span id="session">—</span>
       <span id="status" class="status disconnected">disconnected</span>
       <span id="count">0 entries</span>
+      <span id="agent-status" class="run-status">agent: <span class="run-state" data-role="state">idle</span></span>
+      <span id="cell-status" class="run-status">cell: <span class="run-state" data-role="state">idle</span></span>
       <span class="autonomy-toggle" role="tablist" aria-label="autonomy level">
         <button type="button" class="autonomy active" data-level="L2" aria-selected="true" title="Default: prompt on dangerous actions">L2</button>
         <button type="button" class="autonomy" data-level="L3" aria-selected="false" title="Yolo: no prompts inside the allow-list">L3</button>
@@ -43,6 +45,19 @@
       <div id="overview-body" class="drawer-body" hidden></div>
       <div id="debug-list" class="drawer-body" hidden></div>
     </aside>
+
+    <div id="plan-modal" class="modal-overlay" hidden>
+      <div class="modal" role="dialog" aria-modal="true" aria-labelledby="plan-modal-title">
+        <div class="modal-head">
+          <strong id="plan-modal-title">Plan approval</strong>
+          <span id="plan-modal-sub" class="muted"></span>
+          <button type="button" id="plan-modal-close" class="header-btn">×</button>
+        </div>
+        <div id="plan-modal-body" class="modal-body"></div>
+        <textarea id="plan-modal-editor" class="modal-editor" spellcheck="false" hidden></textarea>
+        <div id="plan-modal-actions" class="modal-actions"></div>
+      </div>
+    </div>
 
     <footer>
       <form id="composer" autocomplete="off">

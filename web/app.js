@@ -82,11 +82,25 @@ const debugListEl = document.getElementById("debug-list");
 const overviewBodyEl = document.getElementById("overview-body");
 const planBodyEl = document.getElementById("plan-body");
 const backlogBodyEl = document.getElementById("backlog-body");
+const planModalEl = document.getElementById("plan-modal");
+const planModalBodyEl = document.getElementById("plan-modal-body");
+const planModalEditorEl = document.getElementById("plan-modal-editor");
+const planModalActionsEl = document.getElementById("plan-modal-actions");
+const planModalSubEl = document.getElementById("plan-modal-sub");
+const planModalCloseEl = document.getElementById("plan-modal-close");
+const agentStatusEl = document.getElementById("agent-status");
+const cellStatusEl = document.getElementById("cell-status");
 
 let socket = null;
 let count = 0;
 let activeCellId = null;
 let agentRunning = false;
+// Journal-derived running state, correct for every connected client (the
+// daemon broadcasts the driving entries to all). Mirrors the TUI's model:
+// agent runs between `user_intent` and `agent_turn`; a cell runs between
+// `cell_started` and `cell_exec`/`cell_aborted`. See src/tui/state.rs.
+const runningCells = new Set();
+let agentRunningInferred = false;
 let activeAgentText = null; // The DOM <pre> we're appending tokens into.
 let mode = "ask"; // "ask" or "code"
 let autonomy = "L2";
@@ -289,6 +303,119 @@ const renderPlanBody = () => {
   planBodyEl.innerHTML = html;
 };
 
+// --- plan approval modal -------------------------------------------------
+//
+// Plan approvals (plan.create / plan.finish) surface as a focused modal
+// with Approve / Deny / Edit, separate from the generic permission card.
+// The drawer keeps tracking the live plan; the modal is the approval +
+// edit surface. See design/16-planning.md.
+
+// request_id of the plan approval currently shown in the modal, or null.
+let activePlanApproval = null;
+// request_id -> last plan markdown seen for that approval (for "Review").
+const lastPlanMarkdown = new Map();
+
+// Best-effort markdown for the current plan, used if a "Review plan"
+// click happens after the original markdown was dropped.
+const planToMarkdownFallback = () => {
+  const p = currentPlan;
+  if (!p) return "# Plan\n";
+  let md = `# Plan\n\n## Status\n- Goal: ${p.goal || ""}\n\n## Steps\n`;
+  for (const s of p.steps || []) {
+    md += `\n### ${s.id} — ${s.status}\n`;
+    md += `**Question:** ${s.question || ""}\n`;
+    md += `**Method:** ${s.method || ""}\n`;
+    md += `**Risks:** ${s.risks || "—"}\n`;
+  }
+  return md;
+};
+
+const renderPlanMarkdownPreview = (markdown) => {
+  // Reuse the markdown renderer for a readable preview of plan.md.
+  return `<div class="md">${renderMarkdown(markdown || "")}</div>`;
+};
+
+const closePlanModal = () => {
+  activePlanApproval = null;
+  planModalEl.hidden = true;
+  planModalEditorEl.hidden = true;
+  planModalEditorEl.value = "";
+  document.body.classList.remove("modal-open");
+};
+
+const showPlanModalReadView = (markdown) => {
+  planModalEditorEl.hidden = true;
+  planModalBodyEl.hidden = false;
+  planModalBodyEl.innerHTML = renderPlanMarkdownPreview(markdown);
+
+  planModalActionsEl.replaceChildren();
+  const mkBtn = (label, cls, onClick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `modal-btn ${cls}`.trim();
+    b.textContent = label;
+    b.addEventListener("click", onClick);
+    return b;
+  };
+  const reqId = activePlanApproval;
+  planModalActionsEl.append(
+    mkBtn("Deny", "danger", () => {
+      send({ op: "approve_plan", request_id: reqId, action: "deny" });
+      closePlanModal();
+    }),
+    mkBtn("Edit", "", () => showPlanModalEditView(markdown)),
+    mkBtn("Approve", "primary", () => {
+      send({ op: "approve_plan", request_id: reqId, action: "approve" });
+      closePlanModal();
+    }),
+  );
+};
+
+const showPlanModalEditView = (markdown) => {
+  planModalBodyEl.hidden = true;
+  planModalEditorEl.hidden = false;
+  planModalEditorEl.value = markdown || "";
+  planModalEditorEl.focus();
+
+  planModalActionsEl.replaceChildren();
+  const reqId = activePlanApproval;
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.className = "modal-btn";
+  cancel.textContent = "Cancel";
+  cancel.addEventListener("click", () => showPlanModalReadView(markdown));
+  const save = document.createElement("button");
+  save.type = "button";
+  save.className = "modal-btn primary";
+  save.textContent = "Save";
+  save.addEventListener("click", () => {
+    // Non-terminal: write the plan but keep the approval pending. The
+    // daemon broadcasts plan_updated; we return to the read view so the
+    // user re-reviews and then Approves / Denies.
+    const content = planModalEditorEl.value;
+    send({ op: "edit_plan", request_id: reqId, content });
+    lastPlanMarkdown.set(reqId, content);
+    showPlanModalReadView(content);
+  });
+  planModalActionsEl.append(cancel, save);
+};
+
+const openPlanModal = (requestId, tool, markdown) => {
+  activePlanApproval = requestId;
+  planModalSubEl.textContent =
+    tool === "plan.finish" ? "finish current plan" : "create new plan";
+  planModalEl.hidden = false;
+  document.body.classList.add("modal-open");
+  showPlanModalReadView(markdown);
+};
+
+// Dismissing only hides the modal locally; any pending approval stays open
+// on the daemon and the journal "Review plan" button reopens it.
+planModalCloseEl.addEventListener("click", () => closePlanModal());
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !planModalEl.hidden) closePlanModal();
+});
+
 const applyDrawer = () => {
   document.body.classList.toggle("drawer-open", drawerOpen);
   drawerEl.hidden = !drawerOpen;
@@ -433,6 +560,23 @@ const setRunning = ({ cell, agent }) => {
   if (agent !== undefined) agentRunning = agent;
   runBtn.disabled = !!activeCellId || agentRunning;
   cancelBtn.disabled = !activeCellId && !agentRunning;
+  refreshRunIndicators();
+};
+
+// Update the header `agent: running/idle` and `cell: running/idle` text.
+// Running if inferred from the journal (any client) OR set optimistically
+// for the locally-issued run, so the issuer lights up immediately.
+const refreshRunIndicators = () => {
+  const agentOn = agentRunningInferred || agentRunning;
+  const cellOn = runningCells.size > 0 || !!activeCellId;
+  agentStatusEl.classList.toggle("running", agentOn);
+  cellStatusEl.classList.toggle("running", cellOn);
+  agentStatusEl.querySelector('[data-role="state"]').textContent = agentOn
+    ? "running"
+    : "idle";
+  cellStatusEl.querySelector('[data-role="state"]').textContent = cellOn
+    ? "running"
+    : "idle";
 };
 
 const send = (op) => {
@@ -552,6 +696,29 @@ const renderPermissionRequest = (entry) => {
   const actions = document.createElement("div");
   actions.className = "perm-actions";
   actions.dataset.role = "perm-actions";
+
+  // Plan approvals (plan.create / plan.finish) are decided in the modal,
+  // not via the generic once/session/always buttons. Show a button that
+  // (re)opens the modal; the live `permission_pending` event already
+  // opened it on arrival.
+  if (entry.tool === "plan.create" || entry.tool === "plan.finish") {
+    const review = document.createElement("button");
+    review.type = "button";
+    review.className = "perm-btn";
+    review.textContent = "Review plan";
+    review.addEventListener("click", () => {
+      if (activePlanApproval === entry.request_id || activePlanApproval === null) {
+        // Reopen with whatever markdown we last saw, or the rendered plan.
+        const md = lastPlanMarkdown.get(entry.request_id) || planToMarkdownFallback();
+        openPlanModal(entry.request_id, entry.tool, md);
+      }
+    });
+    actions.appendChild(review);
+    li.appendChild(actions);
+    pendingPermissionCards.set(entry.request_id, li);
+    return li;
+  }
+
   const decisions = [
     ["deny", "Deny", "danger"],
     ["allow_once", "Allow once", ""],
@@ -1460,6 +1627,8 @@ const renderEntry = (rawEntry) => {
   recordMetrics(entry);
   switch (entry.type) {
     case "cell_started": {
+      runningCells.add(entry.cell_id);
+      refreshRunIndicators();
       const card = renderCellStarted(entry);
       if (!card.isConnected) entriesEl.appendChild(card);
       setCount(count + 1);
@@ -1467,6 +1636,8 @@ const renderEntry = (rawEntry) => {
       return;
     }
     case "cell_exec": {
+      runningCells.delete(entry.cell_id);
+      refreshRunIndicators();
       const exists = !!document.getElementById(cellCardId(entry.cell_id));
       finalizeCell(entry);
       if (!exists) setCount(count + 1);
@@ -1474,6 +1645,8 @@ const renderEntry = (rawEntry) => {
       return;
     }
     case "user_intent": {
+      agentRunningInferred = true;
+      refreshRunIndicators();
       entriesEl.appendChild(renderUserIntent(entry));
       setCount(count + 1);
       scrollIfAtBottom();
@@ -1488,6 +1661,7 @@ const renderEntry = (rawEntry) => {
       return;
     }
     case "agent_turn": {
+      agentRunningInferred = false;
       entriesEl.appendChild(renderAgentTurn(entry));
       setCount(count + 1);
       setRunning({ agent: false });
@@ -1616,6 +1790,8 @@ const renderEntry = (rawEntry) => {
       return;
     }
     case "cell_aborted": {
+      runningCells.delete(entry.cell_id);
+      refreshRunIndicators();
       entriesEl.appendChild(renderCellAborted(entry));
       setCount(count + 1);
       scrollIfAtBottom();
@@ -1806,12 +1982,21 @@ const handleEvent = (ev) => {
       handleDebugResponse(ev);
       break;
     case "permission_pending":
-      // The PermissionRequest journal entry also arrives; rendering
-      // happens there. We use this live signal only to update header
-      // status if we wanted; today it's a no-op.
+      // Plan approvals open the modal (Approve / Deny / Edit). Generic
+      // tool approvals are rendered from the PermissionRequest journal
+      // entry instead, so this is a no-op for them.
+      if (ev.plan) {
+        lastPlanMarkdown.set(ev.request_id, ev.plan_markdown || "");
+        openPlanModal(ev.request_id, ev.tool, ev.plan_markdown || "");
+      }
       break;
     case "permission_resolved":
-      // Same: the PermissionDecision entry updates the card.
+      // Drop the plan modal if this resolves the approval it's showing.
+      // Generic cards are updated by the PermissionDecision entry.
+      lastPlanMarkdown.delete(ev.request_id);
+      if (activePlanApproval && ev.request_id === activePlanApproval) {
+        closePlanModal();
+      }
       break;
     case "autonomy_changed":
       setAutonomy(ev.level);
@@ -1822,6 +2007,13 @@ const handleEvent = (ev) => {
       updatePlanIndicator();
       if (drawerOpen && drawerTab === "plan") renderPlanBody();
       if (drawerOpen) updateDrawerSummary();
+      // If an approval modal is open and showing the read view, refresh it
+      // so a just-saved edit appears (approval stays pending).
+      if (activePlanApproval && planModalEditorEl.hidden) {
+        const md = planToMarkdownFallback();
+        lastPlanMarkdown.set(activePlanApproval, md);
+        showPlanModalReadView(md);
+      }
       break;
     case "backlog_updated":
       currentBacklog = ev.backlog || null;
@@ -1861,6 +2053,10 @@ const connect = () => {
   };
   socket.onclose = () => {
     setStatus("disconnected");
+    // Drop journal-derived running state; the replay on reconnect rebuilds
+    // it from `subscribe { from: null }`.
+    runningCells.clear();
+    agentRunningInferred = false;
     setRunning({ cell: null, agent: false });
     closeAgentStream();
     setTimeout(connect, 1500);

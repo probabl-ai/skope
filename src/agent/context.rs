@@ -37,12 +37,27 @@ pub fn inject_env_block(mut messages: Vec<Message>, env_xml: &str) -> Vec<Messag
         return messages;
     };
     let prefix = format!("{env_xml}\n\n");
-    match msg.content.first_mut() {
+
+    // Anthropic requires `tool_result` blocks to be the *first* content
+    // in a user message that responds to a `tool_use`. If this message
+    // leads with tool_result(s) (e.g. the user ran a cell directly
+    // before sending their first prompt), insert the env text *after*
+    // the leading tool_result run rather than before it.
+    let insert_at = msg
+        .content
+        .iter()
+        .position(|b| !matches!(b, MessageBlock::ToolResult { .. }))
+        .unwrap_or(msg.content.len());
+
+    // If the block at the insertion point is plain text, merge into it
+    // to avoid creating an extra block; otherwise insert a new one.
+    match msg.content.get_mut(insert_at) {
         Some(MessageBlock::Text { text }) => {
             *text = format!("{prefix}{text}");
         }
         _ => {
-            msg.content.insert(0, MessageBlock::Text { text: prefix });
+            msg.content
+                .insert(insert_at, MessageBlock::Text { text: prefix });
         }
     }
     messages
@@ -691,6 +706,50 @@ mod tests {
             panic!("expected text")
         };
         assert!(text.starts_with("<env>X</env>"), "got: {text}");
+    }
+
+    #[test]
+    fn inject_env_block_keeps_tool_result_first() {
+        // First user message leads with a tool_result (user ran a cell
+        // directly before prompting). Env text must NOT push in front of
+        // it — Anthropic requires tool_result to be the first block in a
+        // tool-responding user message.
+        let msgs = vec![
+            Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::ToolUse {
+                    id: "toolu_cell_c1".into(),
+                    name: "cell_run".into(),
+                    input: serde_json::json!({ "code": "1+1" }),
+                }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    MessageBlock::ToolResult {
+                        tool_use_id: "toolu_cell_c1".into(),
+                        content: "<cell_exec/>".into(),
+                        is_error: false,
+                    },
+                    MessageBlock::Text {
+                        text: "ok improve it".into(),
+                    },
+                ],
+            },
+        ];
+        let out = super::inject_env_block(msgs, "<env>X</env>");
+        // The user message must still START with the tool_result.
+        assert!(
+            matches!(out[1].content[0], MessageBlock::ToolResult { .. }),
+            "tool_result must remain first; got {:?}",
+            out[1].content[0]
+        );
+        // Env text was merged into the following text block.
+        let MessageBlock::Text { text } = &out[1].content[1] else {
+            panic!("expected text after tool_result")
+        };
+        assert!(text.starts_with("<env>X</env>"), "got: {text}");
+        assert!(text.contains("ok improve it"), "got: {text}");
     }
 
     fn read_trace(entry_id: &str, tool_use_id: &str, path: &str, body: &str) -> ToolCallTrace {

@@ -92,9 +92,11 @@ where
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
                     Ok(LiveEvent::PermissionPending {
-                        request_id, tool, scope, rationale,
+                        request_id, tool, scope, rationale, plan, plan_markdown,
                     }) => {
-                        let ev = Event::PermissionPending { request_id, tool, scope, rationale };
+                        let ev = Event::PermissionPending {
+                            request_id, tool, scope, rationale, plan, plan_markdown,
+                        };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
                     Ok(LiveEvent::PermissionResolved { request_id, decision }) => {

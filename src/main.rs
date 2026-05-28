@@ -13,6 +13,7 @@ use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::{SessionId, WorkspacePaths};
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
+use skope::tui::{self, SpawnOptions, TuiArgs};
 
 /// skope — LLM-native sandboxed Python session with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -28,6 +29,51 @@ enum Command {
     Version,
     /// Run the per-workspace daemon (UDS WebSocket server).
     Daemon(DaemonArgs),
+    /// Open a terminal client against a running daemon (see
+    /// `design/24-tui.md`).
+    Tui(TuiCliArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct TuiCliArgs {
+    /// Workspace root. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Force TCP connection to this address; skips lock-file discovery
+    /// and auto-spawn.
+    #[arg(long)]
+    addr: Option<std::net::SocketAddr>,
+
+    /// Disable ANSI styling (useful when piping output).
+    #[arg(long)]
+    no_color: bool,
+
+    /// Refuse to auto-spawn a daemon when none is running.
+    #[arg(long)]
+    no_spawn: bool,
+
+    // --- forwarded to the auto-spawned daemon (no effect when
+    //     attaching to an existing one) ---
+    /// Python interpreter for the auto-spawned daemon.
+    #[arg(long)]
+    python: Option<PathBuf>,
+
+    /// HTTP/WebSocket bind address for the auto-spawned daemon.
+    #[arg(long)]
+    http: Option<std::net::SocketAddr>,
+
+    /// LLM model id for the auto-spawned daemon.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// Initial autonomy level (`L2` or `L3`) for the auto-spawned daemon.
+    #[arg(long)]
+    autonomy: Option<String>,
+
+    /// Enable debug logging in the auto-spawned daemon.
+    #[arg(long)]
+    debug: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -80,11 +126,46 @@ fn main() -> Result<()> {
             init_tracing(args.debug);
             run_daemon(args)
         }
+        Some(Command::Tui(args)) => {
+            // The TUI runs in alt-screen mode and owns the terminal —
+            // any stray tracing output corrupts the display. Don't
+            // install a global subscriber unless `SKOPE_LOG` is set
+            // (advanced debugging only; the user is on their own
+            // re-routing output then).
+            if std::env::var_os("SKOPE_LOG").is_some() {
+                init_tracing_at("warn");
+            }
+            run_tui(args)
+        }
     }
 }
 
+fn run_tui(args: TuiCliArgs) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+    runtime.block_on(tui::run(TuiArgs {
+        workspace: args.workspace,
+        addr: args.addr,
+        no_color: args.no_color,
+        no_spawn: args.no_spawn,
+        spawn: SpawnOptions {
+            python: args.python,
+            http: args.http,
+            model: args.model,
+            autonomy: args.autonomy,
+            debug: args.debug,
+            binary: None,
+        },
+    }))
+}
+
 fn init_tracing(debug: bool) {
-    let default = if debug { "debug" } else { "info" };
+    init_tracing_at(if debug { "debug" } else { "info" });
+}
+
+fn init_tracing_at(default: &str) {
     let filter = EnvFilter::try_from_env("SKOPE_LOG").unwrap_or_else(|_| EnvFilter::new(default));
     tracing_subscriber::fmt()
         .with_env_filter(filter)

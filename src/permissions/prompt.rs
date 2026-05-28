@@ -87,6 +87,7 @@ mod tests {
             scope: "src/foo.py".into(),
             rationale: None,
             require_approval: false,
+            ..Default::default()
         }
     }
 

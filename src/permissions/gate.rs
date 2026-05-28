@@ -13,7 +13,7 @@ use crate::permissions::store::PermissionStore;
 
 /// The model-supplied side of a tool invocation. Built by tool dispatchers
 /// from the model's tool_use input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PermissionRequest {
     pub tool: String,
     pub scope: String,
@@ -21,6 +21,13 @@ pub struct PermissionRequest {
     /// Set by the model in tool args. When true, the gate prompts even
     /// when the matrix would otherwise auto-allow.
     pub require_approval: bool,
+    /// True for plan approvals (`plan.create` / `plan.finish`). Drives the
+    /// plan modal (Approve / Deny / Edit) on the client and the
+    /// edit-then-approve branch in `run_with_permission`.
+    pub plan_approval: bool,
+    /// Raw `plan.md` markdown shipped to clients so the editor is
+    /// pre-seeded. Only set for plan approvals.
+    pub plan_markdown: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +149,7 @@ mod tests {
             scope: scope.into(),
             rationale: None,
             require_approval,
+            ..Default::default()
         }
     }
 

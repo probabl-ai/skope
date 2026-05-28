@@ -25,6 +25,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [18](18-git-integration.md) | Git integration | Auto `git init`, plan-step commits, pre-commit hooks |
 | [19](19-provider-validation.md) | Provider validation | Startup probe of API key + model id, disable on bad |
 | [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
+| [24](24-tui.md) | TUI client | Terminal alternative to the web view; same WS protocol |
 
 ## What we believe
 

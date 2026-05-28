@@ -1,0 +1,631 @@
+//! Terminal lifecycle + full-frame paint.
+//!
+//! `Terminal::enter()` switches into the alt-screen, enables raw mode,
+//! and registers a panic hook so a crash still restores cooked mode.
+//! `Terminal::leave()` (also called from `Drop`) reverses everything.
+//!
+//! `paint()` redraws the entire visible region from an `App` snapshot.
+//! We don't diff frames — the screen is small, paints are cheap, and
+//! flicker isn't visible in practice.
+
+use std::io::{self, Write};
+
+use anyhow::{Context, Result};
+use crossterm::{
+    cursor::{Hide, MoveTo, Show},
+    event::DisableMouseCapture,
+    style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, size, Clear, ClearType, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
+    QueueableCommand,
+};
+
+use crate::tui::render::{self, Line, Span, Style};
+use crate::tui::state::{App, Composer, Mode};
+
+/// RAII-style guard around the raw-mode + alt-screen state. Dropping
+/// it restores the terminal even on panic paths.
+pub struct Terminal {
+    no_color: bool,
+    active: bool,
+}
+
+impl Terminal {
+    pub fn enter(no_color: bool) -> Result<Self> {
+        enable_raw_mode().context("enable raw mode")?;
+        let mut out = io::stdout();
+        out.queue(EnterAlternateScreen)
+            .context("enter alt screen")?;
+        out.queue(Hide).context("hide cursor")?;
+        out.queue(Clear(ClearType::All)).ok();
+        out.flush().ok();
+
+        // Best-effort panic hook: restore terminal before bubbling.
+        let old = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = restore_terminal();
+            old(info);
+        }));
+
+        Ok(Self {
+            no_color,
+            active: true,
+        })
+    }
+
+    /// Whether ANSI styling is suppressed (preserved across re-entry).
+    pub fn no_color(&self) -> bool {
+        self.no_color
+    }
+
+    pub fn leave(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        restore_terminal()
+    }
+
+    pub fn paint(&self, app: &App) -> Result<()> {
+        let (cols, rows) = size().context("read terminal size")?;
+        let cols = cols.max(20) as usize;
+        let rows = rows.max(5) as usize;
+        // Never print into the terminal's final column: writing the last
+        // cell triggers an auto-wrap on most terminals, which shoves our
+        // fixed-row layout down a line and corrupts subsequent paints.
+        let safe_cols = cols.saturating_sub(1);
+        let mut out = io::stdout();
+
+        // 1) header (row 0)
+        out.queue(MoveTo(0, 0)).ok();
+        out.queue(Clear(ClearType::CurrentLine)).ok();
+        paint_line(
+            &mut out,
+            &render::status_line(&app.snapshot, app.replaying),
+            safe_cols,
+            self.no_color,
+        )?;
+
+        // 2) separator (row 1)
+        out.queue(MoveTo(0, 1)).ok();
+        out.queue(Clear(ClearType::CurrentLine)).ok();
+        let sep: String = "─".repeat(safe_cols);
+        if !self.no_color {
+            out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+        }
+        out.queue(Print(&sep)).ok();
+        if !self.no_color {
+            out.queue(ResetColor).ok();
+        }
+
+        // 3) transcript region (rows 2..rows-2)
+        let transcript_rows = rows.saturating_sub(4);
+        let lines = build_transcript(app, safe_cols);
+        let total = lines.len();
+        let end = total.saturating_sub(app.scroll_offset);
+        let start = end.saturating_sub(transcript_rows);
+        for (i, row) in (2..(2 + transcript_rows as u16)).enumerate() {
+            out.queue(MoveTo(0, row)).ok();
+            out.queue(Clear(ClearType::CurrentLine)).ok();
+            if let Some(line) = lines.get(start + i) {
+                paint_line(&mut out, line, safe_cols, self.no_color)?;
+            }
+        }
+
+        // 4) bottom separator (rows - 2)
+        let sep_row = (rows - 2) as u16;
+        out.queue(MoveTo(0, sep_row)).ok();
+        out.queue(Clear(ClearType::CurrentLine)).ok();
+        if !self.no_color {
+            out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+        }
+        out.queue(Print(&sep)).ok();
+        if !self.no_color {
+            out.queue(ResetColor).ok();
+        }
+
+        // 5) input row (rows - 1)
+        let input_row = (rows - 1) as u16;
+        out.queue(MoveTo(0, input_row)).ok();
+        out.queue(Clear(ClearType::CurrentLine)).ok();
+        paint_composer(
+            &mut out,
+            &app.composer,
+            &app.snapshot.footer_note,
+            safe_cols,
+            self.no_color,
+        )?;
+
+        // 6) plan window overlay (drawn over everything when present)
+        if let Some(overlay) = &app.plan_overlay {
+            paint_plan_overlay(&mut out, overlay, cols, rows, self.no_color)?;
+            // No input cursor while the window owns the screen.
+            out.queue(Hide).ok();
+            out.flush().ok();
+            return Ok(());
+        }
+
+        // 7) place the cursor in the input line
+        let prompt_w = app.composer.mode.prompt().chars().count();
+        let cursor_col = (prompt_w + app.composer.cursor).min(safe_cols.saturating_sub(1)) as u16;
+        out.queue(MoveTo(cursor_col, input_row)).ok();
+        out.queue(Show).ok();
+        out.flush().ok();
+        Ok(())
+    }
+}
+
+/// Draw a centered, bordered plan window over the whole interface.
+fn paint_plan_overlay(
+    out: &mut impl Write,
+    overlay: &crate::tui::state::PlanOverlay,
+    cols: usize,
+    rows: usize,
+    no_color: bool,
+) -> Result<()> {
+    // Window geometry: centered, capped to terminal size.
+    let box_w = cols.saturating_sub(6).clamp(20, 76);
+    let box_h = rows.saturating_sub(4).clamp(8, 28);
+    let x0 = (cols.saturating_sub(box_w)) / 2;
+    let y0 = (rows.saturating_sub(box_h)) / 2;
+    let inner_w = box_w.saturating_sub(4); // 2 border + 2 padding
+    let body_h = box_h.saturating_sub(4); // top border+title, bottom border+legend
+
+    let is_approval = overlay.request_id.is_some();
+    let title = if is_approval {
+        "Plan — approval"
+    } else {
+        "Plan"
+    };
+    let legend = if is_approval {
+        "[a]pprove  [d]eny  [e]dit  ·  PgUp/PgDn scroll"
+    } else {
+        "PgUp/PgDn scroll  ·  Esc close"
+    };
+
+    // Build + wrap the body lines, then apply scroll.
+    let mut body: Vec<Line> = Vec::new();
+    for line in render::plan_overlay_lines(&overlay.markdown) {
+        for w in wrap(line, inner_w) {
+            body.push(w);
+        }
+    }
+    let max_scroll = body.len().saturating_sub(body_h);
+    let scroll = overlay.scroll.min(max_scroll);
+
+    let border = |out: &mut dyn Write| -> Result<()> {
+        if !no_color {
+            out.queue(SetForegroundColor(Color::Magenta)).ok();
+        }
+        Ok(())
+    };
+    let reset = |out: &mut dyn Write| {
+        if !no_color {
+            out.queue(ResetColor).ok();
+        }
+    };
+
+    // Top border with title.
+    let top = format!("┌─ {title} ").chars().collect::<String>();
+    let top_fill = box_w.saturating_sub(top.chars().count() + 1);
+    out.queue(MoveTo(x0 as u16, y0 as u16)).ok();
+    border(out)?;
+    out.queue(Print(&top)).ok();
+    out.queue(Print(&"─".repeat(top_fill))).ok();
+    out.queue(Print("┐")).ok();
+    reset(out);
+
+    // Body rows.
+    for i in 0..body_h {
+        let row = (y0 + 1 + i) as u16;
+        out.queue(MoveTo(x0 as u16, row)).ok();
+        border(out)?;
+        out.queue(Print("│ ")).ok();
+        reset(out);
+        if let Some(line) = body.get(scroll + i) {
+            paint_line(out, line, inner_w, no_color)?;
+            // pad to inner_w
+            let used = line.width().min(inner_w);
+            if used < inner_w {
+                out.queue(Print(&" ".repeat(inner_w - used))).ok();
+            }
+        } else {
+            out.queue(Print(&" ".repeat(inner_w))).ok();
+        }
+        border(out)?;
+        out.queue(Print(" │")).ok();
+        reset(out);
+    }
+
+    // Legend row + bottom border.
+    let legend_row = (y0 + 1 + body_h) as u16;
+    out.queue(MoveTo(x0 as u16, legend_row)).ok();
+    border(out)?;
+    out.queue(Print("│ ")).ok();
+    reset(out);
+    if !no_color {
+        out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+    }
+    let legend_txt = take_chars(legend, inner_w);
+    out.queue(Print(&legend_txt)).ok();
+    let lused = legend_txt.chars().count();
+    if lused < inner_w {
+        out.queue(Print(&" ".repeat(inner_w - lused))).ok();
+    }
+    reset(out);
+    border(out)?;
+    out.queue(Print(" │")).ok();
+    reset(out);
+
+    let bottom_row = (y0 + 2 + body_h) as u16;
+    out.queue(MoveTo(x0 as u16, bottom_row)).ok();
+    border(out)?;
+    out.queue(Print("└")).ok();
+    out.queue(Print(&"─".repeat(box_w.saturating_sub(2)))).ok();
+    out.queue(Print("┘")).ok();
+    reset(out);
+
+    Ok(())
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = restore_terminal();
+        }
+    }
+}
+
+fn restore_terminal() -> Result<()> {
+    let mut out = io::stdout();
+    out.queue(Show).ok();
+    out.queue(LeaveAlternateScreen).ok();
+    out.queue(DisableMouseCapture).ok();
+    out.flush().ok();
+    disable_raw_mode().context("disable raw mode")?;
+    Ok(())
+}
+
+fn paint_line(out: &mut impl Write, line: &Line, cols: usize, no_color: bool) -> Result<()> {
+    let mut written = 0usize;
+    for span in &line.spans {
+        if written >= cols {
+            break;
+        }
+        let remaining = cols - written;
+        let s = take_chars(&span.text, remaining);
+        if !no_color {
+            out.queue(SetForegroundColor(style_to_color(span.style)))
+                .ok();
+            if span.bold {
+                out.queue(SetAttribute(Attribute::Bold)).ok();
+            }
+        }
+        out.queue(Print(&s)).ok();
+        if !no_color && span.bold {
+            // Reset bold immediately so it doesn't bleed into the next
+            // span (color is reset per-span via SetForegroundColor).
+            out.queue(SetAttribute(Attribute::NormalIntensity)).ok();
+        }
+        written += s.chars().count();
+    }
+    if !no_color {
+        out.queue(ResetColor).ok();
+        out.queue(SetAttribute(Attribute::Reset)).ok();
+    }
+    Ok(())
+}
+
+fn paint_composer(
+    out: &mut impl Write,
+    composer: &Composer,
+    footer_note: &Option<String>,
+    cols: usize,
+    no_color: bool,
+) -> Result<()> {
+    // Footer note (errors, transient messages) is shown on the right
+    // half when present.
+    let prompt = composer.mode.prompt();
+    let prompt_style = match composer.mode {
+        Mode::Ask => Style::Magenta,
+        Mode::Code => Style::Yellow,
+    };
+    let mut line = Line::default();
+    line.push(Span::styled(prompt_style, prompt));
+    line.push(Span::plain(composer.buffer.clone()));
+
+    if let Some(note) = footer_note {
+        // pad to right side
+        let used = line.width();
+        let note_w = note.chars().count() + 3; // " · "
+        if cols > used + note_w + 4 {
+            let pad = cols.saturating_sub(used + note_w);
+            line.push(Span::plain(" ".repeat(pad)));
+            line.push(Span::styled(Style::Red, format!(" · {note}")));
+        }
+    }
+    paint_line(out, &line, cols, no_color)
+}
+
+fn take_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+fn style_to_color(style: Style) -> Color {
+    match style {
+        Style::Default => Color::Reset,
+        Style::Dim => Color::DarkGrey,
+        Style::Red => Color::Red,
+        Style::Yellow => Color::Yellow,
+        Style::Green => Color::Green,
+        Style::Cyan => Color::Cyan,
+        Style::Magenta => Color::Magenta,
+    }
+}
+
+/// Compose the transcript: rendered journal entries + live placeholders
+/// (streaming agent text, running cells with live stdout/stderr).
+///
+/// Each entry becomes a "block". Multi-line blocks get a dim `│ ` gutter
+/// on their continuation lines so the block reads as a unit; one-liners
+/// stay bare. Blocks are separated by one blank line. Every logical line
+/// is soft-wrapped at `cols` (the gutter is applied before wrapping so
+/// wrapped continuation lines keep the bar).
+fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
+    use crate::fs::journal::EntryKind;
+    let mut blocks: Vec<Vec<Line>> = Vec::new();
+
+    // Cells that have a terminal entry (exec/aborted). Their
+    // `CellStarted` header is superseded by the final card and must not
+    // render on its own.
+    let finalized: std::collections::HashSet<&str> = app
+        .entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::CellExec { cell_id, .. } | EntryKind::CellAborted { cell_id, .. } => {
+                Some(cell_id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
+    for entry in &app.entries {
+        if let EntryKind::CellStarted { cell_id, .. } = &entry.kind {
+            // Suppress the started-header when:
+            //  - the cell is currently streaming (re-rendered live below), or
+            //  - the cell has already finished (the exec/aborted card supersedes it).
+            if app.running_cells.iter().any(|c| c == cell_id)
+                || finalized.contains(cell_id.as_str())
+            {
+                continue;
+            }
+        }
+        blocks.push(render::format_entry(entry, &app.expanded));
+    }
+
+    // Live cell card(s).
+    for cell_id in &app.running_cells {
+        let code = app
+            .entries
+            .iter()
+            .find_map(|e| match &e.kind {
+                crate::fs::journal::EntryKind::CellStarted {
+                    cell_id: cid, code, ..
+                } if cid == cell_id => Some(code.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let stdout = app.cell_stdout.get(cell_id).cloned().unwrap_or_default();
+        let stderr = app.cell_stderr.get(cell_id).cloned().unwrap_or_default();
+        blocks.push(render::streaming_cell_lines(
+            cell_id, &code, &stdout, &stderr,
+        ));
+    }
+
+    // Streaming agent placeholder (replaced on `agent_text` arrival).
+    if let Some(text) = &app.streaming_agent {
+        blocks.push(vec![render::streaming_line(text)]);
+    }
+
+    assemble_blocks(blocks, cols)
+}
+
+/// Apply gutters + blank-line separators + wrapping to a list of blocks.
+fn assemble_blocks(blocks: Vec<Vec<Line>>, cols: usize) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let last = blocks.len().saturating_sub(1);
+    for (i, block) in blocks.into_iter().enumerate() {
+        for line in gutter(block) {
+            out.extend(wrap(line, cols));
+        }
+        // Blank line between blocks, but not after the final one (so the
+        // transcript tail hugs the input separator).
+        if i != last {
+            out.push(Line::default());
+        }
+    }
+    out
+}
+
+/// Add a dim `│ ` gutter to the continuation lines of a multi-line
+/// block. The first line (the header / title) stays bare. One-liners
+/// pass through unchanged.
+fn gutter(block: Vec<Line>) -> Vec<Line> {
+    if block.len() <= 1 {
+        return block;
+    }
+    let mut out = Vec::with_capacity(block.len());
+    for (i, mut line) in block.into_iter().enumerate() {
+        if i == 0 {
+            out.push(line);
+        } else {
+            let mut spans = Vec::with_capacity(line.spans.len() + 1);
+            spans.push(Span::styled(Style::Dim, "│ ".to_string()));
+            spans.append(&mut line.spans);
+            out.push(Line { spans });
+        }
+    }
+    out
+}
+
+/// Soft-wrap a single logical line at `cols`. The wrap point is
+/// character-aware but doesn't try to break on word boundaries — for a
+/// status line / code transcript this is fine and matches what most
+/// terminal apps do.
+fn wrap(line: Line, cols: usize) -> Vec<Line> {
+    let width = line.width();
+    if width <= cols {
+        return vec![line];
+    }
+    let mut out: Vec<Line> = Vec::new();
+    let mut cur = Line::default();
+    let mut cur_w = 0usize;
+    for span in line.spans {
+        let style = span.style;
+        let bold = span.bold;
+        let mut chars = span.text.chars().peekable();
+        while chars.peek().is_some() {
+            let room = cols - cur_w;
+            let chunk: String = chars.by_ref().take(room).collect();
+            cur_w += chunk.chars().count();
+            if !chunk.is_empty() {
+                cur.spans.push(Span {
+                    style,
+                    bold,
+                    text: chunk,
+                });
+            }
+            if cur_w >= cols {
+                out.push(std::mem::take(&mut cur));
+                cur_w = 0;
+            }
+        }
+    }
+    if !cur.spans.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(s: &str) -> Line {
+        Line::from_plain(s)
+    }
+
+    #[test]
+    fn wrap_short_line_passes_through() {
+        assert_eq!(wrap(line("hi"), 80).len(), 1);
+    }
+
+    #[test]
+    fn wrap_long_line_splits() {
+        let l = line(&"x".repeat(120));
+        let wrapped = wrap(l, 40);
+        assert_eq!(wrapped.len(), 3);
+        for w in &wrapped {
+            assert!(w.width() <= 40);
+        }
+    }
+
+    #[test]
+    fn wrap_never_exceeds_width() {
+        for w in 1..=64 {
+            let l = line(&"abcdefghij".repeat(20));
+            for piece in wrap(l, w) {
+                assert!(piece.width() <= w, "width {} > {w}", piece.width());
+            }
+        }
+    }
+
+    #[test]
+    fn gutter_skips_one_liners() {
+        let block = vec![line("just one")];
+        let out = gutter(block);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].plain_text(), "just one");
+    }
+
+    #[test]
+    fn gutter_bars_continuation_lines() {
+        let block = vec![line("header"), line("body1"), line("body2")];
+        let out = gutter(block);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].plain_text(), "header"); // header bare
+        assert!(out[1].plain_text().starts_with("│ "));
+        assert!(out[2].plain_text().starts_with("│ "));
+    }
+
+    #[test]
+    fn assemble_inserts_blank_line_between_blocks_not_after_last() {
+        let blocks = vec![vec![line("a")], vec![line("b")]];
+        let out = assemble_blocks(blocks, 80);
+        // a, <blank>, b  — no trailing blank
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].plain_text(), "a");
+        assert_eq!(out[1].plain_text(), "");
+        assert_eq!(out[2].plain_text(), "b");
+    }
+
+    #[test]
+    fn finished_cell_does_not_duplicate_started_header() {
+        use crate::fs::journal::{CellEnvelope, CellStatus, Entry, EntryKind};
+        use crate::transport::proto::Event;
+        use crate::tui::state::{apply_event, App};
+
+        let mut app = App::default();
+        // Cell starts…
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(
+                    Entry::new(EntryKind::CellStarted {
+                        cell_id: "c1".into(),
+                        language: "python".into(),
+                        code: "import pandas as pd".into(),
+                    })
+                    .unwrap(),
+                ),
+            },
+        );
+        // …then finishes.
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(
+                    Entry::new(EntryKind::CellExec {
+                        cell_id: "c1".into(),
+                        language: "python".into(),
+                        code: "import pandas as pd".into(),
+                        envelope: Box::new(CellEnvelope {
+                            status: CellStatus::Ok,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                            duration_ms: Some(881),
+                            result: None,
+                            introspection: None,
+                            displays: Vec::new(),
+                        }),
+                    })
+                    .unwrap(),
+                ),
+            },
+        );
+
+        let lines = build_transcript(&app, 120);
+        let joined: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Exactly one cell header, and it's the finished (ok) one.
+        let headers = joined.matches("[cell ").count();
+        assert_eq!(headers, 1, "transcript:\n{joined}");
+        assert!(joined.contains("ok"), "transcript:\n{joined}");
+        assert!(!joined.contains("· running]"), "transcript:\n{joined}");
+    }
+}

@@ -22,6 +22,8 @@ impl Op {
             Op::AgentRun { .. } => "agent_run",
             Op::AgentCancel => "agent_cancel",
             Op::ApprovePermission { .. } => "approve_permission",
+            Op::ApprovePlan { .. } => "approve_plan",
+            Op::EditPlan { .. } => "edit_plan",
             Op::SetAutonomy { .. } => "set_autonomy",
         }
     }
@@ -79,8 +81,34 @@ pub enum Op {
         request_id: String,
         decision: PermissionDecisionKind,
     },
+    /// Resolve a pending *plan* approval (`plan.create` / `plan.finish`).
+    /// Distinct from `ApprovePermission` because plan approvals are a
+    /// per-plan Approve / Deny decision, not the once/session/always
+    /// matrix (see `design/16-planning.md`). First response wins.
+    ApprovePlan {
+        request_id: String,
+        action: PlanApprovalAction,
+    },
+    /// Replace `plan.md` with user-edited markdown while a plan approval is
+    /// pending. **Non-terminal**: the plan is rewritten and re-broadcast,
+    /// but the approval stays open so the user re-reviews and then
+    /// Approves / Denies via `ApprovePlan`.
+    EditPlan { request_id: String, content: String },
     /// Change the session autonomy level (`"L2"` or `"L3"`).
     SetAutonomy { level: String },
+}
+
+/// A user's terminal response to a pending plan approval.
+///
+/// Serializes as a bare string (`"approve"` / `"deny"`) so the `action`
+/// field of `Op::ApprovePlan` is flat on the wire, matching the clients.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApprovalAction {
+    /// Accept the plan as drafted (or as last edited).
+    Approve,
+    /// Reject the plan.
+    Deny,
 }
 
 fn default_language() -> String {
@@ -221,6 +249,15 @@ pub enum Event {
         scope: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<String>,
+        /// True for plan approvals (`plan.create` / `plan.finish`). Clients
+        /// render the plan modal with Approve / Deny / Edit and reply with
+        /// `Op::ApprovePlan` instead of the generic permission card.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        plan: bool,
+        /// Raw `plan.md` markdown to seed the editor, present only when
+        /// `plan` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_markdown: Option<String>,
     },
     /// A pending permission was resolved (by any client). UIs use this to
     /// drop their pending card.
@@ -294,12 +331,89 @@ mod tests {
             },
             Op::Ping,
             Op::Status,
+            Op::ApprovePlan {
+                request_id: "r1".into(),
+                action: PlanApprovalAction::Approve,
+            },
+            Op::ApprovePlan {
+                request_id: "r2".into(),
+                action: PlanApprovalAction::Deny,
+            },
+            Op::EditPlan {
+                request_id: "r3".into(),
+                content: "# Plan\n".into(),
+            },
         ];
         for op in cases {
             let s = serde_json::to_string(&op).unwrap();
             let parsed: Op = serde_json::from_str(&s).unwrap();
             assert_eq!(parsed, op);
         }
+    }
+
+    #[test]
+    fn approve_plan_accepts_flat_action_string() {
+        // The wire shape clients send: `action` is a bare string, not a
+        // nested object. Guards against re-introducing an internal tag.
+        let json = r#"{"op":"approve_plan","request_id":"r1","action":"approve"}"#;
+        let op: Op = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            op,
+            Op::ApprovePlan {
+                request_id: "r1".into(),
+                action: PlanApprovalAction::Approve,
+            }
+        );
+
+        let denied = r#"{"op":"approve_plan","request_id":"r2","action":"deny"}"#;
+        let op: Op = serde_json::from_str(denied).unwrap();
+        assert_eq!(
+            op,
+            Op::ApprovePlan {
+                request_id: "r2".into(),
+                action: PlanApprovalAction::Deny,
+            }
+        );
+
+        // And serialization stays flat.
+        let s = serde_json::to_string(&Op::ApprovePlan {
+            request_id: "r1".into(),
+            action: PlanApprovalAction::Approve,
+        })
+        .unwrap();
+        assert!(s.contains("\"action\":\"approve\""), "got {s}");
+    }
+
+    #[test]
+    fn permission_pending_plan_fields_roundtrip() {
+        let ev = Event::PermissionPending {
+            request_id: "r1".into(),
+            tool: "plan.create".into(),
+            scope: "goal".into(),
+            rationale: None,
+            plan: true,
+            plan_markdown: Some("# Plan\n".into()),
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains("\"plan\":true"), "got {s}");
+        let parsed: Event = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed, ev);
+    }
+
+    #[test]
+    fn permission_pending_omits_plan_fields_for_tools() {
+        // Non-plan approvals skip the plan-only fields entirely.
+        let ev = Event::PermissionPending {
+            request_id: "r1".into(),
+            tool: "file_delete".into(),
+            scope: "x.py".into(),
+            rationale: None,
+            plan: false,
+            plan_markdown: None,
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(!s.contains("plan_markdown"), "got {s}");
+        assert!(!s.contains("\"plan\""), "got {s}");
     }
 
     #[test]
