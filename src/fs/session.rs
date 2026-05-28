@@ -112,6 +112,33 @@ impl WorkspacePaths {
     pub fn backlog_file(&self) -> PathBuf {
         self.root.join("backlog.md")
     }
+
+    /// Enumerate existing sessions under `.skope/sessions/`, newest first.
+    /// Only directories whose names parse as a [`SessionId`] are returned;
+    /// stray files and malformed names are skipped. Yields an empty vec
+    /// when the sessions directory does not exist yet. Foundation for
+    /// session restart/history (`design/14-state-and-checkpoints.md`).
+    pub fn list_sessions(&self) -> Result<Vec<SessionId>> {
+        let dir = self.sessions_dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.context("read session dir entry")?;
+            if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            if let Some(id) = entry.file_name().to_str().and_then(SessionId::parse) {
+                ids.push(id);
+            }
+        }
+        // Ids are time-prefixed, so a lexical sort is chronological.
+        ids.sort_by(|a, b| b.as_str().cmp(a.as_str()));
+        Ok(ids)
+    }
 }
 
 fn generate_slug() -> String {
@@ -165,6 +192,40 @@ mod tests {
         // backlog.md remains at the workspace root — it ships in git
         // diffs alongside source.
         assert_eq!(ws.backlog_file(), PathBuf::from("/tmp/ws/backlog.md"));
+    }
+
+    #[test]
+    fn list_sessions_missing_dir_is_empty() {
+        let ws = WorkspacePaths::new("/tmp/skope-nonexistent-ws-xyz");
+        assert!(ws.list_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_sessions_returns_parsed_ids_newest_first() {
+        let base = std::env::temp_dir().join(format!("skope-list-{}", std::process::id()));
+        let ws = WorkspacePaths::new(&base);
+        let sessions = ws.sessions_dir();
+        std::fs::create_dir_all(&sessions).unwrap();
+        // Two valid sessions plus noise that must be ignored.
+        std::fs::create_dir_all(sessions.join("2026-05-24-100000-bright-fox")).unwrap();
+        std::fs::create_dir_all(sessions.join("2026-05-25-090000-calm-river")).unwrap();
+        std::fs::create_dir_all(sessions.join("not-a-session")).unwrap();
+        std::fs::write(sessions.join("2026-05-26-120000-stray-file"), b"x").unwrap();
+
+        let ids: Vec<String> = ws
+            .list_sessions()
+            .unwrap()
+            .iter()
+            .map(|i| i.as_str().to_string())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "2026-05-25-090000-calm-river".to_string(),
+                "2026-05-24-100000-bright-fox".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
