@@ -102,15 +102,40 @@ pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
                     None => Action::None,
                 };
             }
-            PageUp | Up => {
+            Up => {
                 if let Some(o) = app.plan_overlay.as_mut() {
-                    o.scroll = o.scroll.saturating_add(3);
+                    o.scroll = o.scroll.saturating_sub(1);
                 }
                 return Action::Repaint;
             }
-            PageDown | Down => {
+            Down => {
                 if let Some(o) = app.plan_overlay.as_mut() {
-                    o.scroll = o.scroll.saturating_sub(3);
+                    o.scroll = o.scroll.saturating_add(1);
+                }
+                return Action::Repaint;
+            }
+            PageUp => {
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = o.scroll.saturating_sub(10);
+                }
+                return Action::Repaint;
+            }
+            PageDown => {
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = o.scroll.saturating_add(10);
+                }
+                return Action::Repaint;
+            }
+            Home => {
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = 0;
+                }
+                return Action::Repaint;
+            }
+            End => {
+                // Render clamps to max_scroll, so MAX safely jumps to the bottom.
+                if let Some(o) = app.plan_overlay.as_mut() {
+                    o.scroll = usize::MAX;
                 }
                 return Action::Repaint;
             }
@@ -531,10 +556,16 @@ mod tests {
             }),
             ..Default::default()
         };
-        dispatch(&mut app, k(KeyCode::PageDown));
-        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 0); // clamped at 0
         dispatch(&mut app, k(KeyCode::PageUp));
-        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 3);
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 0); // clamped at 0
+        dispatch(&mut app, k(KeyCode::PageDown));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 10);
+        dispatch(&mut app, k(KeyCode::Up));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 9);
+        dispatch(&mut app, k(KeyCode::Down));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 10);
+        dispatch(&mut app, k(KeyCode::Home));
+        assert_eq!(app.plan_overlay.as_ref().unwrap().scroll, 0);
     }
 
     #[test]

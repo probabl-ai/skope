@@ -165,9 +165,12 @@ fn paint_plan_overlay(
     rows: usize,
     no_color: bool,
 ) -> Result<()> {
-    // Window geometry: centered, capped to terminal size.
-    let box_w = cols.saturating_sub(6).clamp(20, 76);
-    let box_h = rows.saturating_sub(4).clamp(8, 28);
+    // Window geometry: centered, fills the available terminal space
+    // (minus a small margin so the borders don't collide with the
+    // status header / input row). Only a floor — no upper cap, so the
+    // window grows with the terminal.
+    let box_w = cols.saturating_sub(6).max(20);
+    let box_h = rows.saturating_sub(4).max(8);
     let x0 = (cols.saturating_sub(box_w)) / 2;
     let y0 = (rows.saturating_sub(box_h)) / 2;
     let inner_w = box_w.saturating_sub(4); // 2 border + 2 padding
@@ -180,9 +183,9 @@ fn paint_plan_overlay(
         "Plan"
     };
     let legend = if is_approval {
-        "[a]pprove  [d]eny  [e]dit  ·  PgUp/PgDn scroll"
+        "[a]pprove  [d]eny  [e]dit  ·  ↑/↓ scroll  PgUp/PgDn page  Home/End"
     } else {
-        "PgUp/PgDn scroll  ·  Esc close"
+        "↑/↓ scroll  ·  PgUp/PgDn page  ·  Home/End  ·  Esc close"
     };
 
     // Build + wrap the body lines, then apply scroll.
