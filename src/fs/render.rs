@@ -13,7 +13,7 @@ use crate::files::grep::GrepResult;
 use crate::files::read::ReadResult;
 use crate::fs::notebook::{
     ApprovalDecision, CellEnvelope, CellStatus, Display, Entry, EntryKind, PermissionDecisionKind,
-    PlanStep, ResultValue,
+    PlanStep, ResultValue, ScriptEnvelopeRecord, ScriptStatus,
 };
 
 /// Lines from the start of an output stream kept verbatim when rendering
@@ -125,6 +125,38 @@ fn write_entry(out: &mut String, entry: &Entry) {
             out.push_str(&escape_text(reason));
             out.push_str("</reason>\n");
             out.push_str("</cell>\n");
+        }
+        EntryKind::ScriptStarted {
+            script_id,
+            path,
+            args,
+        } => {
+            let _ = writeln!(
+                out,
+                "<script id=\"{}\" path=\"{}\" args=\"{}\" status=\"started\"/>",
+                escape_attr(script_id),
+                escape_attr(path),
+                escape_attr(&args.join(" "))
+            );
+        }
+        EntryKind::ScriptExec {
+            script_id,
+            path,
+            args,
+            envelope,
+        } => {
+            write_script_exec(out, script_id, path, args, envelope);
+        }
+        EntryKind::ScriptAborted { script_id, reason } => {
+            let _ = writeln!(
+                out,
+                "<script id=\"{}\" status=\"aborted\">",
+                escape_attr(script_id)
+            );
+            out.push_str("  <reason>");
+            out.push_str(&escape_text(reason));
+            out.push_str("</reason>\n");
+            out.push_str("</script>\n");
         }
         EntryKind::FileAuthored {
             path,
@@ -738,6 +770,51 @@ fn write_cell_exec(
     out.push_str("</cell>\n");
 }
 
+fn write_script_exec(
+    out: &mut String,
+    script_id: &str,
+    path: &str,
+    args: &[String],
+    envelope: &ScriptEnvelopeRecord,
+) {
+    let mut header = format!(
+        "<script_exec id=\"{}\" path=\"{}\" status=\"{}\" duration_ms=\"{}\"",
+        escape_attr(script_id),
+        escape_attr(path),
+        script_status_label(envelope.status),
+        envelope.duration_ms,
+    );
+    if !args.is_empty() {
+        let _ = write!(header, " args=\"{}\"", escape_attr(&args.join(" ")));
+    }
+    if let Some(code) = envelope.exit_code {
+        let _ = write!(header, " exit_code=\"{code}\"");
+    }
+    header.push_str(">\n");
+    out.push_str(&header);
+
+    if !envelope.stdout.is_empty() {
+        out.push_str("  <stdout>");
+        out.push_str(&escape_text(&render_stream_for_context(&envelope.stdout)));
+        out.push_str("</stdout>\n");
+    }
+    if !envelope.stderr.is_empty() {
+        out.push_str("  <stderr>");
+        out.push_str(&escape_text(&render_stream_for_context(&envelope.stderr)));
+        out.push_str("</stderr>\n");
+    }
+    out.push_str("</script_exec>\n");
+}
+
+fn script_status_label(s: ScriptStatus) -> &'static str {
+    match s {
+        ScriptStatus::Ok => "ok",
+        ScriptStatus::Error => "error",
+        ScriptStatus::TimedOut => "timed_out",
+        ScriptStatus::Aborted => "aborted",
+    }
+}
+
 /// Render a display as a compact placeholder for the agent's context. The
 /// LLM doesn't benefit from base64 bytes; show only metadata so it knows
 /// "an image was shown to the user".
@@ -1005,6 +1082,95 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains(&format!("<stdout>{s}</stdout>")));
         assert!(!xml.contains("elided"));
+    }
+
+    #[test]
+    fn script_exec_renders_short_stdout_verbatim() {
+        let e = entry(EntryKind::ScriptExec {
+            script_id: "s1".into(),
+            path: "experiments/x.py".into(),
+            args: vec!["--n".into(), "10".into()],
+            envelope: Box::new(ScriptEnvelopeRecord {
+                status: ScriptStatus::Ok,
+                exit_code: Some(0),
+                stdout: "hello\n".into(),
+                stderr: String::new(),
+                duration_ms: 42,
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<script_exec"), "{xml}");
+        assert!(xml.contains("path=\"experiments/x.py\""), "{xml}");
+        assert!(xml.contains("status=\"ok\""), "{xml}");
+        assert!(xml.contains("duration_ms=\"42\""), "{xml}");
+        assert!(xml.contains("exit_code=\"0\""), "{xml}");
+        assert!(xml.contains("args=\"--n 10\""), "{xml}");
+        assert!(xml.contains("<stdout>hello\n</stdout>"), "{xml}");
+        assert!(!xml.contains("elided"), "{xml}");
+    }
+
+    #[test]
+    fn script_exec_renders_long_stdout_with_elision() {
+        let mut s = String::new();
+        for i in 0..1000 {
+            s.push_str(&format!("step {i}\n"));
+        }
+        let e = entry(EntryKind::ScriptExec {
+            script_id: "s1".into(),
+            path: "experiments/x.py".into(),
+            args: Vec::new(),
+            envelope: Box::new(ScriptEnvelopeRecord {
+                status: ScriptStatus::Ok,
+                exit_code: Some(0),
+                stdout: s,
+                stderr: String::new(),
+                duration_ms: 1,
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("lines / "), "expected elision marker: {xml}");
+        assert!(xml.contains("step 0\n"), "missing head: {xml}");
+        assert!(xml.contains("step 999\n"), "missing tail: {xml}");
+        assert!(!xml.contains("step 500\n"), "found elided line");
+    }
+
+    #[test]
+    fn script_exec_includes_exit_code_for_errors() {
+        let e = entry(EntryKind::ScriptExec {
+            script_id: "s1".into(),
+            path: "experiments/x.py".into(),
+            args: Vec::new(),
+            envelope: Box::new(ScriptEnvelopeRecord {
+                status: ScriptStatus::Error,
+                exit_code: Some(3),
+                stdout: String::new(),
+                stderr: "Traceback…\n".into(),
+                duration_ms: 5,
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("status=\"error\""), "{xml}");
+        assert!(xml.contains("exit_code=\"3\""), "{xml}");
+        assert!(xml.contains("<stderr>Traceback…\n</stderr>"), "{xml}");
+    }
+
+    #[test]
+    fn script_exec_timed_out_has_no_exit_code() {
+        let e = entry(EntryKind::ScriptExec {
+            script_id: "s1".into(),
+            path: "experiments/x.py".into(),
+            args: Vec::new(),
+            envelope: Box::new(ScriptEnvelopeRecord {
+                status: ScriptStatus::TimedOut,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                duration_ms: 1000,
+            }),
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("status=\"timed_out\""), "{xml}");
+        assert!(!xml.contains("exit_code="), "{xml}");
     }
 
     #[test]

@@ -18,8 +18,9 @@ use ulid::Ulid;
 use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
+use crate::files::paths::canonicalize_within;
 use crate::files::{create, delete, edit, glob, grep, movefile, read};
-use crate::fs::notebook::{CellStatus, Entry, EntryKind};
+use crate::fs::notebook::{CellStatus, Entry, EntryKind, ScriptStatus};
 use crate::fs::render::{render_entry, render_glob, render_grep, render_read};
 use crate::permissions::PermissionRequest;
 
@@ -39,6 +40,28 @@ struct CellRunInput {
     /// approval prompts and in the activity log.
     #[serde(default)]
     rationale: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct ScriptRunInput {
+    /// Workspace-relative path to a `.py` file. Must exist; must NOT
+    /// escape the workspace via `..` or absolute paths.
+    path: String,
+    /// Optional positional arguments to pass to the script (after
+    /// `python <path>`).
+    #[serde(default)]
+    args: Vec<String>,
+    /// Wall-clock timeout in seconds. Defaults to 600 (10 minutes);
+    /// clamped to `[1, 7200]`. The daemon SIGINTs the child's process
+    /// group when the deadline fires, then SIGTERM, then SIGKILL.
+    #[serde(default)]
+    timeout_s: Option<u32>,
+    /// Short one-line reason for running this script.
+    rationale: String,
+    /// If true, force a user-approval prompt even when autonomy would
+    /// auto-allow. Use for unfamiliar scripts or long-running jobs.
+    #[serde(default)]
+    require_approval: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -136,6 +159,11 @@ pub fn registry() -> Vec<ToolSpec> {
             input_schema: schema::<CellRunInput>(),
         },
         ToolSpec {
+            name: "script_run".into(),
+            description: "Run a standalone Python script (`python <path> [args…]`) as a fresh subprocess in the workspace venv. Use this for any `.py` file on disk — training runs, batch jobs, anything you'd type in a terminal. The script gets its own clean process (no kernel namespace pollution), streams output live, and the daemon caps + truncates large stdout/stderr automatically. Prefer this over `cell_run` + `subprocess.run`. Use `cell_run` only for Python you are typing in this turn that should share state with the kernel. Required: `path` (workspace-relative `.py`), `rationale`. Optional: `args`, `timeout_s` (default 600, max 7200).".into(),
+            input_schema: schema::<ScriptRunInput>(),
+        },
+        ToolSpec {
             name: "read".into(),
             description: "Read a file from the workspace. Returns up to 64 KB by default; pass `range` to fetch a slice. ALWAYS use this before editing a file: file_edit refuses to modify files you have not read in this session (or that have changed since you read them).\n\nDo NOT use this to access `backlog.md` — call the `backlog` tool with `op=\"read\"` instead, which returns structured items with ids. The plain file is the durable record for the user; the tool is your interface.".into(),
             input_schema: schema::<ReadInput>(),
@@ -222,6 +250,12 @@ pub enum ToolError {
     #[error("another cell is already running in this session")]
     KernelBusy,
 
+    #[error("script path is not a .py file: {path}")]
+    NotPython { path: String },
+
+    #[error("script subprocess supervisor exited before producing a result")]
+    ScriptGone,
+
     #[error("path not in writable allow-list: {path}")]
     PathNotAllowed { path: String },
 
@@ -282,6 +316,8 @@ impl ToolError {
             ToolError::PermissionDenied { .. } => "permission-denied",
             ToolError::KernelGone => "kernel-gone",
             ToolError::KernelBusy => "kernel-busy",
+            ToolError::NotPython { .. } => "not-python",
+            ToolError::ScriptGone => "script-gone",
             ToolError::PathNotAllowed { .. } => "path-not-allowed",
             ToolError::PathBlocked { .. } => "path-blocked",
             ToolError::NotFound { .. } => "not-found",
@@ -323,6 +359,7 @@ fn classify_file_err(stage: &'static str, err: anyhow::Error) -> ToolError {
         || m.contains("not inside the writable allow-list")
         || m.contains("outside the workspace")
         || m.contains("escapes the workspace")
+        || m.contains("escapes workspace root")
         || m.contains("not allowed")
     {
         return ToolError::PathNotAllowed {
@@ -444,6 +481,7 @@ pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result
         "plan" => crate::agent::plan_tool::dispatch(state, input).await?,
         "backlog" => crate::agent::backlog_tool::dispatch(state, input).await?,
         "cell_run" => run_cell_tool(state, input).await?,
+        "script_run" => run_script_tool(state, input).await?,
         "read" => run_read_tool(state, input).await?,
         "glob" => run_glob_tool(state, input).await?,
         "grep" => run_grep_tool(state, input).await?,
@@ -587,6 +625,122 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
             doom,
         )),
     }
+}
+
+// --- script_run ---------------------------------------------------------
+
+const SCRIPT_DEFAULT_TIMEOUT_S: u32 = 600;
+const SCRIPT_MAX_TIMEOUT_S: u32 = 7200;
+
+async fn run_script_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcome> {
+    let parsed = match parse::<ScriptRunInput>(input, "script_run") {
+        Ok(p) => p,
+        Err(e) => return Ok(ToolOutcome::err(e, "script_run::?".into())),
+    };
+    let doom = doom_key_script(&parsed.path, &parsed.args);
+
+    // Reject non-`.py` early so the agent gets a clear refusal even if
+    // path resolution would also fail.
+    if !parsed.path.ends_with(".py") {
+        return Ok(ToolOutcome::err(
+            ToolError::NotPython {
+                path: parsed.path.clone(),
+            },
+            doom,
+        ));
+    }
+    // Canonicalise inside the workspace and require the file to exist.
+    let root = state.workspace().root().to_path_buf();
+    let path_abs = match canonicalize_within(&root, std::path::Path::new(&parsed.path)) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(ToolOutcome::err(classify_file_err("script_run", e), doom));
+        }
+    };
+    if !path_abs.is_file() {
+        return Ok(ToolOutcome::err(
+            ToolError::NotFound {
+                path: parsed.path.clone(),
+            },
+            doom,
+        ));
+    }
+    let path_relative = crate::files::paths::relative_display(&root, &path_abs);
+
+    let timeout_s = parsed
+        .timeout_s
+        .unwrap_or(SCRIPT_DEFAULT_TIMEOUT_S)
+        .clamp(1, SCRIPT_MAX_TIMEOUT_S);
+    let timeout = std::time::Duration::from_secs(timeout_s as u64);
+
+    let req = PermissionRequest {
+        tool: "script_run".into(),
+        scope: path_relative.clone(),
+        rationale: Some(parsed.rationale.clone()),
+        require_approval: parsed.require_approval,
+    };
+
+    let state_for_action = state.clone();
+    let doom_for_action = doom.clone();
+    let args = parsed.args.clone();
+    let path_rel = path_relative.clone();
+    let action = move || async move {
+        if !state_for_action.try_acquire_cell() {
+            return Ok(ToolOutcome::err(ToolError::KernelBusy, doom_for_action));
+        }
+        let result = state_for_action
+            .script_run(path_abs, path_rel.clone(), args.clone(), timeout)
+            .await;
+        state_for_action.release_cell();
+
+        let (envelope, entry_id) = match result {
+            Ok(Some(r)) => (r.envelope, r.entry_id),
+            Ok(None) => return Ok(ToolOutcome::err(ToolError::ScriptGone, doom_for_action)),
+            Err(e) => {
+                return Ok(ToolOutcome::err(
+                    ToolError::ExecutionFailed {
+                        stage: "script_run",
+                        message: format!("{e:#}"),
+                    },
+                    doom_for_action,
+                ))
+            }
+        };
+        let is_error = !matches!(envelope.status, ScriptStatus::Ok);
+        // Build a render-only Entry mirroring the on-disk one so the
+        // model sees the same XML the notebook log carries.
+        let render_only = Entry {
+            id: entry_id.clone(),
+            ts: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| "?".into()),
+            kind: EntryKind::ScriptExec {
+                script_id: entry_id.clone(),
+                path: path_rel,
+                args: args.clone(),
+                envelope: Box::new(envelope),
+            },
+        };
+        let xml = render_entry(&render_only);
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
+            content: xml,
+            is_error,
+            doom_key: doom_for_action,
+            entry_id: Some(entry_id),
+        })
+    };
+
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
+            ToolError::PermissionDenied { reason },
+            doom,
+        )),
+    }
+}
+
+fn doom_key_script(path: &str, args: &[String]) -> String {
+    format!("script_run::{}::{}", path, args.join(" "))
 }
 
 // --- read ---------------------------------------------------------------
@@ -1297,6 +1451,146 @@ mod tests {
         let outcome = dispatch(&s, "glob", serde_json::json!({})).await.unwrap();
         assert!(outcome.is_error);
         assert!(outcome.entry_id.is_some());
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_run_happy_path_returns_ok_and_appends_script_exec() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let root = s.workspace().root().to_path_buf();
+        std::fs::create_dir_all(root.join("experiments")).unwrap();
+        std::fs::write(root.join("experiments/hi.py"), "print('hi from script')\n").unwrap();
+        let outcome = dispatch(
+            &s,
+            "script_run",
+            serde_json::json!({
+                "path": "experiments/hi.py",
+                "rationale": "smoke test",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!outcome.is_error, "got: {}", outcome.content);
+        assert!(outcome.entry_id.is_some());
+        assert!(outcome.content.contains("<script_exec"));
+        assert!(outcome.content.contains("status=\"ok\""));
+        assert!(outcome.content.contains("hi from script"));
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_run_rejects_non_python_files() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let root = s.workspace().root().to_path_buf();
+        std::fs::create_dir_all(root.join("experiments")).unwrap();
+        std::fs::write(root.join("experiments/foo.sh"), "echo hi\n").unwrap();
+        let outcome = dispatch(
+            &s,
+            "script_run",
+            serde_json::json!({
+                "path": "experiments/foo.sh",
+                "rationale": "should refuse",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_error);
+        assert!(outcome.content.contains("type=\"not-python\""));
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_run_rejects_path_escape() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let outcome = dispatch(
+            &s,
+            "script_run",
+            serde_json::json!({
+                "path": "../etc/passwd.py",
+                "rationale": "should refuse",
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.is_error);
+        // Path escapes the workspace → classified as PathNotAllowed.
+        assert!(
+            outcome.content.contains("type=\"path-not-allowed\"")
+                || outcome.content.contains("type=\"not-found\""),
+            "got: {}",
+            outcome.content
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_run_busy_when_cell_in_flight() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let root = s.workspace().root().to_path_buf();
+        std::fs::create_dir_all(root.join("experiments")).unwrap();
+        std::fs::write(root.join("experiments/quick.py"), "print('quick')\n").unwrap();
+        // Manually occupy the exec slot to simulate a concurrent cell.
+        assert!(s.try_acquire_cell());
+        let outcome = dispatch(
+            &s,
+            "script_run",
+            serde_json::json!({
+                "path": "experiments/quick.py",
+                "rationale": "should be busy",
+            }),
+        )
+        .await
+        .unwrap();
+        s.release_cell();
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.contains("type=\"kernel-busy\""),
+            "got: {}",
+            outcome.content
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn script_run_enforces_timeout() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let root = s.workspace().root().to_path_buf();
+        std::fs::create_dir_all(root.join("experiments")).unwrap();
+        std::fs::write(
+            root.join("experiments/sleeper.py"),
+            "import time, sys\n\
+             print('up', flush=True)\n\
+             time.sleep(60)\n",
+        )
+        .unwrap();
+        let outcome = dispatch(
+            &s,
+            "script_run",
+            serde_json::json!({
+                "path": "experiments/sleeper.py",
+                "rationale": "timeout",
+                "timeout_s": 1,
+            }),
+        )
+        .await
+        .unwrap();
+        // The script was killed by the daemon's deadline.
+        assert!(outcome.is_error);
+        assert!(
+            outcome.content.contains("status=\"timed_out\""),
+            "got: {}",
+            outcome.content
+        );
         s.kernel().shutdown().await.ok();
     }
 

@@ -61,6 +61,14 @@ where
                         let ev = Event::CellStderr { cell_id, chunk };
                         if send_event(&mut writer, &ev).await.is_err() { break; }
                     }
+                    Ok(LiveEvent::ScriptStdout { script_id, chunk }) => {
+                        let ev = Event::ScriptStdout { script_id, chunk };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
+                    Ok(LiveEvent::ScriptStderr { script_id, chunk }) => {
+                        let ev = Event::ScriptStderr { script_id, chunk };
+                        if send_event(&mut writer, &ev).await.is_err() { break; }
+                    }
                     Ok(LiveEvent::AgentToken { delta }) => {
                         let ev = Event::AgentToken { delta };
                         if send_event(&mut writer, &ev).await.is_err() { break; }

@@ -224,6 +224,15 @@ pub struct CellRunResult {
     pub entry_id: String,
 }
 
+/// Result of `SessionHandle::script_run`: the finalized script envelope
+/// (capped stdout/stderr, exit code, status) plus the id of the
+/// `script_exec` notebook entry the run produced. Returned `None` only
+/// when the supervisor died before emitting a terminal `Done`.
+pub struct ScriptRunResult {
+    pub envelope: crate::fs::notebook::ScriptEnvelopeRecord,
+    pub entry_id: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
     CellStdout {
@@ -232,6 +241,16 @@ pub enum LiveEvent {
     },
     CellStderr {
         cell_id: String,
+        chunk: String,
+    },
+    /// Coalesced live stdout from a `script_run`. Not persisted; the
+    /// `script_exec` notebook entry is the durable record.
+    ScriptStdout {
+        script_id: String,
+        chunk: String,
+    },
+    ScriptStderr {
+        script_id: String,
         chunk: String,
     },
     AgentToken {
@@ -316,7 +335,13 @@ struct Inner {
     live: broadcast::Sender<LiveEvent>,
     kernel: KernelHandle,
     provider: Option<Arc<dyn Provider>>,
+    /// Single-slot Python execution lock, shared between `cell_run` and
+    /// `script_run`. A running script blocks a cell, and vice versa.
     cell_in_flight: AtomicBool,
+    /// Handle to the currently-running script (if any), so
+    /// `Op::ScriptCancel` and `SessionHandle::cancel_script` can reach
+    /// it. Set inside `script_run` after spawn, cleared on exit.
+    current_script: Mutex<Option<crate::scripts::ScriptHandle>>,
     agent_in_flight: AtomicBool,
     agent_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     started_at: Instant,
@@ -366,6 +391,7 @@ impl SessionHandle {
                 kernel,
                 provider,
                 cell_in_flight: AtomicBool::new(false),
+                current_script: Mutex::new(None),
                 agent_in_flight: AtomicBool::new(false),
                 agent_cancel: Mutex::new(None),
                 started_at: Instant::now(),
@@ -899,6 +925,299 @@ impl SessionHandle {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Find and interrupt the currently-running script, if any.
+    /// Targets the child's process group (SIGINT → SIGTERM → SIGKILL).
+    pub async fn cancel_script(&self) {
+        let handle = { self.inner.current_script.lock().await.clone() };
+        if let Some(h) = handle {
+            if let Err(e) = h.shutdown().await {
+                warn!(error = %e, "script shutdown failed");
+            }
+        }
+    }
+
+    /// Run a standalone Python script end to end. Mirrors `cell_run`:
+    /// 1. Append `script_started`.
+    /// 2. Spawn the subprocess via `ScriptHandle::spawn` (which boots
+    ///    the broadcast).
+    /// 3. Pipe stdout/stderr through `BoundedAccumulator` (32 KiB cap)
+    ///    and `LiveCoalescer` (8 KiB / 25 ms), emitting
+    ///    `LiveEvent::Script{Stdout,Stderr}` events.
+    /// 4. Enforce wall-clock `timeout`; on expiry, escalate
+    ///    `SIGINT → SIGTERM → SIGKILL` and finalize as `TimedOut`.
+    /// 5. Honour `cancel_agent`: same cancellation path; finalize as
+    ///    `Aborted`.
+    /// 6. On the script's `Done` envelope, finalize, append
+    ///    `script_exec`, return.
+    ///
+    /// Returns `None` only when the supervisor died before emitting a
+    /// terminal envelope; in that case a `script_aborted` entry is
+    /// appended.
+    pub async fn script_run(
+        &self,
+        path: std::path::PathBuf,
+        path_relative: String,
+        args: Vec<String>,
+        timeout: Duration,
+    ) -> Result<Option<ScriptRunResult>> {
+        use crate::fs::notebook::{ScriptEnvelopeRecord, ScriptStatus};
+        use crate::scripts::{ScriptHandle, ScriptStatusWire};
+        use tokio::sync::broadcast::error::RecvError;
+
+        // Resolve the interpreter the same way the kernel was started.
+        // We re-discover here rather than caching on the handle because
+        // `find_python` is cheap and lets a `script_run` succeed even if
+        // the user reorders their PATH mid-session.
+        let python = crate::kernel::process::find_python()
+            .map_err(|e| anyhow::anyhow!("find python: {e}"))?;
+        let workspace_root = self.inner.workspace.root().to_path_buf();
+
+        let handle =
+            ScriptHandle::spawn(&python, &workspace_root, path.clone(), args.clone()).await?;
+        let script_id = handle.script_id().to_string();
+
+        self.append(EntryKind::ScriptStarted {
+            script_id: script_id.clone(),
+            path: path_relative.clone(),
+            args: args.clone(),
+        })
+        .await?;
+
+        let mut sub = handle.subscribe();
+        {
+            let mut slot = self.inner.current_script.lock().await;
+            *slot = Some(handle.clone());
+        }
+        // Cancel signal: piggyback on the agent's cancel notify so that
+        // an `agent_cancel` op also stops in-flight scripts (matches the
+        // existing cell semantics).
+        let cancel_notify = self.inner.agent_cancel.lock().await.clone();
+
+        let mut stdout_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let mut stderr_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let mut stdout_live = LiveCoalescer::new();
+        let mut stderr_live = LiveCoalescer::new();
+
+        let start = Instant::now();
+        let timeout_at = start + timeout;
+        let mut timed_out = false;
+        let mut aborted = false;
+
+        let outcome: (ScriptStatusWire, Option<i32>, u64) = loop {
+            let next_deadline = match (stdout_live.deadline(), stderr_live.deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+
+            let recv = sub.recv();
+            tokio::pin!(recv);
+
+            // Convert the optional flush-deadline into a future we can
+            // race against alongside the wall-clock timeout and the
+            // cancel notify.
+            let flush_fut = async {
+                if let Some(d) = next_deadline {
+                    tokio::time::sleep_until(d.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let timeout_fut = tokio::time::sleep_until(timeout_at.into());
+            let cancel_fut = async {
+                if let Some(n) = &cancel_notify {
+                    n.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let event = tokio::select! {
+                biased;
+                res = &mut recv => res,
+                _ = flush_fut => {
+                    self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
+                    continue;
+                }
+                _ = timeout_fut => {
+                    timed_out = true;
+                    if let Err(e) = handle.shutdown().await {
+                        warn!(error = %e, "script shutdown on timeout failed");
+                    }
+                    continue;
+                }
+                _ = cancel_fut => {
+                    aborted = true;
+                    if let Err(e) = handle.shutdown().await {
+                        warn!(error = %e, "script shutdown on cancel failed");
+                    }
+                    continue;
+                }
+            };
+
+            match event {
+                Ok(ev) => {
+                    if let Some(terminal) = self.handle_script_envelope(
+                        ev,
+                        &script_id,
+                        &mut stdout_acc,
+                        &mut stderr_acc,
+                        &mut stdout_live,
+                        &mut stderr_live,
+                    ) {
+                        break terminal;
+                    }
+                }
+                Err(RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "session lagged on script envelopes");
+                    continue;
+                }
+                Err(RecvError::Closed) => {
+                    // Supervisor died before emitting Done. Flush
+                    // pending live chunks and record an abort.
+                    self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
+                    self.append(EntryKind::ScriptAborted {
+                        script_id: script_id.clone(),
+                        reason: "supervisor channel closed".into(),
+                    })
+                    .await?;
+                    let mut slot = self.inner.current_script.lock().await;
+                    *slot = None;
+                    return Ok(None);
+                }
+            }
+        };
+
+        // Drain remaining coalescer buffers post-Done so the UI sees the
+        // last bytes before the finalized script_exec card.
+        self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
+        // And wait for the readers to finish so no late stderr is lost.
+        handle.join().await;
+        // Re-drain in case the join produced more events after Done
+        // (rare but possible; the readers and the wait driver are
+        // independent).
+        while let Ok(ev) = sub.try_recv() {
+            let _ = self.handle_script_envelope(
+                ev,
+                &script_id,
+                &mut stdout_acc,
+                &mut stderr_acc,
+                &mut stdout_live,
+                &mut stderr_live,
+            );
+        }
+        self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
+
+        let (status_wire, exit_code, duration_ms) = outcome;
+        let status = if timed_out {
+            ScriptStatus::TimedOut
+        } else if aborted {
+            ScriptStatus::Aborted
+        } else {
+            match status_wire {
+                ScriptStatusWire::Ok => ScriptStatus::Ok,
+                ScriptStatusWire::Error => ScriptStatus::Error,
+                ScriptStatusWire::TimedOut => ScriptStatus::TimedOut,
+                ScriptStatusWire::Aborted => ScriptStatus::Aborted,
+            }
+        };
+        let stdout = stdout_acc.finalize();
+        let stderr = stderr_acc.finalize();
+        let envelope = ScriptEnvelopeRecord {
+            status,
+            exit_code,
+            stdout,
+            stderr,
+            duration_ms,
+        };
+
+        let entry = self
+            .append(EntryKind::ScriptExec {
+                script_id: script_id.clone(),
+                path: path_relative,
+                args,
+                envelope: Box::new(envelope.clone()),
+            })
+            .await?;
+        {
+            let mut slot = self.inner.current_script.lock().await;
+            *slot = None;
+        }
+        Ok(Some(ScriptRunResult {
+            envelope,
+            entry_id: entry.id,
+        }))
+    }
+
+    /// Helper: dispatch one envelope from the script supervisor.
+    /// Returns `Some((status, exit_code, duration_ms))` when the envelope
+    /// terminates the run (i.e. `Done`); `None` otherwise.
+    fn handle_script_envelope(
+        &self,
+        ev: crate::scripts::ScriptEnvelope,
+        script_id: &str,
+        stdout_acc: &mut BoundedAccumulator,
+        stderr_acc: &mut BoundedAccumulator,
+        stdout_live: &mut LiveCoalescer,
+        stderr_live: &mut LiveCoalescer,
+    ) -> Option<(crate::scripts::ScriptStatusWire, Option<i32>, u64)> {
+        use crate::scripts::ScriptEnvelope;
+        match ev {
+            ScriptEnvelope::Started { .. } => None,
+            ScriptEnvelope::Stdout { data, .. } => {
+                stdout_acc.push(&data);
+                stdout_live.push(&data);
+                if stdout_live.should_flush_by_size() {
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::ScriptStdout {
+                            script_id: script_id.to_string(),
+                            chunk,
+                        });
+                    }
+                }
+                None
+            }
+            ScriptEnvelope::Stderr { data, .. } => {
+                stderr_acc.push(&data);
+                stderr_live.push(&data);
+                if stderr_live.should_flush_by_size() {
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::ScriptStderr {
+                            script_id: script_id.to_string(),
+                            chunk,
+                        });
+                    }
+                }
+                None
+            }
+            ScriptEnvelope::Done {
+                status,
+                exit_code,
+                duration_ms,
+                ..
+            } => Some((status, exit_code, duration_ms)),
+        }
+    }
+
+    fn flush_script_live(
+        &self,
+        script_id: &str,
+        stdout_live: &mut LiveCoalescer,
+        stderr_live: &mut LiveCoalescer,
+    ) {
+        if let Some(chunk) = stdout_live.take() {
+            self.emit_live(LiveEvent::ScriptStdout {
+                script_id: script_id.to_string(),
+                chunk,
+            });
+        }
+        if let Some(chunk) = stderr_live.take() {
+            self.emit_live(LiveEvent::ScriptStderr {
+                script_id: script_id.to_string(),
+                chunk,
+            });
         }
     }
 }

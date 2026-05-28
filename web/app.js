@@ -1787,6 +1787,15 @@ const handleEvent = (ev) => {
     case "cell_stderr":
       appendLiveCell(ev.cell_id, "stderr", ev.chunk);
       break;
+    case "script_stdout":
+      // For v0 the notebook view only renders the finalized
+      // `script_exec` entry; we ignore the live stream rather than
+      // build a parallel live card. This keeps the UI patch minimal
+      // and behaviourally identical to today's cell handling for
+      // users who don't subscribe to the live socket.
+      break;
+    case "script_stderr":
+      break;
     case "agent_token":
       appendAgentToken(ev.delta);
       break;

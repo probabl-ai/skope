@@ -51,6 +51,9 @@ impl EntryKind {
             EntryKind::CellStarted { .. } => "cell_started",
             EntryKind::CellExec { .. } => "cell_exec",
             EntryKind::CellAborted { .. } => "cell_aborted",
+            EntryKind::ScriptStarted { .. } => "script_started",
+            EntryKind::ScriptExec { .. } => "script_exec",
+            EntryKind::ScriptAborted { .. } => "script_aborted",
             EntryKind::FileAuthored { .. } => "file_authored",
             EntryKind::SkillLoaded { .. } => "skill_loaded",
             EntryKind::Approval { .. } => "approval",
@@ -127,6 +130,32 @@ pub enum EntryKind {
     },
     CellAborted {
         cell_id: String,
+        reason: String,
+    },
+    /// A `script_run` tool call was accepted and the subprocess was
+    /// spawned. Mirror of `CellStarted` for the script execution
+    /// surface; see `design/23-script-runner.md`.
+    ScriptStarted {
+        script_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+    /// Finalized record of a `script_run`: full (capped) stdout/stderr,
+    /// exit code, and status. The blobs go through the same
+    /// `BoundedAccumulator` (32 KiB head+tail) as cells.
+    ScriptExec {
+        script_id: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        envelope: Box<ScriptEnvelopeRecord>,
+    },
+    /// The script subprocess died before producing a `Done` envelope
+    /// (e.g. driver task crashed). Distinct from `ScriptExec` with a
+    /// non-Ok status, which is a normal exit.
+    ScriptAborted {
+        script_id: String,
         reason: String,
     },
     FileAuthored {
@@ -463,6 +492,37 @@ pub enum CellStatus {
     Ok,
     Error,
     Aborted,
+}
+
+/// Outcome of a `script_run`. Wider than `CellStatus` because scripts
+/// have a wall-clock timeout that cells do not.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptStatus {
+    /// Exited with code 0.
+    Ok,
+    /// Exited with a non-zero code.
+    Error,
+    /// Killed by the daemon's wall-clock deadline.
+    TimedOut,
+    /// Killed by a user/agent cancel, or signalled abnormally.
+    Aborted,
+}
+
+/// Finalized stdout/stderr + exit metadata for a `script_run`. Lives on
+/// disk inside `EntryKind::ScriptExec`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptEnvelopeRecord {
+    pub status: ScriptStatus,
+    /// Process exit code, when the child produced one. `None` for
+    /// signal-killed runs (timeout, cancel).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    pub duration_ms: u64,
 }
 
 /// Human-facing cell return value. The `preview` is a stringified form

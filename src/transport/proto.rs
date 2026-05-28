@@ -18,6 +18,7 @@ impl Op {
             Op::Status => "status",
             Op::CellRun { .. } => "cell_run",
             Op::CellCancel { .. } => "cell_cancel",
+            Op::ScriptCancel { .. } => "script_cancel",
             Op::AgentRun { .. } => "agent_run",
             Op::AgentCancel => "agent_cancel",
             Op::ApprovePermission { .. } => "approve_permission",
@@ -59,6 +60,15 @@ pub enum Op {
     },
     /// Cancel a running cell. Sends SIGINT to the kernel.
     CellCancel { cell_id: String },
+    /// Cancel the in-flight `script_run` (if any). Targets the script
+    /// subprocess group with SIGINT → SIGTERM → SIGKILL. The
+    /// `script_id` is informational; the daemon only ever runs a
+    /// single script at a time so the lone in-flight handle is
+    /// addressed.
+    ScriptCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        script_id: Option<String>,
+    },
     /// Ask the agent to handle a user prompt. The agent may call tools
     /// (cell_run) in a loop until it stops.
     AgentRun { prompt: String },
@@ -89,6 +99,8 @@ impl Event {
             Event::Error { .. } => "error",
             Event::CellStdout { .. } => "cell_stdout",
             Event::CellStderr { .. } => "cell_stderr",
+            Event::ScriptStdout { .. } => "script_stdout",
+            Event::ScriptStderr { .. } => "script_stderr",
             Event::AgentToken { .. } => "agent_token",
             Event::AgentProviderRequest { .. } => "agent_provider_request",
             Event::AgentProviderResponse { .. } => "agent_provider_response",
@@ -154,6 +166,19 @@ pub enum Event {
     /// Live stderr chunk. Same persistence semantics as `CellStdout`.
     CellStderr {
         cell_id: String,
+        chunk: String,
+    },
+    /// Live stdout chunk from a running `script_run`. Not persisted;
+    /// the `script_exec` notebook entry carries the (capped) joined
+    /// stdout.
+    ScriptStdout {
+        script_id: String,
+        chunk: String,
+    },
+    /// Live stderr chunk from a `script_run`. Same persistence
+    /// semantics as `ScriptStdout`.
+    ScriptStderr {
+        script_id: String,
         chunk: String,
     },
     /// Live token delta from the agent. Not persisted; the on-disk

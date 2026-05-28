@@ -92,6 +92,12 @@ impl Gate {
             ("read" | "glob" | "grep", _) => GateOutcome::Allow,
             // Cell execution: routine at both levels.
             ("cell_run", _) => GateOutcome::Allow,
+            // Standalone script execution: same posture as cell_run —
+            // the script lives in the workspace and was either
+            // hand-written by the user or created via file_create
+            // (already permission-gated). The model can still set
+            // require_approval=true to force a prompt per call.
+            ("script_run", _) => GateOutcome::Allow,
             // Routine writes inside the allow-list: auto.
             ("file_create" | "file_edit" | "file_move", _) => GateOutcome::Allow,
             // Dangerous: prompt at L2, auto at L3.

@@ -124,6 +124,11 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             }
             OpOutcome::Send(Vec::new())
         }
+        Op::ScriptCancel { script_id } => {
+            debug!(?script_id, "script_cancel");
+            state.cancel_script().await;
+            OpOutcome::Send(Vec::new())
+        }
         Op::AgentRun { prompt } => {
             let Some(provider) = state.provider().cloned() else {
                 return OpOutcome::Send(vec![Event::Error {
