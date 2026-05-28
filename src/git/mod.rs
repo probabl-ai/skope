@@ -25,9 +25,7 @@ pub mod hooks;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use git2::{
-    IndexAddOption, ObjectType, Repository, RepositoryInitOptions, Signature, StatusOptions,
-};
+use git2::{IndexAddOption, Repository, RepositoryInitOptions, Signature, StatusOptions};
 use tracing::info;
 
 /// Outcome of a single `commit_all` call.
@@ -255,8 +253,6 @@ fn diff_files(
         None,
     )
     .context("walk diff")?;
-    // Suppress an unused-import warning when the build doesn't take this path.
-    let _ = ObjectType::Any;
     Ok(files)
 }
 

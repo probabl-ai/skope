@@ -322,7 +322,7 @@ fn parse_slash(app: &mut App, rest: &str) -> Action {
             }
             None => note(app, "usage: /show <entry_id>"),
         },
-        "allow" => parse_allow(app, &mut it, false),
+        "allow" => parse_allow(app, &mut it),
         "deny" => {
             let id = match it.next() {
                 Some(s) => s.to_string(),
@@ -334,7 +334,7 @@ fn parse_slash(app: &mut App, rest: &str) -> Action {
     }
 }
 
-fn parse_allow(app: &mut App, it: &mut std::str::SplitWhitespace<'_>, _unused: bool) -> Action {
+fn parse_allow(app: &mut App, it: &mut std::str::SplitWhitespace<'_>) -> Action {
     let id = match it.next() {
         Some(s) => s.to_string(),
         None => return note(app, "usage: /allow <request_id> [once|session|always]"),

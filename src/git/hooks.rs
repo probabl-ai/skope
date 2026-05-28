@@ -16,6 +16,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use tracing::{debug, warn};
@@ -41,15 +42,18 @@ pub fn has_config(root: &Path) -> bool {
     root.join(".pre-commit-config.yaml").exists() || root.join(".pre-commit-config.yml").exists()
 }
 
-/// True if a `pre-commit` binary is reachable on PATH. Cached per
-/// process would be nicer; we measure first.
+/// True if a `pre-commit` binary is reachable on PATH. Memoized per
+/// process so each commit doesn't pay a `which` subprocess spawn.
 fn binary_available() -> bool {
-    let probe = if cfg!(windows) { "where" } else { "which" };
-    Command::new(probe)
-        .arg("pre-commit")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let probe = if cfg!(windows) { "where" } else { "which" };
+        Command::new(probe)
+            .arg("pre-commit")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
 }
 
 /// Run hooks once. Caller decides whether to retry on `Modified`.

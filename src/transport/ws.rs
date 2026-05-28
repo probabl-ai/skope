@@ -134,7 +134,10 @@ where
             send_event(writer, &ev).await?;
         }
         Message::Ping(p) => {
-            writer.send(Message::Pong(p)).await.ok();
+            if writer.send(Message::Pong(p)).await.is_err() {
+                // Socket is dead; disconnect instead of looping on it.
+                return Ok(false);
+            }
         }
         Message::Close(_) => {
             debug!("close frame received");

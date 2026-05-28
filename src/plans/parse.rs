@@ -51,8 +51,6 @@ pub fn parse(src: &str) -> ParseResult {
     // (design 16 v2: plan is pure commitments). If they appear in a
     // hand-edited file we ignore them silently — the user is on their
     // own re-curating those into the workspace backlog.
-    let _ = sections.get("Backlog");
-    let _ = sections.get("History");
 
     ParseResult { plan, warnings }
 }
@@ -154,7 +152,6 @@ fn parse_steps(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
 struct StepBuf {
     id: String,
     status: StepStatus,
-    raw_status: Option<String>,
     lines: Vec<String>,
 }
 
@@ -168,15 +165,15 @@ impl StepBuf {
         } else {
             (rest.trim().to_string(), None)
         };
-        let (status, raw_status) = match status_text.as_deref() {
+        let status = match status_text.as_deref() {
             Some(s) => match StepStatus::from_lenient(s) {
-                Some(parsed) => (parsed, None),
+                Some(parsed) => parsed,
                 None => {
                     warnings.push(PlanWarning::new(
                         format!("step:{id}"),
                         format!("unknown status `{s}`; coerced to `planned`"),
                     ));
-                    (StepStatus::Planned, Some(s.to_string()))
+                    StepStatus::Planned
                 }
             },
             None => {
@@ -184,19 +181,17 @@ impl StepBuf {
                     format!("step:{id}"),
                     "missing status after step id; defaulted to `planned`",
                 ));
-                (StepStatus::Planned, None)
+                StepStatus::Planned
             }
         };
         Self {
             id,
             status,
-            raw_status,
             lines: Vec::new(),
         }
     }
 
     fn into_step(self, warnings: &mut Vec<PlanWarning>) -> PlanStep {
-        let _ = self.raw_status;
         let mut question = String::new();
         let mut method = String::new();
         let mut risks = String::new();

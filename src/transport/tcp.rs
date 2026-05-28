@@ -45,8 +45,15 @@ const STATIC_FILES: &[(&str, &[u8], &str)] = &[
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// Max time a client has to send the complete HTTP request head. Without
+/// this, a client that opens the socket and never finishes the head blocks
+/// the spawned task forever (trivial localhost resource leak / DoS).
+const HEAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub(crate) async fn handle_connection(state: SessionHandle, mut stream: TcpStream) -> Result<()> {
-    let req = read_request_head(&mut stream).await?;
+    let req = tokio::time::timeout(HEAD_READ_TIMEOUT, read_request_head(&mut stream))
+        .await
+        .context("timed out reading request head")??;
     debug!(method = %req.method, target = %req.target, "http request");
 
     if req.method != "GET" {
