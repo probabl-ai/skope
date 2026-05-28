@@ -440,8 +440,21 @@ fn classify_send_error(e: &reqwest::Error) -> ProviderError {
     }
 }
 
+/// Truncate to at most `max` bytes on a UTF-8 char boundary so error
+/// bodies (which may contain non-ASCII) never panic when sliced.
+fn truncate_on_char_boundary(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn classify_http_status(status: reqwest::StatusCode, body: &str) -> ProviderError {
-    let truncated = if body.len() > 512 { &body[..512] } else { body };
+    let truncated = truncate_on_char_boundary(body, 512);
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         ProviderError::Transient(format!("HTTP {status}: {truncated}"))
     } else {
@@ -454,7 +467,7 @@ fn classify_http_status(status: reqwest::StatusCode, body: &str) -> ProviderErro
 /// failure looks like a bad key or bad model id, so the log line tells
 /// the user what to fix.
 fn classify_validate_status(status: reqwest::StatusCode, body: &str) -> ProviderError {
-    let truncated = if body.len() > 512 { &body[..512] } else { body };
+    let truncated = truncate_on_char_boundary(body, 512);
     if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         return ProviderError::Transient(format!("HTTP {status}: {truncated}"));
     }
@@ -470,4 +483,31 @@ fn classify_validate_status(status: reqwest::StatusCode, body: &str) -> Provider
         "validation failed"
     };
     ProviderError::Permanent(format!("{hint} (HTTP {status}): {truncated}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_handles_multibyte_at_boundary() {
+        // "é" is 2 bytes; a string of them straddles any even/odd cut.
+        let s = "é".repeat(400); // 800 bytes
+        let out = truncate_on_char_boundary(&s, 513);
+        assert!(out.len() <= 513);
+        // Must be valid UTF-8 (would panic on a raw byte slice).
+        assert!(s.starts_with(out));
+    }
+
+    #[test]
+    fn truncate_shorter_than_max_is_identity() {
+        assert_eq!(truncate_on_char_boundary("hi", 512), "hi");
+    }
+
+    #[test]
+    fn classify_http_status_does_not_panic_on_unicode_body() {
+        let body = "错误".repeat(500);
+        let _ = classify_http_status(reqwest::StatusCode::BAD_REQUEST, &body);
+        let _ = classify_validate_status(reqwest::StatusCode::BAD_REQUEST, &body);
+    }
 }
