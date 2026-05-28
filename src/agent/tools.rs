@@ -412,6 +412,30 @@ impl ToolOutcome {
     }
 }
 
+/// Run `action` behind the permission gate, mapping an auto/explicit denial
+/// to a `PermissionDenied` tool error keyed by `denied_doom`.
+///
+/// Centralizes the `run_with_permission` → match `Ran`/`Denied` boilerplate
+/// shared by every gated tool.
+async fn run_gated<F, Fut>(
+    state: &SessionHandle,
+    req: PermissionRequest,
+    denied_doom: String,
+    action: F,
+) -> Result<ToolOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ToolOutcome>>,
+{
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
+            ToolError::PermissionDenied { reason },
+            denied_doom,
+        )),
+    }
+}
+
 // --- dispatch -----------------------------------------------------------
 
 pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result<ToolOutcome> {
@@ -564,13 +588,7 @@ async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         })
     };
 
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            doom,
-        )),
-    }
+    run_gated(state, req, doom, action).await
 }
 
 // --- script_run ---------------------------------------------------------
@@ -677,13 +695,7 @@ async fn run_script_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         })
     };
 
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            doom,
-        )),
-    }
+    run_gated(state, req, doom, action).await
 }
 
 fn doom_key_script(path: &str, args: &[String]) -> String {
@@ -751,13 +763,7 @@ async fn run_read_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
             .ok();
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("read::{}", parsed.path),
-        )),
-    }
+    run_gated(state, req, format!("read::{}", parsed.path), action).await
 }
 
 // --- glob ---------------------------------------------------------------
@@ -803,13 +809,7 @@ async fn run_glob_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
             entry.map(|e| e.id),
         ))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("glob::{}", parsed.pattern),
-        )),
-    }
+    run_gated(state, req, format!("glob::{}", parsed.pattern), action).await
 }
 
 // --- grep ---------------------------------------------------------------
@@ -861,13 +861,7 @@ async fn run_grep_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
             entry.map(|e| e.id),
         ))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("grep::{}", parsed.pattern),
-        )),
-    }
+    run_gated(state, req, format!("grep::{}", parsed.pattern), action).await
 }
 
 // --- file_create --------------------------------------------------------
@@ -929,13 +923,7 @@ async fn run_create_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("file_create::{}", parsed.path),
-        )),
-    }
+    run_gated(state, req, format!("file_create::{}", parsed.path), action).await
 }
 
 // --- file_edit ----------------------------------------------------------
@@ -1010,13 +998,7 @@ async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("file_edit::{}", parsed.path),
-        )),
-    }
+    run_gated(state, req, format!("file_edit::{}", parsed.path), action).await
 }
 
 // --- file_delete --------------------------------------------------------
@@ -1078,13 +1060,7 @@ async fn run_delete_tool(state: &SessionHandle, input: Value) -> Result<ToolOutc
         );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("file_delete::{}", parsed.path),
-        )),
-    }
+    run_gated(state, req, format!("file_delete::{}", parsed.path), action).await
 }
 
 // --- file_move ----------------------------------------------------------
@@ -1153,13 +1129,13 @@ async fn run_move_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcom
         );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
     };
-    match state.run_with_permission(req, action).await? {
-        PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { reason } => Ok(ToolOutcome::err(
-            ToolError::PermissionDenied { reason },
-            format!("file_move::{}::{}", parsed.from, parsed.to),
-        )),
-    }
+    run_gated(
+        state,
+        req,
+        format!("file_move::{}::{}", parsed.from, parsed.to),
+        action,
+    )
+    .await
 }
 
 // --- helpers ------------------------------------------------------------
