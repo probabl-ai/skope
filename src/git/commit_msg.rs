@@ -97,9 +97,11 @@ fn summarise(question: &str) -> String {
     if cleaned.is_empty() {
         return "advance plan".into();
     }
-    // Cap the summary so the commit subject stays reasonable.
+    // Cap the summary so the commit subject stays reasonable. Truncate on
+    // a char boundary so multibyte questions don't panic.
     if cleaned.len() > 72 {
-        format!("{}…", &cleaned[..71])
+        let truncated: String = cleaned.chars().take(71).collect();
+        format!("{truncated}…")
     } else {
         cleaned.to_string()
     }
@@ -174,5 +176,14 @@ mod tests {
         let s = step("05_x", "Add a calibration step", "scikit-learn", "done");
         let m = step_message(&s);
         assert!(m.starts_with("feat(05_x):"), "got: {m}");
+    }
+
+    #[test]
+    fn long_multibyte_question_does_not_panic() {
+        let q = "é".repeat(200);
+        let s = step("06_unicode", &q, "method", "ok");
+        // Must not panic on the multibyte truncation boundary.
+        let m = step_message(&s);
+        assert!(m.contains('…'), "expected truncation marker: {m}");
     }
 }
