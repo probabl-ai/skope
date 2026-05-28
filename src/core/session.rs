@@ -646,18 +646,25 @@ impl SessionHandle {
 
     /// Reserve the agent slot for one run. Returns the cancellation token
     /// the run should respect, or `None` if another run is in flight.
+    ///
+    /// The cancel token is installed under the `agent_cancel` lock *before*
+    /// the slot is observable as taken, so a racing `cancel_agent` (which
+    /// takes the same lock) can never run in the window between reserving
+    /// the slot and installing the token.
     pub async fn try_acquire_agent(&self) -> Option<Arc<tokio::sync::Notify>> {
+        let mut guard = self.inner.agent_cancel.lock().await;
         if self.inner.agent_in_flight.swap(true, Ordering::SeqCst) {
             return None;
         }
         let notify = Arc::new(tokio::sync::Notify::new());
-        *self.inner.agent_cancel.lock().await = Some(notify.clone());
+        *guard = Some(notify.clone());
         Some(notify)
     }
 
     pub async fn release_agent(&self) {
+        let mut guard = self.inner.agent_cancel.lock().await;
         self.inner.agent_in_flight.store(false, Ordering::SeqCst);
-        *self.inner.agent_cancel.lock().await = None;
+        *guard = None;
     }
 
     /// Signal cancellation to the active agent run, if any.
@@ -725,7 +732,20 @@ impl SessionHandle {
         Ok(entry)
     }
 
+    /// Read the journal from disk, surfacing any I/O/parse error.
+    ///
+    /// Prefer this on paths where a false-empty result would be a
+    /// data-integrity hazard (e.g. client replay on `subscribe`).
+    pub fn try_read_all(&self) -> Result<Vec<Entry>> {
+        read_all(&self.inner.journal_path)
+    }
+
     /// Read the journal from disk. Returns an empty vec on error (logged).
+    ///
+    /// Lenient variant for non-critical paths (status counts, agent
+    /// context) where treating an unreadable journal as empty is
+    /// acceptable. Use [`Self::try_read_all`] when correctness depends on
+    /// the full history.
     pub fn read_all(&self) -> Vec<Entry> {
         read_all(&self.inner.journal_path).unwrap_or_else(|e| {
             warn!(error = %e, "read journal failed; treating as empty");

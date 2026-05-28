@@ -234,7 +234,16 @@ fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
     // Subscribe BEFORE reading replay so entries appended during replay are
     // not dropped — the broadcast queues them on the receiver.
     let receiver = state.subscribe();
-    let entries = state.read_all();
+    let entries = match state.try_read_all() {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(error = %e, "subscribe: read journal failed");
+            return OpOutcome::Send(vec![Event::Error {
+                message: format!("failed to read session journal: {e}"),
+                op: Some("subscribe".into()),
+            }]);
+        }
+    };
 
     let start_idx = match &from {
         Some(id) => match entries.iter().position(|e| &e.id == id) {
