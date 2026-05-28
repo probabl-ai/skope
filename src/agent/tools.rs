@@ -298,8 +298,14 @@ pub enum ToolError {
     #[error("plan.md was modified externally; re-read the plan in the next turn")]
     PlanStale,
 
+    #[error("backlog.md was modified externally; re-read the backlog in the next turn")]
+    BacklogStale,
+
     #[error("plan has no step {step_id}")]
     UnknownStep { step_id: String },
+
+    #[error("backlog has no item {item_id}")]
+    UnknownBacklogItem { item_id: String },
 
     #[error("invalid plan transition: {message}")]
     InvalidPlanTransition { message: String },
@@ -331,7 +337,9 @@ impl ToolError {
             ToolError::ExecutionFailed { .. } => "execution-failed",
             ToolError::PlanRequired { .. } => "plan-required",
             ToolError::PlanStale => "plan-stale",
+            ToolError::BacklogStale => "backlog-stale",
             ToolError::UnknownStep { .. } => "unknown-step",
+            ToolError::UnknownBacklogItem { .. } => "unknown-backlog-item",
             ToolError::InvalidPlanTransition { .. } => "invalid-plan-transition",
             ToolError::NoActivePlan => "no-active-plan",
         }

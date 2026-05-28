@@ -202,8 +202,8 @@ async fn run_drop(state: &SessionHandle, id: String, reason: String) -> Result<T
     let target = backlog.item_mut(&id);
     let Some(item) = target else {
         return Ok(ToolOutcome::err(
-            ToolError::UnknownStep {
-                step_id: id.clone(),
+            ToolError::UnknownBacklogItem {
+                item_id: id.clone(),
             },
             doom,
         ));
@@ -318,7 +318,7 @@ fn rfc3339_now() -> String {
 
 fn store_err(e: BacklogStoreError) -> ToolError {
     match e {
-        BacklogStoreError::Stale => ToolError::PlanStale, // reuse the same error code; agent recovery is the same
+        BacklogStoreError::Stale => ToolError::BacklogStale,
         BacklogStoreError::Io(io) => ToolError::ExecutionFailed {
             stage: "backlog",
             message: io.to_string(),
