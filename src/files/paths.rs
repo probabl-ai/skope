@@ -195,7 +195,7 @@ mod tests {
     #[test]
     fn is_blocked_read_matches_prefixes() {
         assert!(is_blocked_read(".git/HEAD"));
-        assert!(is_blocked_read(".skope/state/lock"));
+        assert!(is_blocked_read(".skope/daemon/lock"));
         assert!(is_blocked_read(
             ".skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl"
         ));

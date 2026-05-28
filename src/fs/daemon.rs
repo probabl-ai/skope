@@ -1,9 +1,9 @@
-//! Workspace state: directory bootstrap and the daemon lock file.
+//! Workspace daemon state: directory bootstrap and the daemon lock file.
 //!
 //! On bootstrap we ensure the skope state layout exists under
-//! `.skope/`: `notebooks/`, `values/`, `state/`. Per-step snapshots
+//! `.skope/`: `notebooks/`, `values/`, `daemon/`. Per-step snapshots
 //! live under `.skope/notebooks/<session>/snapshots/`. The lock file
-//! at `.skope/state/lock` records the running daemon's pid, socket
+//! at `.skope/daemon/lock` records the running daemon's pid, socket
 //! path, session id, and start time so other clients can discover it.
 
 use std::fs;
@@ -20,14 +20,14 @@ pub fn bootstrap(paths: &WorkspacePaths) -> Result<()> {
         paths.skope_dir(),
         paths.notebooks_dir(),
         paths.values_dir(),
-        paths.state_dir(),
+        paths.daemon_dir(),
     ] {
         fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     }
     Ok(())
 }
 
-/// Contents of `state/lock`.
+/// Contents of `daemon/lock`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockFile {
     pub pid: u32,
@@ -38,11 +38,11 @@ pub struct LockFile {
 
 impl LockFile {
     pub fn path(paths: &WorkspacePaths) -> PathBuf {
-        paths.state_dir().join("lock")
+        paths.daemon_dir().join("lock")
     }
 
     pub fn sock_path(paths: &WorkspacePaths) -> PathBuf {
-        paths.state_dir().join("sock")
+        paths.daemon_dir().join("sock")
     }
 
     /// Write the lock file atomically (write to a temp file in the same dir,
@@ -146,7 +146,7 @@ mod tests {
         assert!(ws.skope_dir().is_dir());
         assert!(ws.notebooks_dir().is_dir());
         assert!(ws.values_dir().is_dir());
-        assert!(ws.state_dir().is_dir());
+        assert!(ws.daemon_dir().is_dir());
     }
 
     #[test]
@@ -168,7 +168,7 @@ mod tests {
         bootstrap(&ws).unwrap();
         let lock = LockFile {
             pid: 12345,
-            sock: ws.state_dir().join("sock"),
+            sock: ws.daemon_dir().join("sock"),
             session_id: "2026-05-24-143012-bright-fox".into(),
             started_at: "2026-05-24T14:30:12Z".into(),
         };
@@ -189,7 +189,7 @@ mod tests {
             pid: 1, // init; kill(1,0) succeeds for root only — on macOS it
             // returns EPERM rather than ESRCH, so we use a definitely
             // dead pid instead.
-            sock: ws.state_dir().join("old-sock"),
+            sock: ws.daemon_dir().join("old-sock"),
             session_id: "old".into(),
             started_at: "1970-01-01T00:00:00Z".into(),
         };
@@ -201,7 +201,7 @@ mod tests {
         stale.write(&ws).unwrap();
 
         let sock = acquire(&ws, "2026-05-24-143012-bright-fox").unwrap();
-        assert_eq!(sock, ws.state_dir().join("sock"));
+        assert_eq!(sock, ws.daemon_dir().join("sock"));
         let lock = LockFile::read(&ws).unwrap().unwrap();
         assert_eq!(lock.pid, std::process::id());
     }
@@ -213,7 +213,7 @@ mod tests {
         // Use our own pid: it's definitely alive.
         let live = LockFile {
             pid: std::process::id(),
-            sock: ws.state_dir().join("sock"),
+            sock: ws.daemon_dir().join("sock"),
             session_id: "x".into(),
             started_at: "now".into(),
         };

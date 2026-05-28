@@ -95,8 +95,8 @@ impl WorkspacePaths {
         self.skope_dir().join("values")
     }
 
-    pub fn state_dir(&self) -> PathBuf {
-        self.skope_dir().join("state")
+    pub fn daemon_dir(&self) -> PathBuf {
+        self.skope_dir().join("daemon")
     }
 
     pub fn session_dir(&self, id: &SessionId) -> PathBuf {
@@ -169,7 +169,7 @@ mod tests {
             PathBuf::from("/tmp/ws/.skope/notebooks/2026-05-24-143012-bright-fox/notebook.jsonl")
         );
         assert_eq!(ws.values_dir(), PathBuf::from("/tmp/ws/.skope/values"));
-        assert_eq!(ws.state_dir(), PathBuf::from("/tmp/ws/.skope/state"));
+        assert_eq!(ws.daemon_dir(), PathBuf::from("/tmp/ws/.skope/daemon"));
         // backlog.md remains at the workspace root — it ships in git
         // diffs alongside source.
         assert_eq!(ws.backlog_file(), PathBuf::from("/tmp/ws/backlog.md"));

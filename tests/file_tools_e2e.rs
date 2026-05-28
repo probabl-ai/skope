@@ -15,8 +15,8 @@ use skope::files::movefile;
 use skope::files::read;
 use skope::files::read_cache::ReadRecord;
 use skope::files::ReadCache;
+use skope::fs::daemon::bootstrap;
 use skope::fs::session::{SessionId, WorkspacePaths};
-use skope::fs::state::bootstrap;
 use skope::snapshots::Snapshots;
 use ulid::Ulid;
 

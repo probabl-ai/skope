@@ -174,7 +174,7 @@ fn now_rfc3339() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::state::bootstrap;
+    use crate::fs::daemon::bootstrap;
     use std::env;
 
     fn tmp_session() -> (WorkspacePaths, SessionId) {

@@ -48,10 +48,10 @@ struct Inner {
 }
 
 impl PermissionStore {
-    /// Load rules from `state/permissions.json` if present. Missing file
+    /// Load rules from `daemon/permissions.json` if present. Missing file
     /// yields an empty store. Malformed file yields an error.
     pub fn load(workspace: &WorkspacePaths) -> Result<Self> {
-        let path = workspace.state_dir().join("permissions.json");
+        let path = workspace.daemon_dir().join("permissions.json");
         let persisted = match std::fs::read(&path) {
             Ok(bytes) => {
                 let file: RuleFile = serde_json::from_slice(&bytes)
@@ -146,7 +146,7 @@ fn write_atomic(path: &std::path::Path, file: &RuleFile) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::state::bootstrap;
+    use crate::fs::daemon::bootstrap;
     use std::env;
     use ulid::Ulid;
 

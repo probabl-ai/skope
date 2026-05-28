@@ -112,8 +112,8 @@ pub fn execute(
 mod tests {
     use super::*;
     use crate::files::read_cache::ReadRecord;
+    use crate::fs::daemon::bootstrap;
     use crate::fs::session::WorkspacePaths;
-    use crate::fs::state::bootstrap;
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;

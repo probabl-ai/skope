@@ -241,9 +241,9 @@ fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::daemon::bootstrap;
     use crate::fs::notebook::EntryKind;
     use crate::fs::session::{SessionId, WorkspacePaths};
-    use crate::fs::state::bootstrap;
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Gate, PermissionStore};
     use std::env;

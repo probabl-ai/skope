@@ -236,8 +236,8 @@ mod tests {
         let root = tmp_workspace();
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::write(root.join(".git/HEAD"), "").unwrap();
-        std::fs::create_dir_all(root.join(".skope/state")).unwrap();
-        std::fs::write(root.join(".skope/state/lock"), "").unwrap();
+        std::fs::create_dir_all(root.join(".skope/daemon")).unwrap();
+        std::fs::write(root.join(".skope/daemon/lock"), "").unwrap();
         std::fs::create_dir_all(root.join("target/debug")).unwrap();
         std::fs::write(root.join("target/debug/x"), "").unwrap();
         std::fs::write(root.join("keep.md"), "").unwrap();

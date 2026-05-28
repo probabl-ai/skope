@@ -136,8 +136,8 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::daemon::bootstrap;
     use crate::fs::session::WorkspacePaths;
-    use crate::fs::state::bootstrap;
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;

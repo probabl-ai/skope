@@ -61,7 +61,7 @@ Outside this list, even L3 hard-denies. `experiments/` is the agent's
 scratch home; the old `notebooks/<session-id>/**` allow-list entry was
 removed when skope state moved under `.skope/` (the agent has no
 business writing inside its own state dir). Configurable via
-`.skope/state/config.toml` in a follow-up; v0 is hardcoded.
+`.skope/daemon/config.toml` in a follow-up; v0 is hardcoded.
 
 ## Fine-grained overrides
 

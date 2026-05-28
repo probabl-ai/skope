@@ -122,8 +122,8 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::daemon::bootstrap;
     use crate::fs::session::WorkspacePaths;
-    use crate::fs::state::bootstrap;
     use std::env;
     use ulid::Ulid;
 

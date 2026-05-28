@@ -21,8 +21,8 @@ use tokio_tungstenite::WebSocketStream;
 use ulid::Ulid;
 
 use skope::core::{self, ProviderStatus};
+use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::{SessionId, WorkspacePaths};
-use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
 use skope::transport::proto::Op;

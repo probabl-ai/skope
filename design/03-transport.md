@@ -17,19 +17,19 @@ One daemon per workspace directory.
 
 - **Auto-spawned** on first client connect.
 - **Idle-shutdown** after N minutes with no clients (configurable; default 30).
-- **Discovery via `state/lock`** — a tiny file in the workspace containing pid + socket path.
+- **Discovery via `daemon/lock`** — a tiny file in the workspace containing pid + socket path.
 
 ```
-state/lock
+daemon/lock
 {
   "pid": 48211,
-  "sock": "state/sock",
+  "sock": "daemon/sock",
   "started_at": "2025-..."
 }
 ```
 
 Any client opening a workspace:
-1. Reads `state/lock`. If pid is alive, connect to its socket.
+1. Reads `daemon/lock`. If pid is alive, connect to its socket.
 2. Otherwise spawn a fresh daemon, wait for the lock file, connect.
 
 ## Wire protocol

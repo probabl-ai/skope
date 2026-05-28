@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use skope::agent::{AnthropicProvider, Provider, ProviderError};
 use skope::core::{self, ProviderStatus};
+use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::{SessionId, WorkspacePaths};
-use skope::fs::state::{acquire, bootstrap, LockFile};
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
 

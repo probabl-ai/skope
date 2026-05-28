@@ -1364,8 +1364,8 @@ mod tests {
     // entry-less outcome. See `design/22-turn-budget.md`.
 
     use crate::core::SessionHandle;
+    use crate::fs::daemon::bootstrap;
     use crate::fs::session::{SessionId, WorkspacePaths};
-    use crate::fs::state::bootstrap;
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Autonomy, Gate, PermissionStore};
     use std::env;

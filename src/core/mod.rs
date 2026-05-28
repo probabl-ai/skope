@@ -1,6 +1,6 @@
 //! Per-session daemon core: session state, op dispatcher, accept loop.
 //!
-//! `run` binds both a UDS at `state/sock` and a TCP listener (HTTP+WS) on
+//! `run` binds both a UDS at `daemon/sock` and a TCP listener (HTTP+WS) on
 //! 127.0.0.1, then accepts connections until the supplied `shutdown` future
 //! resolves. Each accepted connection is handed off to `transport::ws` (UDS
 //! WebSocket) or `transport::tcp` (HTTP routing + WS upgrade).
