@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
+use crate::files::paths::{
+    canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
+};
 use crate::files::read_cache::{ReadCache, ReadRecord};
 use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
@@ -122,15 +124,6 @@ pub fn execute(
         lines_added: count_lines(new_string),
         lines_removed: count_lines(old_string),
     })
-}
-
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().context("target has no parent dir")?;
-    let tmp = parent.join(format!(".skope.edit.{}.tmp", ulid::Ulid::new()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, target)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]

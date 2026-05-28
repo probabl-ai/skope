@@ -83,6 +83,26 @@ pub fn relative_display(root: &Path, abs: &Path) -> String {
         .unwrap_or_else(|_| abs.to_string_lossy().into_owned())
 }
 
+/// Atomically write `bytes` to `target` via a sibling temp file + rename.
+///
+/// Creates the parent directory if needed. On any failure after the temp
+/// file is created (write or rename), the temp file is removed so a failed
+/// write never leaves an orphan `.skope.*.tmp` visible to glob/grep.
+pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = target.parent().context("target has no parent dir")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let tmp = parent.join(format!(".skope.{}.tmp", ulid::Ulid::new()));
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("write {}", tmp.display()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("rename {} -> {}", tmp.display(), target.display()));
+    }
+    Ok(())
+}
+
 /// Count newline-terminated lines in `s`. A trailing line without a
 /// newline still counts as one line. Empty string is zero lines.
 pub fn count_lines(s: &str) -> u32 {

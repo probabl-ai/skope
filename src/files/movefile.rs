@@ -94,8 +94,12 @@ pub fn execute(
     if std::fs::rename(&abs_from, &abs_to).is_err() {
         std::fs::copy(&abs_from, &abs_to)
             .with_context(|| format!("copy {} -> {}", abs_from.display(), abs_to.display()))?;
-        std::fs::remove_file(&abs_from)
-            .with_context(|| format!("remove source after copy {}", abs_from.display()))?;
+        if let Err(e) = std::fs::remove_file(&abs_from) {
+            // Roll back the copy so we don't leave the file at both paths.
+            let _ = std::fs::remove_file(&abs_to);
+            return Err(e)
+                .with_context(|| format!("remove source after copy {}", abs_from.display()));
+        }
     }
     cache.forget(&abs_from);
 

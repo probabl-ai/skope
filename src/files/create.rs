@@ -11,7 +11,9 @@ use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
 
-use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
+use crate::files::paths::{
+    canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
+};
 use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
@@ -49,9 +51,6 @@ pub fn execute(
         .record_pre_create(&rel)
         .context("record pre-create snapshot")?;
 
-    if let Some(parent) = abs.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
     write_atomic(&abs, content.as_bytes())?;
 
     let bytes_written = content.len() as u64;
@@ -62,16 +61,6 @@ pub fn execute(
         snapshot_step: step_id,
         lines_added,
     })
-}
-
-fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = target.parent().context("target has no parent dir")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let tmp = parent.join(format!(".skope.create.{}.tmp", ulid::Ulid::new()));
-    std::fs::write(&tmp, bytes).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, target)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), target.display()))?;
-    Ok(())
 }
 
 #[cfg(test)]
