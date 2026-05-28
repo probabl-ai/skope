@@ -61,6 +61,9 @@ pub fn execute(
 
     // Read up to (cap + 1) bytes to detect truncation.
     let cap = DEFAULT_BYTE_CAP;
+    // For a ranged read we only ever return lines [start, end); never buffer
+    // beyond `end`, so a range over a multi-GB file stays bounded.
+    let line_limit = range.as_ref().map(|r| r.end);
     let mut byte_count = 0usize;
     let mut lines = Vec::<String>::new();
     let mut total_lines = 0usize;
@@ -77,17 +80,28 @@ pub fn execute(
         // Strip trailing newline for storage; we'll rejoin with `\n`.
         let stripped = strip_trailing_newline(&line);
         byte_count += stripped.len();
-        if byte_count > cap && range.is_none() {
-            // Cap hit on a no-range read. Keep what we have, mark truncated.
-            // Continue counting total_lines for accurate metadata.
-            // But to avoid huge memory on giant files, stop reading once we
-            // exceed cap * 4.
-            if byte_count > cap * 4 {
-                break;
+        match line_limit {
+            Some(limit) => {
+                // Ranged read: keep only lines up to `end`; keep counting
+                // `total_lines` so metadata stays accurate, but stop buffering.
+                if total_lines <= limit {
+                    lines.push(stripped.to_string());
+                }
             }
-            continue;
+            None => {
+                if byte_count > cap {
+                    // Cap hit on a no-range read. Keep what we have, mark
+                    // truncated. Continue counting total_lines for accurate
+                    // metadata, but stop reading once we exceed cap * 4 to
+                    // avoid huge memory on giant files.
+                    if byte_count > cap * 4 {
+                        break;
+                    }
+                    continue;
+                }
+                lines.push(stripped.to_string());
+            }
         }
-        lines.push(stripped.to_string());
     }
 
     let (selected, truncated) = match range {
@@ -196,6 +210,32 @@ mod tests {
         assert_eq!(r.content, "2\n3\n4");
         assert_eq!(r.returned_lines, 3);
         assert_eq!(r.total_lines, 5);
+    }
+
+    #[test]
+    fn ranged_read_over_large_file_is_bounded() {
+        // A file far larger than the byte cap. A ranged read must return
+        // only the requested lines and still report accurate total_lines,
+        // without buffering the whole file.
+        let root = tmp_workspace();
+        let f = root.join("big.txt");
+        let mut content = String::new();
+        let n = (DEFAULT_BYTE_CAP / 4) + 1000; // well over the cap in lines
+        for i in 1..=n {
+            content.push_str(&format!("line {i}\n"));
+        }
+        std::fs::write(&f, &content).unwrap();
+        let cache = Arc::new(ReadCache::new());
+        let r = execute(
+            &root,
+            &cache,
+            "big.txt",
+            Some(ReadRange { start: 1, end: 3 }),
+        )
+        .unwrap();
+        assert_eq!(r.content, "line 1\nline 2\nline 3");
+        assert_eq!(r.returned_lines, 3);
+        assert_eq!(r.total_lines, n);
     }
 
     #[test]
