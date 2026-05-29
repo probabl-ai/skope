@@ -68,6 +68,10 @@ pub struct PlanInput {
     /// `create` only: ordered list of plan steps.
     #[serde(default)]
     pub steps: Option<Vec<StepInput>>,
+    /// `create` only: `B<N>` backlog ids folded into this plan. Each is
+    /// auto-dropped (reason: folded into plan) so it doesn't drift back.
+    #[serde(default)]
+    pub from_backlog: Option<Vec<String>>,
 
     /// `update`: the step id to act on.
     #[serde(default)]
@@ -117,7 +121,7 @@ fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "plan".into(),
-        description: "Manage the session plan in `plan.md`. One required field `op` (string) selects which operation to perform; the other fields are op-specific.\n\nOps and their required fields:\n- `create` — create or replace the whole plan. Requires `goal` (string) and `steps` (array of {id, question, method, risks?}). At L2 this prompts the user for approval.\n- `update` — transition one step. Requires `step_id` and `status` (one of `planned` | `approved` | `in_progress` | `done` | `abandoned`). `result` is required when `status=\"done\"`; `reason` is required when `status=\"abandoned\"`. `refs` (array of journal entry ULIDs) is optional.\n- `finish` — close the current plan with a summary the user confirms. Requires `summary`. At L2 this prompts the user for approval.\n\nThe first call before any write/multi-cell work must be `create`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). After `finish`, the agent should call `backlog.read` to suggest the next direction.".into(),
+        description: "Manage the session plan in `plan.md`. One required field `op` (string) selects which operation to perform; the other fields are op-specific.\n\nOps and their required fields:\n- `create` — create or replace the whole plan. Requires `goal` (string) and `steps` (array of {id, question, method, risks?}). Optional `from_backlog` (array of `B<N>` ids) folds those backlog items into the plan and auto-drops them (reason: folded into plan), so no separate `backlog.drop` call is needed. At L2 this prompts the user for approval.\n- `update` — transition one step. Requires `step_id` and `status` (one of `planned` | `approved` | `in_progress` | `done` | `abandoned`). `result` is required when `status=\"done\"`; `reason` is required when `status=\"abandoned\"`. `refs` (array of journal entry ULIDs) is optional.\n- `finish` — close the current plan with a summary the user confirms. Requires `summary`. At L2 this prompts the user for approval.\n\nThe first call before any write/multi-cell work must be `create`; the agent then works steps in order, transitioning each to `in_progress` then `done` (or `abandoned`). After `finish`, the agent should call `backlog.read` to suggest the next direction.".into(),
         input_schema: schema::<PlanInput>(),
     }
 }
@@ -140,6 +144,7 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
         op,
         goal,
         steps,
+        from_backlog,
         step_id,
         status,
         result,
@@ -157,7 +162,7 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
                 Ok(s) => s,
                 Err(e) => return Ok(ToolOutcome::err(e, "plan::create::?".into())),
             };
-            run_create(state, goal, steps).await
+            run_create(state, goal, steps, from_backlog.unwrap_or_default()).await
         }
         PlanOp::Update => {
             let step_id = match req(step_id, "update", "step_id") {
@@ -186,6 +191,7 @@ async fn run_create(
     state: &SessionHandle,
     goal: String,
     steps: Vec<StepInput>,
+    from_backlog: Vec<String>,
 ) -> Result<ToolOutcome> {
     let doom = format!("plan::create::{}::{}", goal, steps.len());
 
@@ -332,11 +338,24 @@ async fn run_create(
 
         broadcast_plan(&state_for_action);
 
+        // Fold-drop any backlog items the agent rolled into this plan so
+        // they don't drift back into future `backlog.read`s.
+        let fold_reason = format!("folded into plan: {}", truncate(&goal, 80));
+        let folded =
+            crate::agent::backlog_tool::fold_into_plan(&state_for_action, &from_backlog, &fold_reason)
+                .await;
+        let folded_attr = if folded.is_empty() {
+            String::new()
+        } else {
+            format!(" folded=\"{}\"", xml_escape(&folded.join(",")))
+        };
+
         let xml = format!(
-            "<plan_created version=\"{}\" steps=\"{}\"{}><goal>{}</goal></plan_created>",
+            "<plan_created version=\"{}\" steps=\"{}\"{}{}><goal>{}</goal></plan_created>",
             version,
             steps.len(),
             if replaced { " replaced=\"true\"" } else { "" },
+            folded_attr,
             xml_escape(&goal),
         );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
@@ -576,11 +595,21 @@ async fn run_update(
 
     broadcast_plan(state);
 
-    let xml = format!(
-        "<plan_updated step=\"{}\" to=\"{}\"/>",
-        xml_escape(&step_id),
-        new_status.as_str(),
-    );
+    // On a step completing, reinforce park-on-notice in-band: a step is a
+    // natural checkpoint to flush anything off-plan the work surfaced. The
+    // reminder is conditional — it costs nothing if there's nothing to park.
+    let xml = if matches!(new_status, StepStatus::Done) {
+        format!(
+            "<plan_updated step=\"{}\" to=\"done\"><backlog_reminder>If this step surfaced anything the plan won't address (a diagnostic finding, a methodology concern, a stray idea), call backlog(op=\"add\") now before starting the next step.</backlog_reminder></plan_updated>",
+            xml_escape(&step_id),
+        )
+    } else {
+        format!(
+            "<plan_updated step=\"{}\" to=\"{}\"/>",
+            xml_escape(&step_id),
+            new_status.as_str(),
+        )
+    };
     Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
 }
 
@@ -750,6 +779,17 @@ async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcom
 // --- helpers ------------------------------------------------------------
 
 use crate::agent::util::rfc3339_now;
+
+/// Truncate to at most `max` chars (char-boundary safe), appending `…`
+/// when clipped. Used to keep the fold-drop reason line tidy.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
 
 fn plan_store_err(e: PlanStoreError) -> ToolError {
     match e {

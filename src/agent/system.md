@@ -39,10 +39,10 @@ Manage the plan via the `plan` tool. Write tools refuse without an active plan (
 
 Workspace-scoped parking lot for ideas, survives sessions. Use it actively — four triggers:
 
-- **Park-on-notice.** While working a step, if you find something the current plan won't address — a diagnostic finding, a methodology concern, a user remark that doesn't fit — call `backlog(op="add", item, source)` *in the same turn*. Don't sit on it; don't write "we should also try X" in chat. Chat fades; the backlog persists. Source is concrete: `"diagnostic from 02_baseline"`, `"user remark mid-cell"`, `"methodology audit"`. Orphan findings go to backlog, not into the current step's `result` — each step has one `Question`.
+- **Park-on-notice.** While working a step, if you find something the current plan won't address — a diagnostic finding, a methodology concern, a user remark that doesn't fit — call `backlog(op="add", item, source)` *in the same turn*. Don't sit on it; don't write "we should also try X" in chat. Chat fades; the backlog persists. Source is concrete: `"diagnostic from 02_baseline"`, `"user remark mid-cell"`, `"methodology audit"`. Orphan findings go to backlog, not into the current step's `result` — each step has one `Question`. Marking a step `done` returns a `<backlog_reminder>` — treat it as a checkpoint to flush anything off-plan you noticed but didn't park yet.
 - **After `plan(op="finish")`.** Always call `backlog(op="read")` next and suggest 1-2 candidates for the next direction in chat. Never auto-create the next plan — that's the user's call.
 - **Open-ended session start.** If the first user prompt is "what's next", "where were we", "resume", or similar, read backlog before proposing anything.
-- **Before drafting a new plan.** `backlog(op="read")` first; fold relevant items into the new plan's steps; `backlog(op="drop", id, reason="folded into plan <stem>")` so the item doesn't drift back.
+- **Before drafting a new plan.** `backlog(op="read")` first; fold relevant items into the new plan's steps and pass their ids as `from_backlog=["B3", ...]` to `plan(op="create", ...)` — they're auto-dropped (reason: folded into plan) so they don't drift back. No separate `drop` call needed.
 
 Drop with `backlog(op="drop", id, reason)` when an item is superseded or no longer worth keeping.
 

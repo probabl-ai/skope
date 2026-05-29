@@ -61,7 +61,7 @@ fn req<T>(field: Option<T>, op: &str, name: &str) -> Result<T, ToolError> {
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "backlog".into(),
-        description: "Workspace-wide backlog of ideas you may want to act on later. Lives in <workspace>/backlog.md and survives across sessions.\n\nOps:\n- `add` — append a new item. Requires `item`; `source` (free-form) is optional. Returns the assigned `B<N>` id.\n- `drop` — tombstone an existing item (moves it to the Dropped section). Requires `id` and `reason`.\n- `read` — return the backlog as JSON. Optional `open_only` (default true) filters out dropped items.\n\nCall `read` at natural moments — most importantly right after `plan.finish` to suggest the next direction to the user — and at session start if the user's intent is open-ended. Call `add` when you notice something worth parking (a diagnostic finding the current plan won't address, a user remark that doesn't fit the active steps). Promotion to a plan is implicit: read the backlog, pick an item, and write a new `plan(op=\"create\", ...)` that incorporates it; optionally `drop` once the plan step is underway.".into(),
+        description: "Workspace-wide backlog of ideas you may want to act on later. Lives in <workspace>/backlog.md and survives across sessions.\n\nOps:\n- `add` — append a new item. Requires `item`; `source` (free-form) is optional. Returns the assigned `B<N>` id.\n- `drop` — tombstone an existing item (moves it to the Dropped section). Requires `id` and `reason`.\n- `read` — return the backlog as JSON. Optional `open_only` (default true) filters out dropped items.\n\nCall `read` at natural moments — most importantly right after `plan.finish` to suggest the next direction to the user — and at session start if the user's intent is open-ended. Call `add` when you notice something worth parking (a diagnostic finding the current plan won't address, a user remark that doesn't fit the active steps). Promotion to a plan is implicit: read the backlog, pick items, and pass their ids as `from_backlog=[\"B3\", ...]` to a new `plan(op=\"create\", ...)` that incorporates them — those items are auto-dropped (reason: folded into plan), so no separate `drop` call is needed.".into(),
         input_schema: schema::<BacklogInput>(),
     }
 }
@@ -285,6 +285,52 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
     }
     xml.push_str("\n</backlog>");
     Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
+}
+
+/// Drop a set of items as part of folding them into a freshly-created
+/// plan. Auto-allowed (no permission prompt — backlog ops never gate),
+/// idempotent, and tolerant: unknown ids and already-dropped items are
+/// skipped silently. Returns the ids actually transitioned to dropped so
+/// the caller can report them. A store error is swallowed (the plan
+/// already exists; a failed fold-drop must not fail plan creation).
+pub(crate) async fn fold_into_plan(
+    state: &SessionHandle,
+    ids: &[String],
+    reason: &str,
+) -> Vec<String> {
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let store = state.backlog_store().clone();
+    let Ok((mut backlog, _)) = store.current() else {
+        return Vec::new();
+    };
+    let mut dropped = Vec::new();
+    for id in ids {
+        if let Some(item) = backlog.item_mut(id) {
+            if item.is_open() {
+                item.dropped = rfc3339_now();
+                item.reason = reason.to_string();
+                dropped.push(id.clone());
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return Vec::new();
+    }
+    if store.save(&backlog).is_err() {
+        return Vec::new();
+    }
+    for id in &dropped {
+        let _ = state
+            .append(EntryKind::BacklogDropped {
+                id: id.clone(),
+                reason: reason.to_string(),
+            })
+            .await;
+    }
+    broadcast_backlog(state);
+    dropped
 }
 
 fn render_item(item: &BacklogItem, out: &mut String) {
