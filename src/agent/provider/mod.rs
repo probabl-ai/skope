@@ -5,6 +5,7 @@
 //! new providers thin.
 
 pub mod anthropic;
+pub mod chatgpt_auth;
 pub mod http;
 pub mod openai;
 pub mod sse;
