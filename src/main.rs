@@ -36,7 +36,7 @@ Configuration:
 
 Env vars:
   ANTHROPIC_API_KEY      OPENAI_API_KEY
-  ANTHROPIC_BASE_URL     OPENAI_BASE_URL
+  ANTHROPIC_BASE_URL     OPENAI_BASE_URL     (also OPENAI_API_BASE)
   CHATGPT_BASE_URL       CHATGPT_AUTH_BASE_URL
   SKOPE_HOME             Override the ~/.skope directory.
   SKOPE_LOG              Tracing filter (e.g. `debug`).

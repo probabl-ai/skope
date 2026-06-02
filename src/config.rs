@@ -76,14 +76,16 @@ impl ProviderKind {
         }
     }
 
-    /// Env var honored as a base_url override for this provider. Matches
-    /// the de-facto convention used by other tooling so a corporate proxy
-    /// swap needs zero code change.
-    pub fn base_url_env_var(self) -> &'static str {
+    /// Env vars honored as a base_url override for this provider, in
+    /// priority order. Multiple names exist for OpenAI because the SDK
+    /// rebranded `OPENAI_API_BASE` to `OPENAI_BASE_URL`; tons of
+    /// existing scripts and tutorials still set the older name, so we
+    /// accept both.
+    pub fn base_url_env_vars(self) -> &'static [&'static str] {
         match self {
-            Self::Anthropic => "ANTHROPIC_BASE_URL",
-            Self::OpenAi => "OPENAI_BASE_URL",
-            Self::ChatGpt => "CHATGPT_BASE_URL",
+            Self::Anthropic => &["ANTHROPIC_BASE_URL"],
+            Self::OpenAi => &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
+            Self::ChatGpt => &["CHATGPT_BASE_URL"],
         }
     }
 }
@@ -168,14 +170,16 @@ pub fn resolve_model(kind: ProviderKind, cli: Option<&str>, cfg: &SkopeConfig) -
     kind.default_model().to_string()
 }
 
-/// Resolve the base URL for `kind` via CLI → env var → config → default.
+/// Resolve the base URL for `kind` via CLI → env var(s) → config → default.
 pub fn resolve_base_url(kind: ProviderKind, cli: Option<&str>, cfg: &SkopeConfig) -> String {
     if let Some(s) = cli {
         return s.to_string();
     }
-    if let Ok(s) = std::env::var(kind.base_url_env_var()) {
-        if !s.is_empty() {
-            return s;
+    for name in kind.base_url_env_vars() {
+        if let Ok(s) = std::env::var(name) {
+            if !s.is_empty() {
+                return s;
+            }
         }
     }
     if let Some(s) = cfg.provider(kind).and_then(|p| p.base_url.as_deref()) {
@@ -232,9 +236,14 @@ mod tests {
 
     #[test]
     fn resolve_cascades_cli_env_config_default() {
+        // Cargo runs unit tests in parallel and the env is process-wide,
+        // so this test owns its env vars start to finish — clear at
+        // entry and exit, every branch tested with one continuous setup.
+        std::env::remove_var("OPENAI_BASE_URL");
+        std::env::remove_var("OPENAI_API_BASE");
+
         // No CLI, no env, no config → built-in default.
         let cfg = SkopeConfig::default();
-        std::env::remove_var("OPENAI_BASE_URL");
         assert_eq!(
             resolve_base_url(ProviderKind::OpenAi, None, &cfg),
             DEFAULT_OPENAI_BASE_URL
@@ -255,7 +264,14 @@ mod tests {
             "https://config.example/v1"
         );
 
-        // Env wins over config.
+        // Legacy OPENAI_API_BASE is honored as an env-var fallback.
+        std::env::set_var("OPENAI_API_BASE", "https://legacy.example/v1");
+        assert_eq!(
+            resolve_base_url(ProviderKind::OpenAi, None, &cfg),
+            "https://legacy.example/v1"
+        );
+
+        // OPENAI_BASE_URL takes precedence over the legacy name.
         std::env::set_var("OPENAI_BASE_URL", "https://env.example/v1");
         assert_eq!(
             resolve_base_url(ProviderKind::OpenAi, None, &cfg),
@@ -269,5 +285,6 @@ mod tests {
         );
 
         std::env::remove_var("OPENAI_BASE_URL");
+        std::env::remove_var("OPENAI_API_BASE");
     }
 }
