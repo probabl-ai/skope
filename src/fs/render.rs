@@ -199,13 +199,27 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 approval_label(*decision)
             );
         }
-        EntryKind::DoomLoop { tool, repeats } => {
-            let _ = writeln!(
-                out,
-                "<doom_loop tool=\"{}\" repeats=\"{}\"/>",
-                escape_attr(tool),
-                repeats
-            );
+        EntryKind::DoomLoop {
+            tool,
+            repeats,
+            key,
+        } => {
+            if key.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "<doom_loop tool=\"{}\" repeats=\"{}\"/>",
+                    escape_attr(tool),
+                    repeats
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "<doom_loop tool=\"{}\" repeats=\"{}\" key=\"{}\"/>",
+                    escape_attr(tool),
+                    repeats,
+                    escape_attr(key)
+                );
+            }
         }
         EntryKind::ToolCall { tool, args, result } => {
             let _ = writeln!(

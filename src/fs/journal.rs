@@ -175,6 +175,8 @@ pub enum EntryKind {
     DoomLoop {
         tool: String,
         repeats: u32,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        key: String,
     },
     ToolCall {
         tool: String,
@@ -743,6 +745,7 @@ mod tests {
             Entry::new(EntryKind::DoomLoop {
                 tool: "read".into(),
                 repeats: 3,
+                key: "read::/tmp/x::ok".into(),
             })
             .unwrap(),
             Entry::new(EntryKind::ToolCall {

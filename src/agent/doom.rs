@@ -1,7 +1,16 @@
-//! Doom-loop detector. Two strategies, both keyed on the *outcome class*
-//! of a tool call rather than its raw arguments (the input-keyed shape is
-//! trivially defeated by argument jiggling — `glob data/*` vs
-//! `glob data/**` — same intent, same empty result, different key).
+//! Doom-loop detector. Key-agnostic: the caller decides what counts as
+//! "the same call." Skope keys on the per-tool fine-grained `doom_key`
+//! (e.g. `read::{path}`, `cell_run::{code}`, `plan::update::{id}::{status}`)
+//! combined with an outcome class (`ok`/`empty`/`error`). See
+//! `run::doom_key_for_outcome`.
+//!
+//! Earlier versions keyed only on `(tool_name, outcome_class)` to defeat
+//! argument-jiggling (`glob data/*` → `glob data/**` → …). Real-session
+//! journals showed that produced too many false-positives on legitimate
+//! distinct work (five different cells, five different plan ops), while
+//! the argument-jiggling failure mode was never observed in practice.
+//! Fine-grained keys cut the false-positive rate without losing the
+//! cases that actually matter.
 //!
 //! 1. **Identical-streak detector.** Trip when the same key has been
 //!    observed `REPEAT_LIMIT` times in a row.

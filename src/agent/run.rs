@@ -89,23 +89,27 @@ fn ensure_user_first(messages: &mut Vec<Message>) {
     }
 }
 
-/// Doom-loop key derived from *what came back*, not what was asked.
+/// Doom-loop key: the per-tool fine-grained `doom_key` plus the outcome
+/// class. Tools build the fine-grained part themselves
+/// (`read::{path}`, `cell_run::{code.trim()}`, `plan::update::{id}::{status}`,
+/// `glob::{pattern}`, …); appending the outcome class distinguishes
+/// "same call kept failing" from "same call now succeeds."
 ///
-/// The old input-based key was easily defeated by tiny argument
-/// variations (`glob data/*` → `glob data/**` → `glob data/**/*`): the
-/// model spins on the same intent while the streak keeps resetting.
+/// Why fine-grained, not just `(tool, outcome_class)`: real journals
+/// show the coarse shape false-positives on legitimate distinct work
+/// (five different cells, five different plan ops). Argument-jiggling
+/// to dodge the detector is a theoretical adversary; flat-out spinning
+/// on the same call is the observed failure mode.
 ///
-/// Keying on `(tool, outcome_tag)` catches the real failure mode:
-/// "the world isn't changing." Identical outcomes across consecutive
-/// calls trip the streak detector regardless of which pattern variant
-/// was used. Alternating outcomes trip the cycle detector.
-///
-/// `outcome_tag`:
-/// - `error`     → tool returned `is_error = true`
-/// - `empty`     → glob/grep with zero matches
-/// - `ok`        → everything else
+/// `outcome_class`:
+/// - `error` → tool returned `is_error = true`
+/// - `empty` → glob/grep with zero matches (kept as a carve-out: this
+///   is the one place argument variants on the same intent are common,
+///   and they still need to coalesce)
+/// - `ok`    → everything else
 fn doom_key_for_outcome(
     name: &str,
+    doom_key: &str,
     outcome_content: &str,
     is_error: bool,
 ) -> (String, &'static str) {
@@ -116,7 +120,7 @@ fn doom_key_for_outcome(
     } else {
         "ok"
     };
-    (format!("{name}::{tag}"), tag)
+    (format!("{doom_key}::{tag}"), tag)
 }
 
 fn observe_capture(
@@ -439,10 +443,16 @@ async fn run_agent_inner(
             "tool `{tool_name}` returned no journal entry id; every dispatch must produce one entry"
         );
 
-        // Doom-loop check, keyed on the *outcome class*, not the raw
-        // input. Catches both identical-streaks (5 in a row) and
-        // alternating cycles (ABAB, ABCABC, etc.). No tool exemptions.
-        let (key, tag) = doom_key_for_outcome(&tool_name, &outcome.content, outcome.is_error);
+        // Doom-loop check, keyed on the per-tool fine-grained `doom_key`
+        // plus the outcome class. Catches identical-streaks (5 in a row
+        // with the same key) and alternating cycles (ABAB, ABCABC, …).
+        // No tool exemptions.
+        let (key, tag) = doom_key_for_outcome(
+            &tool_name,
+            &outcome.doom_key,
+            &outcome.content,
+            outcome.is_error,
+        );
         match doom.observe(&key) {
             DoomCheck::Continue => {}
             DoomCheck::Tripped { repeats } => {
@@ -450,12 +460,13 @@ async fn run_agent_inner(
                     .append(EntryKind::DoomLoop {
                         tool: tool_name.clone(),
                         repeats,
+                        key: key.clone(),
                     })
                     .await?;
                 state
                     .append(EntryKind::UserIntent {
                         text: format!(
-                            "[repetition guard: {repeats} consecutive {tool_name} calls produced the same outcome ({tag}). Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                            "[repetition guard: {repeats} consecutive calls with the same outcome ({tag}) for `{key}`. Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
                         ),
                     })
                     .await?;
@@ -466,12 +477,13 @@ async fn run_agent_inner(
                     .append(EntryKind::DoomLoop {
                         tool: tool_name.clone(),
                         repeats: pattern_len as u32 * 2,
+                        key: key.clone(),
                     })
                     .await?;
                 state
                     .append(EntryKind::UserIntent {
                         text: format!(
-                            "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes. You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                            "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes (latest: `{key}`). You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
                         ),
                     })
                     .await?;
@@ -734,47 +746,128 @@ mod tests {
 
     #[test]
     fn outcome_key_returns_tag_alongside_key() {
-        let (_k, tag) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
+        let (_k, tag) =
+            doom_key_for_outcome("glob", "glob::data/*", "<glob matches=\"0\"></glob>", false);
         assert_eq!(tag, "empty");
-        let (_k, tag) = doom_key_for_outcome("read", "<read>x</read>", false);
+        let (_k, tag) =
+            doom_key_for_outcome("read", "read::/tmp/x", "<read>x</read>", false);
         assert_eq!(tag, "ok");
-        let (_k, tag) = doom_key_for_outcome("read", "<tool_error/>", true);
+        let (_k, tag) =
+            doom_key_for_outcome("read", "read::/tmp/x", "<tool_error/>", true);
         assert_eq!(tag, "error");
     }
 
     #[test]
-    fn outcome_key_collapses_empty_glob_across_patterns() {
-        // Five glob calls with different patterns, all returning zero
-        // matches, must trip doom (threshold 5). This is the failure
-        // mode that the old input-keyed detector missed.
+    fn five_distinct_cells_do_not_trip() {
+        // The bright-thorn regression: five cell_run calls in a row, each
+        // with different code, all succeeding. Under the old coarse key
+        // (`cell_run::ok`) this tripped. Under the new fine key
+        // (`cell_run::{code}::ok`) it must not.
         let mut d = DoomLoopDetector::new();
-        let payloads = [
-            "<glob pattern=\"data/*\" matches=\"0\">\n</glob>\n",
-            "<glob pattern=\"data/**\" matches=\"0\">\n</glob>\n",
-            "<glob pattern=\"src/**/*.py\" matches=\"0\">\n</glob>\n",
-            "<glob pattern=\"tests/*\" matches=\"0\">\n</glob>\n",
-            "<glob pattern=\"docs/**\" matches=\"0\">\n</glob>\n",
-        ];
-        for (i, p) in payloads.iter().enumerate() {
-            let (k, _) = doom_key_for_outcome("glob", p, false);
-            let r = d.observe(&k);
-            if i < 4 {
-                assert!(matches!(r, DoomCheck::Continue));
-            } else {
-                assert!(matches!(r, DoomCheck::Tripped { repeats: 5 }));
-            }
+        let cells = ["a = 1", "b = 2", "c = 3", "d = 4", "e = 5"];
+        for code in &cells {
+            let dk = format!("cell_run::{code}");
+            let (k, _) = doom_key_for_outcome("cell_run", &dk, "<cell_exec/>", false);
+            assert!(matches!(d.observe(&k), DoomCheck::Continue));
         }
     }
 
     #[test]
-    fn outcome_key_distinguishes_empty_from_nonempty_glob() {
-        // A non-empty glob between empty ones breaks the streak.
+    fn five_identical_cells_still_trip() {
+        // Same cell run five times in a row, same outcome class → trip.
         let mut d = DoomLoopDetector::new();
-        let (empty_k, _) =
-            doom_key_for_outcome("glob", "<glob pattern=\"x\" matches=\"0\"></glob>", false);
+        let (k, _) = doom_key_for_outcome(
+            "cell_run",
+            "cell_run::print('hello')",
+            "<cell_exec/>",
+            false,
+        );
+        let trip = observe_n(&mut d, &k, 5);
+        assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
+    }
+
+    #[test]
+    fn plan_progression_does_not_trip() {
+        // plan_create → plan_update(01) → plan_update(02) → plan_update(03)
+        // → plan_finish. All "plan" tool, but five distinct fine-grained
+        // keys. Must not trip.
+        let mut d = DoomLoopDetector::new();
+        let ops = [
+            "plan::create::ship-feature::3",
+            "plan::update::01::in_progress",
+            "plan::update::02::in_progress",
+            "plan::update::03::in_progress",
+            "plan::finish::done",
+        ];
+        for dk in &ops {
+            let (k, _) = doom_key_for_outcome("plan", dk, "<plan/>", false);
+            assert!(matches!(d.observe(&k), DoomCheck::Continue));
+        }
+    }
+
+    #[test]
+    fn plan_update_noop_loop_trips() {
+        // The intentional positive case: model keeps calling
+        // plan_update with the *same* (step, status). After 5 it trips.
+        let mut d = DoomLoopDetector::new();
+        let (k, _) = doom_key_for_outcome(
+            "plan",
+            "plan::update::01::in_progress",
+            "<plan/>",
+            false,
+        );
+        let trip = observe_n(&mut d, &k, 5);
+        assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
+    }
+
+    #[test]
+    fn distinct_glob_patterns_do_not_trip() {
+        // With fine-grained keys, five globs with different patterns —
+        // even all empty — do *not* trip. We accept this regression vs
+        // the old coarse design; the old behavior false-positived on
+        // legitimate distinct work (see test-project-skope journals).
+        let mut d = DoomLoopDetector::new();
+        let patterns = ["data/*", "data/**", "src/**/*.py", "tests/*", "docs/**"];
+        for pat in &patterns {
+            let dk = format!("glob::{pat}");
+            let (k, _) = doom_key_for_outcome(
+                "glob",
+                &dk,
+                &format!("<glob pattern=\"{pat}\" matches=\"0\"></glob>"),
+                false,
+            );
+            assert!(matches!(d.observe(&k), DoomCheck::Continue));
+        }
+    }
+
+    #[test]
+    fn five_identical_empty_globs_trip() {
+        // Same pattern, repeatedly empty → genuine stuck loop, must trip.
+        let mut d = DoomLoopDetector::new();
+        let (k, _) = doom_key_for_outcome(
+            "glob",
+            "glob::data/*",
+            "<glob pattern=\"data/*\" matches=\"0\"></glob>",
+            false,
+        );
+        let trip = observe_n(&mut d, &k, 5);
+        assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
+    }
+
+    #[test]
+    fn outcome_class_breaks_streak_for_same_doom_key() {
+        // A non-empty result for the same pattern breaks the empty streak.
+        let mut d = DoomLoopDetector::new();
+        let (empty_k, _) = doom_key_for_outcome(
+            "glob",
+            "glob::x",
+            "<glob pattern=\"x\" matches=\"0\"></glob>",
+            false,
+        );
         let (some_k, _) = doom_key_for_outcome(
             "glob",
-            "<glob pattern=\"y\" matches=\"3\"><path>a</path></glob>",
+            "glob::x",
+            "<glob pattern=\"x\" matches=\"3\"><path>a</path></glob>",
             false,
         );
         d.observe(&empty_k);
@@ -783,20 +876,14 @@ mod tests {
     }
 
     #[test]
-    fn outcome_key_uses_tool_name_so_tools_dont_cross_pollinate() {
-        // Empty glob and empty grep are different keys.
-        let mut d = DoomLoopDetector::new();
-        let (gk, _) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
-        let (rk, _) = doom_key_for_outcome("grep", "<grep matches=\"0\"></grep>", false);
-        d.observe(&gk);
-        d.observe(&rk);
-        assert!(matches!(d.observe(&rk), DoomCheck::Continue));
-    }
-
-    #[test]
     fn five_identical_errors_trip_the_detector() {
         let mut d = DoomLoopDetector::new();
-        let (k, _) = doom_key_for_outcome("read", "<tool_error type=\"not-found\"/>", true);
+        let (k, _) = doom_key_for_outcome(
+            "read",
+            "read::/missing",
+            "<tool_error type=\"not-found\"/>",
+            true,
+        );
         let trip = observe_n(&mut d, &k, 5);
         assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
     }
@@ -804,12 +891,12 @@ mod tests {
     #[test]
     fn five_identical_backlog_reads_trip_the_detector() {
         // Regression: backlog used to be exempt from the doom-loop
-        // detector (and bookkeeping). The exemption is gone; identical
-        // backlog outcomes must trip just like any other tool, but at
-        // the new threshold of 5.
+        // detector. The exemption is gone; identical backlog outcomes
+        // must trip just like any other tool at threshold 5.
         let mut d = DoomLoopDetector::new();
         let (k, _) = doom_key_for_outcome(
             "backlog",
+            "backlog::read::true",
             "<backlog version=\"1\"><open></open></backlog>",
             false,
         );
@@ -818,17 +905,16 @@ mod tests {
     }
 
     #[test]
-    fn alternating_glob_grep_empties_trip_the_cycle_detector() {
-        // ml-intern-style cycle: read → grep → read → grep, all empty.
-        // Neither key alone hits the streak limit, but the cycle
-        // detector catches the alternation.
+    fn alternating_identical_reads_trip_the_cycle_detector() {
+        // Cycle detection still works on the new fine-grained key:
+        // alternating between two specific reads that never change.
         let mut d = DoomLoopDetector::new();
-        let (gk, _) = doom_key_for_outcome("glob", "<glob matches=\"0\"></glob>", false);
-        let (rk, _) = doom_key_for_outcome("grep", "<grep matches=\"0\"></grep>", false);
-        d.observe(&gk);
-        d.observe(&rk);
-        d.observe(&gk);
-        let trip = d.observe(&rk);
+        let (a, _) = doom_key_for_outcome("read", "read::/a", "<read>x</read>", false);
+        let (b, _) = doom_key_for_outcome("read", "read::/b", "<read>y</read>", false);
+        d.observe(&a);
+        d.observe(&b);
+        d.observe(&a);
+        let trip = d.observe(&b);
         assert!(matches!(trip, DoomCheck::Cycle { pattern_len: 2 }));
     }
 }

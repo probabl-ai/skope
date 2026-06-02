@@ -633,10 +633,18 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             format!("total={total_iterations} resets={resets_used}"),
             None,
         ),
-        K::DoomLoop { tool, repeats } => tagged(
+        K::DoomLoop {
+            tool,
+            repeats,
+            key,
+        } => tagged(
             "doom loop",
             Style::Yellow,
-            format!("{tool} ×{repeats}"),
+            if key.is_empty() {
+                format!("{tool} ×{repeats}")
+            } else {
+                format!("{tool} ×{repeats} [{key}]")
+            },
             None,
         ),
         K::Error { message, source } => {

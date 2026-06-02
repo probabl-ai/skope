@@ -1043,7 +1043,9 @@ const renderDoomLoop = (entry) => {
   li.appendChild(makeHeader("doom_loop", entry.ts, entry.id));
   const info = document.createElement("div");
   info.className = "turn-info";
-  info.textContent = `${entry.repeats}× ${entry.tool}`;
+  info.textContent = entry.key
+    ? `${entry.repeats}× ${entry.tool} [${entry.key}]`
+    : `${entry.repeats}× ${entry.tool}`;
   li.appendChild(info);
   return li;
 };
