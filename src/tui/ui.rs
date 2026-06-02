@@ -299,15 +299,19 @@ fn paint_line(out: &mut impl Write, line: &Line, cols: usize, no_color: bool) ->
         }
         let remaining = cols - written;
         let s = take_chars(&span.text, remaining);
+        // Bold makes terminals use the *bright* ANSI slot, which Solarized
+        // repurposes as monotone greys — so only bold uncolored text; colored
+        // spans render in their true normal-slot hue.
+        let emit_bold = span.bold && span.style == Style::Default;
         if !no_color {
             out.queue(SetForegroundColor(style_to_color(span.style)))
                 .ok();
-            if span.bold {
+            if emit_bold {
                 out.queue(SetAttribute(Attribute::Bold)).ok();
             }
         }
         out.queue(Print(&s)).ok();
-        if !no_color && span.bold {
+        if !no_color && emit_bold {
             // Reset bold immediately so it doesn't bleed into the next
             // span (color is reset per-span via SetForegroundColor).
             out.queue(SetAttribute(Attribute::NormalIntensity)).ok();
@@ -360,11 +364,15 @@ fn style_to_color(style: Style) -> Color {
     match style {
         Style::Default => Color::Reset,
         Style::Dim => Color::DarkGrey,
-        Style::Red => Color::Red,
-        Style::Yellow => Color::Yellow,
-        Style::Green => Color::Green,
-        Style::Cyan => Color::Cyan,
-        Style::Magenta => Color::Magenta,
+        // Use the *normal* ANSI slots (crossterm's `Dark*` variants = slots
+        // 1-6), not the bright ones (`Red`/`Green`/… = slots 9-14). Solarized
+        // repurposes the bright slots as monotone greys, which washed every
+        // accent out to "just text".
+        Style::Red => Color::DarkRed,
+        Style::Yellow => Color::DarkYellow,
+        Style::Green => Color::DarkGreen,
+        Style::Cyan => Color::DarkCyan,
+        Style::Magenta => Color::DarkMagenta,
     }
 }
 
@@ -571,6 +579,35 @@ mod tests {
 
     fn line(s: &str) -> Line {
         Line::from_plain(s)
+    }
+
+    #[test]
+    fn colored_bold_span_is_not_brightened() {
+        // A colored + bold span must NOT emit the bold SGR (\x1b[1m), since
+        // bold brightens to Solarized's monotone slots. It must still emit
+        // the cyan foreground code.
+        let l = Line {
+            spans: vec![Span::styled_bold(Style::Cyan, "x")],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        paint_line(&mut out, &l, 80, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(!s.contains("\x1b[1m"), "colored span should not be bold: {s:?}");
+        // DarkCyan = normal ANSI slot 6 (not bright slot 14).
+        assert!(s.contains("\x1b[38;5;6m"), "missing dark-cyan fg: {s:?}");
+    }
+
+    #[test]
+    fn uncolored_bold_span_stays_bold() {
+        // Bold with the default color is pure weight emphasis (no palette
+        // collision), so it should still emit the bold SGR.
+        let l = Line {
+            spans: vec![Span::styled_bold(Style::Default, "x")],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        paint_line(&mut out, &l, 80, false).unwrap();
+        let s = String::from_utf8(out).unwrap();
+        assert!(s.contains("\x1b[1m"), "default bold span should emit bold: {s:?}");
     }
 
     #[test]
