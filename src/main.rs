@@ -97,10 +97,10 @@ struct DaemonArgs {
     #[arg(long)]
     python: Option<PathBuf>,
 
-    /// LLM model id. Defaults to claude-opus-4-7. The Anthropic API key
+    /// LLM model id. Defaults to claude-opus-4-8. The Anthropic API key
     /// is read from ANTHROPIC_API_KEY; if absent, the agent is disabled
     /// and only manual cell_run remains available.
-    #[arg(long, default_value = "claude-opus-4-7")]
+    #[arg(long, default_value = "claude-opus-4-8")]
     model: String,
 
     /// Initial autonomy level: `L2` (default, prompt on dangerous) or
@@ -211,8 +211,12 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
             Ok(key) if !key.is_empty() => {
                 info!(model = %args.model, "agent provider configured");
                 let p: Arc<dyn Provider> = Arc::new(
-                    AnthropicProvider::new(key, args.model.clone())
-                        .context("build Anthropic provider")?,
+                    AnthropicProvider::new(
+                        key,
+                        args.model.clone(),
+                        skope::config::DEFAULT_ANTHROPIC_BASE_URL.to_string(),
+                    )
+                    .context("build Anthropic provider")?,
                 );
                 (Some(p), true)
             }

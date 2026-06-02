@@ -15,7 +15,6 @@ use super::http::{classify_http_status, classify_send_error, classify_validate_s
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
 use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
 
-const API_URL: &str = "https://api.anthropic.com/v1/messages";
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 /// Tight ceiling on the startup credential/model probe. Distinct from
@@ -27,19 +26,25 @@ pub struct AnthropicProvider {
     client: Client,
     api_key: String,
     model: String,
+    /// Base URL of the Messages API; the `/v1/messages` path is appended
+    /// when sending. Configurable so corporate proxies and gateways can
+    /// intercept without code changes.
+    api_url: String,
     max_tokens: u32,
 }
 
 impl AnthropicProvider {
-    pub fn new(api_key: String, model: String) -> Result<Self> {
+    pub fn new(api_key: String, model: String, base_url: String) -> Result<Self> {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .context("build reqwest client")?;
+        let base = base_url.trim_end_matches('/').to_string();
         Ok(Self {
             client,
             api_key,
             model,
+            api_url: format!("{base}/v1/messages"),
             max_tokens: DEFAULT_MAX_TOKENS,
         })
     }
@@ -115,7 +120,7 @@ impl Provider for AnthropicProvider {
         let resp = match tokio::time::timeout(
             std::time::Duration::from_secs(VALIDATE_TIMEOUT_SECS),
             self.client
-                .post(API_URL)
+                .post(&self.api_url)
                 .header("x-api-key", &self.api_key)
                 .header("anthropic-version", API_VERSION)
                 .header("content-type", "application/json")
@@ -168,7 +173,7 @@ impl Provider for AnthropicProvider {
 
         let resp = self
             .client
-            .post(API_URL)
+            .post(&self.api_url)
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", API_VERSION)
             .header("content-type", "application/json")
