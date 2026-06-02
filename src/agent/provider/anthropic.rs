@@ -231,7 +231,7 @@ impl Provider for AnthropicProvider {
                         &mut input_tokens,
                         &mut output_tokens,
                     )
-                    .await;
+                    .await?;
                 }
             }
         }
@@ -262,12 +262,12 @@ async fn handle_sse_data(
     current_tool: &mut Option<PartialTool>,
     input_tokens: &mut Option<u32>,
     output_tokens: &mut Option<u32>,
-) {
+) -> Result<(), ProviderError> {
     let value: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "bad SSE json");
-            return;
+            return Ok(());
         }
     };
     let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -335,8 +335,41 @@ async fn handle_sse_data(
         }
         "content_block_stop" => {
             if let Some(tool) = current_tool.take() {
-                let input =
-                    serde_json::from_str(&tool.json_buf).unwrap_or_else(|_| serde_json::json!({}));
+                // A tool_use block that never received id or name from
+                // content_block_start is unusable downstream. Surface
+                // as Transient and let the retry layer re-stream.
+                if tool.id.is_empty() || tool.name.is_empty() {
+                    warn!(
+                        tool = %tool.name,
+                        id = %tool.id,
+                        "tool_use missing id or name; retrying stream"
+                    );
+                    return Err(ProviderError::Transient(
+                        "anthropic stream: tool_use missing id or name".into(),
+                    ));
+                }
+                let input = if tool.json_buf.trim().is_empty() {
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_str(&tool.json_buf) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // Truncated SSE stream — `partial_json` deltas
+                            // didn't complete a valid JSON value. Surface
+                            // as Transient so the retry layer re-streams
+                            // instead of silently dispatching `{}` (which
+                            // would misattribute the error to the model).
+                            warn!(
+                                error = %e,
+                                tool = %tool.name,
+                                "tool input JSON parse failed; retrying stream"
+                            );
+                            return Err(ProviderError::Transient(format!(
+                                "anthropic stream: tool input parse failed: {e}"
+                            )));
+                        }
+                    }
+                };
                 let _ = events
                     .send(ProviderEvent::ToolUse {
                         id: tool.id,
@@ -374,6 +407,7 @@ async fn handle_sse_data(
         }
         _ => {}
     }
+    Ok(())
 }
 
 fn to_wire_message(m: Message) -> WireMessage {
@@ -399,5 +433,97 @@ fn to_wire_message(m: Message) -> WireMessage {
         })
         .collect();
     WireMessage { role, content }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn truncated_tool_input_propagates_transient() {
+        // content_block_start opens a tool_use with id+name; one
+        // input_json_delta arrives with a partial object; then
+        // content_block_stop fires before the JSON completes. Without
+        // the propagation fix, the agent would dispatch the tool with
+        // `{}`; with the fix, the stream must surface Transient.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tool: Option<PartialTool> = None;
+        let mut it = None;
+        let mut ot = None;
+        handle_sse_data(
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"plan"}}"#,
+            &tx, &mut tool, &mut it, &mut ot,
+        ).await.unwrap();
+        handle_sse_data(
+            r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"action\":"}}"#,
+            &tx, &mut tool, &mut it, &mut ot,
+        ).await.unwrap();
+        let err = handle_sse_data(
+            r#"{"type":"content_block_stop"}"#,
+            &tx,
+            &mut tool,
+            &mut it,
+            &mut ot,
+        )
+        .await
+        .expect_err("stop with truncated json must error");
+        assert!(matches!(err, ProviderError::Transient(_)));
+    }
+
+    #[tokio::test]
+    async fn tool_use_missing_id_propagates_transient() {
+        // Defensive: content_block_start arrives without an id field.
+        // The stop event must refuse rather than dispatch with id="".
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tool: Option<PartialTool> = None;
+        let mut it = None;
+        let mut ot = None;
+        handle_sse_data(
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"plan"}}"#,
+            &tx, &mut tool, &mut it, &mut ot,
+        ).await.unwrap();
+        let err = handle_sse_data(
+            r#"{"type":"content_block_stop"}"#,
+            &tx,
+            &mut tool,
+            &mut it,
+            &mut ot,
+        )
+        .await
+        .expect_err("missing id must error");
+        assert!(matches!(err, ProviderError::Transient(_)));
+    }
+
+    #[tokio::test]
+    async fn zero_arg_tool_dispatches_with_empty_object() {
+        // Regression: a tool that takes no arguments will have an empty
+        // json_buf at stop. We should dispatch with `{}` (legitimate
+        // zero-arg call), not error.
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tool: Option<PartialTool> = None;
+        let mut it = None;
+        let mut ot = None;
+        handle_sse_data(
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_z","name":"finish"}}"#,
+            &tx, &mut tool, &mut it, &mut ot,
+        ).await.unwrap();
+        handle_sse_data(
+            r#"{"type":"content_block_stop"}"#,
+            &tx,
+            &mut tool,
+            &mut it,
+            &mut ot,
+        )
+        .await
+        .unwrap();
+        match rx.try_recv().expect("expected ToolUse") {
+            ProviderEvent::ToolUse { id, name, input } => {
+                assert_eq!(id, "toolu_z");
+                assert_eq!(name, "finish");
+                assert_eq!(input, serde_json::json!({}));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
 }
 

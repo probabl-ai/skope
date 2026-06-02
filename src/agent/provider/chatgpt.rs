@@ -302,7 +302,7 @@ async fn consume_stream(
                 &mut stop_reason,
                 &mut done_sent,
             )
-            .await;
+            .await?;
         }
     }
 
@@ -335,12 +335,12 @@ async fn handle_sse_data(
     output_tokens: &mut Option<u32>,
     stop_reason: &mut Option<String>,
     done_sent: &mut bool,
-) {
+) -> Result<(), ProviderError> {
     let value: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "bad SSE json");
-            return;
+            return Ok(());
         }
     };
     let ty = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -357,10 +357,10 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.added" => {
-            let Some(item) = value.get("item") else { return };
+            let Some(item) = value.get("item") else { return Ok(()) };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
-                return;
+                return Ok(());
             }
             let item_id = item
                 .get("id")
@@ -404,10 +404,10 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.done" => {
-            let Some(item) = value.get("item") else { return };
+            let Some(item) = value.get("item") else { return Ok(()) };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
-                return;
+                return Ok(());
             }
             let item_id = item
                 .get("id")
@@ -436,13 +436,36 @@ async fn handle_sse_data(
                     }
                 }
                 let tool = t.clone();
+                if tool.call_id.is_empty() || tool.name.is_empty() {
+                    warn!(
+                        tool = %tool.name,
+                        call_id = %tool.call_id,
+                        "function_call missing call_id or name; retrying stream"
+                    );
+                    return Err(ProviderError::Transient(
+                        "chatgpt stream: function_call missing call_id or name".into(),
+                    ));
+                }
                 let input: serde_json::Value = if tool.args_buf.trim().is_empty() {
                     serde_json::json!({})
                 } else {
-                    serde_json::from_str(&tool.args_buf).unwrap_or_else(|e| {
-                        warn!(error = %e, tool = %tool.name, "tool arguments JSON parse failed");
-                        serde_json::json!({})
-                    })
+                    match serde_json::from_str(&tool.args_buf) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            // Truncated SSE stream — accumulated arguments
+                            // are not valid JSON. Surface as Transient so
+                            // the retry layer re-streams instead of
+                            // silently dispatching `{}`.
+                            warn!(
+                                error = %e,
+                                tool = %tool.name,
+                                "tool arguments JSON parse failed; retrying stream"
+                            );
+                            return Err(ProviderError::Transient(format!(
+                                "chatgpt stream: function_call arguments parse failed: {e}"
+                            )));
+                        }
+                    }
                 };
                 let _ = events
                     .send(ProviderEvent::ToolUse {
@@ -498,6 +521,7 @@ async fn handle_sse_data(
             // `response.reasoning_summary.text.delta`.
         }
     }
+    Ok(())
 }
 
 fn build_input_items(messages: Vec<Message>) -> Vec<InputItem> {
@@ -652,19 +676,19 @@ mod tests {
         handle_sse_data(
             r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"plan","arguments":""}}"#,
             &tx, &mut tools, &mut tool_order, &mut it, &mut ot, &mut sr, &mut done,
-        ).await;
+        ).await.unwrap();
         handle_sse_data(
             r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"action\":"}"#,
             &tx, &mut tools, &mut tool_order, &mut it, &mut ot, &mut sr, &mut done,
-        ).await;
+        ).await.unwrap();
         handle_sse_data(
             r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"\"list\"}"}"#,
             &tx, &mut tools, &mut tool_order, &mut it, &mut ot, &mut sr, &mut done,
-        ).await;
+        ).await.unwrap();
         handle_sse_data(
             r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"plan"}}"#,
             &tx, &mut tools, &mut tool_order, &mut it, &mut ot, &mut sr, &mut done,
-        ).await;
+        ).await.unwrap();
 
         let ev = rx.try_recv().expect("expected ToolUse event");
         match ev {
@@ -696,7 +720,8 @@ mod tests {
             &mut sr,
             &mut done,
         )
-        .await;
+        .await
+        .unwrap();
         match rx.try_recv().unwrap() {
             ProviderEvent::TextDelta { delta } => assert_eq!(delta, "Hello"),
             other => panic!("unexpected event: {other:?}"),
@@ -715,7 +740,7 @@ mod tests {
         handle_sse_data(
             r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":20}}}"#,
             &tx, &mut tools, &mut order, &mut it, &mut ot, &mut sr, &mut done,
-        ).await;
+        ).await.unwrap();
         assert!(done);
         match rx.try_recv().unwrap() {
             ProviderEvent::Done {
@@ -729,5 +754,32 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_function_call_arguments_propagate_transient() {
+        // Stream cuts off after the open `{` of the arguments — the
+        // `output_item.done` event must surface a Transient error
+        // instead of silently dispatching the tool with `{}`.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools: HashMap<String, PartialTool> = HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        let mut done = false;
+        handle_sse_data(
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"plan","arguments":""}}"#,
+            &tx, &mut tools, &mut order, &mut it, &mut ot, &mut sr, &mut done,
+        ).await.unwrap();
+        handle_sse_data(
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{\"acti"}"#,
+            &tx, &mut tools, &mut order, &mut it, &mut ot, &mut sr, &mut done,
+        ).await.unwrap();
+        let err = handle_sse_data(
+            r#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc_1","call_id":"call_x","name":"plan"}}"#,
+            &tx, &mut tools, &mut order, &mut it, &mut ot, &mut sr, &mut done,
+        ).await.expect_err("truncated args must error");
+        assert!(matches!(err, ProviderError::Transient(_)));
     }
 }

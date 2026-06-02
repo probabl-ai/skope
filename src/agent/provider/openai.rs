@@ -230,7 +230,7 @@ impl Provider for OpenAiProvider {
                     // Some servers send [DONE] before usage; some after.
                     // Either way it's the terminal marker — flush tools
                     // (in case finish_reason wasn't sent) and emit Done.
-                    flush_tools(&mut tools, &events).await;
+                    flush_tools(&mut tools, &events).await?;
                     if !done_sent {
                         let _ = events
                             .send(ProviderEvent::Done {
@@ -251,12 +251,12 @@ impl Provider for OpenAiProvider {
                     &mut output_tokens,
                     &mut stop_reason,
                 )
-                .await;
+                .await?;
             }
         }
 
         if !done_sent && !events.is_closed() {
-            flush_tools(&mut tools, &events).await;
+            flush_tools(&mut tools, &events).await?;
             let _ = events
                 .send(ProviderEvent::Done {
                     stop_reason: stop_reason.unwrap_or_else(|| "end_of_stream".into()),
@@ -279,16 +279,47 @@ struct PartialTool {
     args_buf: String,
 }
 
-async fn flush_tools(tools: &mut Vec<PartialTool>, events: &mpsc::Sender<ProviderEvent>) {
+async fn flush_tools(
+    tools: &mut Vec<PartialTool>,
+    events: &mpsc::Sender<ProviderEvent>,
+) -> Result<(), ProviderError> {
     for t in tools.drain(..) {
+        // A tool_call delta sequence that never delivered `id` or `name`
+        // is unusable downstream: the dispatcher needs both. Treat as a
+        // truncated stream and let the retry layer take another swing.
+        if t.id.is_empty() || t.name.is_empty() {
+            warn!(
+                tool = %t.name,
+                id = %t.id,
+                "tool_call delta missing id or name; retrying stream"
+            );
+            return Err(ProviderError::Transient(
+                "openai stream: tool_call missing id or name".into(),
+            ));
+        }
         // Empty args buffer is valid (zero-arg tool); parse to {}.
         let input: serde_json::Value = if t.args_buf.trim().is_empty() {
             serde_json::json!({})
         } else {
-            serde_json::from_str(&t.args_buf).unwrap_or_else(|e| {
-                warn!(error = %e, tool = %t.name, "tool arguments JSON parse failed; sending empty input");
-                serde_json::json!({})
-            })
+            match serde_json::from_str(&t.args_buf) {
+                Ok(v) => v,
+                Err(e) => {
+                    // The accumulated argument JSON is malformed —
+                    // almost always a truncated SSE stream. Surface as
+                    // Transient so `stream_with_retry` re-issues the
+                    // call instead of dispatching the tool with `{}`
+                    // (which would misattribute the failure to the
+                    // model's tool-input).
+                    warn!(
+                        error = %e,
+                        tool = %t.name,
+                        "tool arguments JSON parse failed; retrying stream"
+                    );
+                    return Err(ProviderError::Transient(format!(
+                        "openai stream: tool_call arguments parse failed: {e}"
+                    )));
+                }
+            }
         };
         let _ = events
             .send(ProviderEvent::ToolUse {
@@ -298,6 +329,7 @@ async fn flush_tools(tools: &mut Vec<PartialTool>, events: &mpsc::Sender<Provide
             })
             .await;
     }
+    Ok(())
 }
 
 async fn handle_sse_data(
@@ -307,12 +339,12 @@ async fn handle_sse_data(
     input_tokens: &mut Option<u32>,
     output_tokens: &mut Option<u32>,
     stop_reason: &mut Option<String>,
-) {
+) -> Result<(), ProviderError> {
     let value: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
         Err(e) => {
             warn!(error = %e, "bad SSE json");
-            return;
+            return Ok(());
         }
     };
     // Usage chunks may have an empty choices array.
@@ -326,14 +358,14 @@ async fn handle_sse_data(
             .and_then(|t| t.as_u64())
             .map(|t| t as u32);
     }
-    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else { return };
+    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else { return Ok(()) };
     if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
         *stop_reason = Some(reason.to_string());
         // finish_reason ends the assistant message; flush any accumulated
         // tool calls so the agent loop sees them before we send Done.
-        flush_tools(tools, events).await;
+        flush_tools(tools, events).await?;
     }
-    let Some(delta) = choice.get("delta") else { return };
+    let Some(delta) = choice.get("delta") else { return Ok(()) };
     if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
         if !text.is_empty() {
             let _ = events
@@ -371,6 +403,7 @@ async fn handle_sse_data(
             }
         }
     }
+    Ok(())
 }
 
 fn build_wire_messages(system: &str, messages: Vec<Message>) -> Vec<WireMessage> {
@@ -572,17 +605,17 @@ mod tests {
         handle_sse_data(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"plan","arguments":"{\""}}]}}]}"#,
             &tx, &mut tools, &mut input_tokens, &mut output_tokens, &mut stop_reason,
-        ).await;
+        ).await.unwrap();
         // Second delta: only argument fragment.
         handle_sse_data(
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"action\":\"list\"}"}}]}}]}"#,
             &tx, &mut tools, &mut input_tokens, &mut output_tokens, &mut stop_reason,
-        ).await;
+        ).await.unwrap();
         // finish_reason flushes tools.
         handle_sse_data(
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
             &tx, &mut tools, &mut input_tokens, &mut output_tokens, &mut stop_reason,
-        ).await;
+        ).await.unwrap();
 
         let ev = rx.try_recv().expect("expected one ToolUse event");
         match ev {
@@ -611,11 +644,65 @@ mod tests {
             &mut ot,
             &mut sr,
         )
-        .await;
+        .await
+        .unwrap();
         match rx.try_recv().unwrap() {
             ProviderEvent::TextDelta { delta } => assert_eq!(delta, "Hello"),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn truncated_tool_arguments_propagate_transient_error() {
+        // Stream cut off mid-arguments: id + name + a partial JSON object,
+        // then finish_reason. The flush must surface a Transient error
+        // rather than silently dispatching the tool with `{}`.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools: Vec<PartialTool> = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        handle_sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_y","type":"function","function":{"name":"plan","arguments":"{\"action\":\"li"}}]}}]}"#,
+            &tx, &mut tools, &mut it, &mut ot, &mut sr,
+        ).await.unwrap();
+        let err = handle_sse_data(
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+            &tx,
+            &mut tools,
+            &mut it,
+            &mut ot,
+            &mut sr,
+        )
+        .await
+        .expect_err("flush of truncated args should error");
+        assert!(matches!(err, ProviderError::Transient(_)));
+    }
+
+    #[tokio::test]
+    async fn tool_call_missing_id_propagates_transient_error() {
+        // Tool delta arrives with name but never an id; flush must
+        // refuse rather than emit a ToolUse with an empty id.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools: Vec<PartialTool> = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        handle_sse_data(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"plan","arguments":"{}"}}]}}]}"#,
+            &tx, &mut tools, &mut it, &mut ot, &mut sr,
+        ).await.unwrap();
+        let err = handle_sse_data(
+            r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
+            &tx,
+            &mut tools,
+            &mut it,
+            &mut ot,
+            &mut sr,
+        )
+        .await
+        .expect_err("flush without id should error");
+        assert!(matches!(err, ProviderError::Transient(_)));
     }
 
     #[tokio::test]
@@ -633,7 +720,8 @@ mod tests {
             &mut ot,
             &mut sr,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(it, Some(12));
         assert_eq!(ot, Some(34));
     }
