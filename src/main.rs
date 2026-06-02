@@ -19,11 +19,31 @@ use skope::tui::{self, SpawnOptions, TuiArgs};
 
 /// skope — LLM-native sandboxed Python session with a plan-first agent.
 #[derive(Debug, Parser)]
-#[command(name = "skope", version, about)]
+#[command(name = "skope", version, about, after_help = HELP_FOOTER)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
 }
+
+const HELP_FOOTER: &str = "\
+Configuration:
+  ~/.skope/config.json     Per-provider `model` + `base_url`, and an
+                           optional `default_provider` for auto-spawned
+                           daemons.
+  ~/.skope/auth/           Per-provider credentials (mode 0600).
+                           Run `skope login chatgpt` to populate
+                           chatgpt.json via OAuth.
+
+Env vars:
+  ANTHROPIC_API_KEY      OPENAI_API_KEY
+  ANTHROPIC_BASE_URL     OPENAI_BASE_URL
+  CHATGPT_BASE_URL       CHATGPT_AUTH_BASE_URL
+  SKOPE_HOME             Override the ~/.skope directory.
+  SKOPE_LOG              Tracing filter (e.g. `debug`).
+
+Setting resolution order (each setting independently):
+  CLI flag  >  env var  >  ~/.skope/config.json  >  built-in default
+";
 
 #[derive(Debug, Subcommand)]
 enum Command {
