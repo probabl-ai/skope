@@ -381,9 +381,9 @@ fn style_to_color(style: Style) -> Color {
 ///
 /// Each entry becomes a "block". Multi-line blocks get a dim `│ ` gutter
 /// on their continuation lines so the block reads as a unit; one-liners
-/// stay bare. Blocks are separated by one blank line. Every logical line
-/// is soft-wrapped at `cols` (the gutter is applied before wrapping so
-/// wrapped continuation lines keep the bar).
+/// stay bare. Blocks are separated by one blank line. Body lines are
+/// soft-wrapped first and the gutter is applied to every resulting row, so
+/// the bar stays unbroken even when text wraps.
 fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
     use crate::fs::journal::EntryKind;
     let mut blocks: Vec<Vec<Line>> = Vec::new();
@@ -443,13 +443,28 @@ fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
     assemble_blocks(blocks, cols)
 }
 
-/// Apply gutters + blank-line separators + wrapping to a list of blocks.
+/// Apply wrapping + gutters + blank-line separators to a list of blocks.
+///
+/// The header (first line) of a multi-line block stays bare; every body row
+/// is wrapped narrow and then gets the `│ ` gutter, so the bar runs unbroken
+/// down all wrapped rows. One-liner blocks pass through bare.
 fn assemble_blocks(blocks: Vec<Vec<Line>>, cols: usize) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let last = blocks.len().saturating_sub(1);
+    let body_cols = cols.saturating_sub(2); // room for the "│ " prefix
     for (i, block) in blocks.into_iter().enumerate() {
-        for line in gutter(block) {
-            out.extend(wrap(line, cols));
+        let is_multi = block.len() > 1;
+        for (j, line) in block.into_iter().enumerate() {
+            if j == 0 || !is_multi {
+                // Header (or a one-liner block): bare, wrapped at full width.
+                out.extend(wrap(line, cols));
+            } else {
+                // Continuation: wrap narrow, then bar EVERY wrapped row so the
+                // vertical line stays unbroken when text wraps.
+                for w in wrap(line, body_cols) {
+                    out.push(with_gutter(w));
+                }
+            }
         }
         // Blank line between blocks, but not after the final one (so the
         // transcript tail hugs the input separator).
@@ -460,25 +475,12 @@ fn assemble_blocks(blocks: Vec<Vec<Line>>, cols: usize) -> Vec<Line> {
     out
 }
 
-/// Add a dim `│ ` gutter to the continuation lines of a multi-line
-/// block. The first line (the header / title) stays bare. One-liners
-/// pass through unchanged.
-fn gutter(block: Vec<Line>) -> Vec<Line> {
-    if block.len() <= 1 {
-        return block;
-    }
-    let mut out = Vec::with_capacity(block.len());
-    for (i, mut line) in block.into_iter().enumerate() {
-        if i == 0 {
-            out.push(line);
-        } else {
-            let mut spans = Vec::with_capacity(line.spans.len() + 1);
-            spans.push(Span::styled(Style::Dim, "│ ".to_string()));
-            spans.append(&mut line.spans);
-            out.push(Line { spans });
-        }
-    }
-    out
+/// Prefix one already-wrapped row with the dim `│ ` gutter.
+fn with_gutter(mut line: Line) -> Line {
+    let mut spans = Vec::with_capacity(line.spans.len() + 1);
+    spans.push(Span::styled(Style::Dim, "│ ".to_string()));
+    spans.append(&mut line.spans);
+    Line { spans }
 }
 
 /// Soft-wrap a single logical line at `cols`, breaking on word boundaries
@@ -669,21 +671,42 @@ mod tests {
     }
 
     #[test]
-    fn gutter_skips_one_liners() {
-        let block = vec![line("just one")];
-        let out = gutter(block);
+    fn one_liner_block_stays_bare() {
+        let out = assemble_blocks(vec![vec![line("just one")]], 80);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].plain_text(), "just one");
+        assert!(!out[0].plain_text().contains('│'));
     }
 
     #[test]
-    fn gutter_bars_continuation_lines() {
+    fn continuation_lines_get_bars() {
         let block = vec![line("header"), line("body1"), line("body2")];
-        let out = gutter(block);
+        let out = assemble_blocks(vec![block], 80);
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].plain_text(), "header"); // header bare
         assert!(out[1].plain_text().starts_with("│ "));
         assert!(out[2].plain_text().starts_with("│ "));
+    }
+
+    #[test]
+    fn wrapped_continuation_keeps_bar() {
+        // A continuation line long enough to wrap must carry the gutter on
+        // EVERY wrapped row, not just the first — otherwise the vertical
+        // line breaks where text wraps.
+        let body = "word ".repeat(20); // ~100 cols of text
+        let block = vec![line("header"), line(body.trim())];
+        let out = assemble_blocks(vec![block], 20);
+        // Header bare, then ≥2 wrapped body rows, all barred.
+        assert_eq!(out[0].plain_text(), "header");
+        let body_rows = &out[1..];
+        assert!(body_rows.len() >= 2, "expected wrapping: {body_rows:?}");
+        for row in body_rows {
+            assert!(
+                row.plain_text().starts_with("│ "),
+                "wrapped row lost its bar: {:?}",
+                row.plain_text()
+            );
+        }
     }
 
     #[test]
