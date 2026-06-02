@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod backlog;
+pub mod config;
 pub mod core;
 pub mod files;
 pub mod fs;
@@ -15,5 +16,6 @@ pub mod permissions;
 pub mod plans;
 pub mod scripts;
 pub mod snapshots;
+pub mod store;
 pub mod transport;
 pub mod tui;

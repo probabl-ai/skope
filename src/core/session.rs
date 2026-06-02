@@ -338,7 +338,19 @@ struct Inner {
     broadcast: broadcast::Sender<Entry>,
     live: broadcast::Sender<LiveEvent>,
     kernel: KernelHandle,
-    provider: Option<Arc<dyn Provider>>,
+    /// Wrapped in a mutex so the background startup probe can clear the
+    /// provider on a permanent error without rebuilding `SessionHandle`.
+    /// Reads happen once per `AgentRun`, so an uncontended `std::Mutex`
+    /// is cheaper than dragging in `arc-swap` (which can't hold a
+    /// `dyn Trait` directly anyway: `RefCnt` requires `Sized`).
+    provider: std::sync::Mutex<Option<Arc<dyn Provider>>>,
+    /// Latest `AgentProviderStatus` we've emitted. Cached because
+    /// `tokio::sync::broadcast` does not replay history to subscribers
+    /// that connect after the send — the WS driver reads this on every
+    /// new connection and forwards it before entering the main loop.
+    /// Stored as `Option<LiveEvent>` so the variant fields stay in one
+    /// place (no parallel struct to keep in sync with `LiveEvent`).
+    last_provider_status: std::sync::Mutex<Option<LiveEvent>>,
     /// Single-slot Python execution lock, shared between `cell_run` and
     /// `script_run`. A running script blocks a cell, and vice versa.
     cell_in_flight: AtomicBool,
@@ -397,7 +409,8 @@ impl SessionHandle {
                 broadcast: tx,
                 live: live_tx,
                 kernel,
-                provider,
+                provider: std::sync::Mutex::new(provider),
+                last_provider_status: std::sync::Mutex::new(None),
                 cell_in_flight: AtomicBool::new(false),
                 current_script: Mutex::new(None),
                 agent_in_flight: AtomicBool::new(false),
@@ -678,12 +691,33 @@ impl SessionHandle {
         &self.inner.kernel
     }
 
-    pub fn provider(&self) -> Option<&Arc<dyn Provider>> {
-        self.inner.provider.as_ref()
+    pub fn provider(&self) -> Option<Arc<dyn Provider>> {
+        self.inner.provider.lock().ok()?.clone()
+    }
+
+    /// Drop the provider — used when startup validation reports a
+    /// permanent error (e.g. invalid API key). Subsequent `AgentRun`
+    /// ops will see `None` and return a configured-but-disabled error.
+    pub fn disable_provider(&self) {
+        if let Ok(mut g) = self.inner.provider.lock() {
+            *g = None;
+        }
     }
 
     pub fn subscribe_live(&self) -> broadcast::Receiver<LiveEvent> {
         self.inner.live.subscribe()
+    }
+
+    /// Most recently emitted `AgentProviderStatus`, if any. The WS driver
+    /// calls this on every new connection and forwards the event before
+    /// entering the recv loop, so late subscribers see the current agent
+    /// state instead of having to wait for the next `AgentRun`.
+    pub fn current_provider_status(&self) -> Option<LiveEvent> {
+        self.inner
+            .last_provider_status
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
     }
 
     /// Reserve the kernel for one cell. Returns `false` if another cell is
@@ -697,6 +731,11 @@ impl SessionHandle {
     }
 
     pub fn emit_live(&self, ev: LiveEvent) {
+        if matches!(ev, LiveEvent::AgentProviderStatus { .. }) {
+            if let Ok(mut g) = self.inner.last_provider_status.lock() {
+                *g = Some(ev.clone());
+            }
+        }
         let _ = self.inner.live.send(ev);
     }
 

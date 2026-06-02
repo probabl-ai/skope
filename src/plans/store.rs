@@ -1,194 +1,33 @@
-//! On-disk plan store.
+//! On-disk plan store: `.skope/sessions/<session-id>/plan.md`.
 //!
-//! Wraps `.skope/sessions/<session-id>/plan.md` with:
-//! - lazy load (parse on first access; cached in-memory afterward),
-//! - atomic write (`tempfile + rename`),
-//! - mtime-based stale-read detection so external edits can't be
-//!   silently clobbered.
-//!
-//! The `Plan` returned by `load`/`current` is a *snapshot*. Callers
-//! mutate by computing a new `Plan` and calling `save`, which re-checks
-//! the on-disk mtime against what the store last observed.
+//! `PlanStore` is a thin alias over the generic [`MarkdownStore`]; the
+//! lazy-load + atomic-write + stale-read machinery lives in `crate::store`.
+//! The `Plan` returned by `load`/`current` is a *snapshot*. Callers mutate
+//! by computing a new `Plan` and calling `save`, which re-checks the
+//! on-disk mtime against what the store last observed.
 
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::SystemTime;
-
-use thiserror::Error;
-
-use crate::plans::parse::{parse, ParseResult};
+use crate::plans::parse::parse;
 use crate::plans::render::render;
 use crate::plans::types::{Plan, PlanWarning};
+use crate::store::{MarkdownDoc, MarkdownStore, StoreError};
 
-#[derive(Debug, Error)]
-pub enum PlanStoreError {
-    #[error("plan file IO failed: {0}")]
-    Io(#[from] std::io::Error),
-    #[error("plan.md was modified externally; re-read before writing")]
-    Stale,
-}
+pub type PlanStore = MarkdownStore<Plan>;
+pub type PlanStoreError = StoreError;
 
-pub struct PlanStore {
-    path: PathBuf,
-    state: Mutex<State>,
-}
+impl MarkdownDoc for Plan {
+    type Warning = PlanWarning;
 
-#[derive(Default)]
-struct State {
-    /// `None` until first `load()`; `Some` afterward.
-    loaded: Option<LoadedPlan>,
-}
-
-#[derive(Clone)]
-struct LoadedPlan {
-    plan: Plan,
-    warnings: Vec<PlanWarning>,
-    /// mtime observed at load/save time. `None` means the file does not
-    /// exist (no plan yet).
-    mtime: Option<SystemTime>,
-}
-
-impl PlanStore {
-    pub fn at(path: PathBuf) -> Self {
-        Self {
-            path,
-            state: Mutex::new(State::default()),
-        }
+    fn parse(text: &str) -> (Self, Vec<PlanWarning>) {
+        let r = parse(text);
+        (r.plan, r.warnings)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    fn render(&self) -> String {
+        render(self)
     }
 
-    /// Returns `true` if `plan.md` exists on disk right now.
-    pub fn exists(&self) -> bool {
-        self.path.exists()
-    }
-
-    /// Read the plan from disk (or return an empty one if the file does
-    /// not exist). Caches the result.
-    pub fn load(&self) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let (plan, warnings, mtime) = match fs::read_to_string(&self.path) {
-            Ok(s) => {
-                let ParseResult { plan, warnings } = parse(&s);
-                let mtime = fs::metadata(&self.path)
-                    .ok()
-                    .and_then(|m| m.modified().ok());
-                (plan, warnings, mtime)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Plan::default(), Vec::new(), None)
-            }
-            Err(e) => return Err(PlanStoreError::Io(e)),
-        };
-        state.loaded = Some(LoadedPlan {
-            plan: plan.clone(),
-            warnings: warnings.clone(),
-            mtime,
-        });
-        Ok((plan, warnings))
-    }
-
-    /// Current cached plan + warnings. Loads from disk on first access.
-    pub fn current(&self) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
-        {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(l) = state.loaded.as_ref() {
-                return Ok((l.plan.clone(), l.warnings.clone()));
-            }
-        }
-        self.load()
-    }
-
-    /// Atomically write `plan` to disk. Errors with `Stale` if the file's
-    /// mtime advanced past what we last observed (someone — probably a
-    /// human editor — saved their own changes since we read).
-    pub fn save(&self, plan: &Plan) -> Result<(), PlanStoreError> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let observed_mtime = state.loaded.as_ref().and_then(|l| l.mtime);
-        let on_disk_mtime = fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        match (observed_mtime, on_disk_mtime) {
-            (Some(seen), Some(now)) if now > seen => return Err(PlanStoreError::Stale),
-            (None, Some(_)) => return Err(PlanStoreError::Stale),
-            _ => {}
-        }
-
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let body = render(plan);
-        let mut tmp = self.path.clone();
-        let file_name = tmp
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "plan.md".into());
-        tmp.set_file_name(format!(".{file_name}.tmp"));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-
-        let new_mtime = fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        state.loaded = Some(LoadedPlan {
-            plan: plan.clone(),
-            warnings: Vec::new(),
-            mtime: new_mtime,
-        });
-        Ok(())
-    }
-
-    /// Atomically write raw markdown to `plan.md`, re-parse it, and refresh
-    /// the cache + observed mtime. Used when a user edits the plan through
-    /// the approval UI: the markdown is the source of truth, so we do not
-    /// run the stale-read guard (the user is the one writing).
-    pub fn save_markdown(
-        &self,
-        markdown: &str,
-    ) -> Result<(Plan, Vec<PlanWarning>), PlanStoreError> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut tmp = self.path.clone();
-        let file_name = tmp
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "plan.md".into());
-        tmp.set_file_name(format!(".{file_name}.tmp"));
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(markdown.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-
-        let ParseResult { plan, warnings } = parse(markdown);
-        let mtime = fs::metadata(&self.path)
-            .ok()
-            .and_then(|m| m.modified().ok());
-        state.loaded = Some(LoadedPlan {
-            plan: plan.clone(),
-            warnings: warnings.clone(),
-            mtime,
-        });
-        Ok((plan, warnings))
-    }
-
-    /// Forget the cached plan; the next `current()` reloads from disk.
-    /// Used after the agent observes an externally-edited file.
-    pub fn invalidate(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.loaded = None;
+    fn file_name() -> &'static str {
+        "plan.md"
     }
 }
 
@@ -196,7 +35,10 @@ impl PlanStore {
 mod tests {
     use super::*;
     use crate::plans::types::{PlanStep, StepStatus};
+    use std::fs;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 

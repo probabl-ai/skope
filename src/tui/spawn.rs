@@ -31,9 +31,12 @@ use crate::fs::session::WorkspacePaths;
 /// not set here falls through to the daemon's own defaults.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
+    pub session: Option<String>,
     pub python: Option<PathBuf>,
     pub http: Option<std::net::SocketAddr>,
     pub model: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
     pub autonomy: Option<String>,
     pub debug: bool,
     /// Override the binary used to start the daemon. Defaults to
@@ -88,7 +91,7 @@ impl DaemonChild {
                 self.shut_down = true;
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
         }
         // Last-chance re-check: the deadline + the liveness probe race;
         // a process that exited 1ms before the deadline fires would
@@ -150,6 +153,9 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
 
+    if let Some(session) = &options.session {
+        cmd.arg("--session").arg(session);
+    }
     if let Some(python) = &options.python {
         cmd.arg("--python").arg(python);
     }
@@ -158,6 +164,12 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
     }
     if let Some(model) = &options.model {
         cmd.arg("--model").arg(model);
+    }
+    if let Some(provider) = &options.provider {
+        cmd.arg("--provider").arg(provider);
+    }
+    if let Some(base_url) = &options.base_url {
+        cmd.arg("--base-url").arg(base_url);
     }
     if let Some(autonomy) = &options.autonomy {
         cmd.arg("--autonomy").arg(autonomy);
@@ -189,41 +201,35 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
     // anyway.
     drop(child);
 
-    // Poll for the lock file AND the UDS socket to be ready. The
-    // daemon writes the lock during bootstrap (in `acquire()`) but the
-    // actual `UnixListener::bind` happens slightly later in
-    // `core::run`, so the lock appearing is not sufficient — we'd race
-    // and get ENOENT on `connect`. Wait until both the file is on disk
-    // and a probe connect succeeds.
+    // Poll for the lock + socket file to appear. The daemon writes the
+    // lock during bootstrap (in `acquire()`) and `UnixListener::bind`
+    // creates the socket file once the listener in `core::run` is ready
+    // to accept. We deliberately don't probe-connect here: that opened
+    // an extra UDS connection per spawn, churned a half-completed WS
+    // handshake on the daemon side, and showed up as a spurious
+    // `ws handshake failed` warning in the daemon log. The caller's own
+    // `connect()` does the real handshake.
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut last_lock: Option<LockFile> = None;
     loop {
-        if last_lock.is_none() {
-            match LockFile::read(&paths) {
-                Ok(Some(lock)) if pid_is_alive(lock.pid) => {
-                    last_lock = Some(lock);
+        match LockFile::read(&paths) {
+            Ok(Some(lock)) if pid_is_alive(lock.pid) => {
+                let sock_abs = if lock.sock.is_absolute() {
+                    lock.sock.clone()
+                } else {
+                    workspace.join(&lock.sock)
+                };
+                if sock_abs.exists() {
+                    info!(pid = lock.pid, sock = %sock_abs.display(), "daemon ready");
+                    return Ok(DaemonChild {
+                        pid: lock.pid,
+                        workspace: workspace.to_path_buf(),
+                        log_path,
+                        shut_down: false,
+                    });
                 }
-                Ok(_) => {}
-                Err(e) => debug!(error = %e, "lock read error during spawn poll"),
             }
-        }
-        if let Some(lock) = &last_lock {
-            // Resolve the lock's `sock` against the workspace so a
-            // relative path from `--workspace .` still works.
-            let sock_abs = if lock.sock.is_absolute() {
-                lock.sock.clone()
-            } else {
-                workspace.join(&lock.sock)
-            };
-            if sock_abs.exists() && std::os::unix::net::UnixStream::connect(&sock_abs).is_ok() {
-                info!(pid = lock.pid, sock = %sock_abs.display(), "daemon ready");
-                return Ok(DaemonChild {
-                    pid: lock.pid,
-                    workspace: workspace.to_path_buf(),
-                    log_path,
-                    shut_down: false,
-                });
-            }
+            Ok(_) => {}
+            Err(e) => debug!(error = %e, "lock read error during spawn poll"),
         }
         if Instant::now() >= deadline {
             let tail = tail_log(&log_path, 50);
@@ -233,7 +239,7 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
                 tail
             );
         }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

@@ -165,29 +165,160 @@ fn bold_field(line: &str) -> Option<(String, String)> {
     Some((label, value))
 }
 
+/// Light markdown rendering for agent messages: split on newlines, apply
+/// per-line styling (headings, bullets, indented code) and inline spans
+/// (`**bold**`, `` `code` ``). One source line → one `Line`. Empty lines
+/// pass through as `Line::default()` so the gutter step renders paragraph
+/// breaks as connected blank rows. Single-pass — cheap enough to call on
+/// every streaming token.
+pub fn agent_text_lines(text: &str) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    for raw in text.lines() {
+        out.push(agent_text_line(raw));
+    }
+    if out.is_empty() {
+        out.push(Line::default());
+    }
+    out
+}
+
+fn agent_text_line(raw: &str) -> Line {
+    let line = raw.trim_end_matches(['\r']);
+    if line.trim().is_empty() {
+        return Line::default();
+    }
+    // Indented code block (4 spaces or a tab at the very start).
+    if line.starts_with("    ") || line.starts_with('\t') {
+        return Line::from_styled(Style::Dim, line.to_string());
+    }
+    // Headings — drop the `#` markers, keep the rest styled.
+    if let Some(rest) = line.strip_prefix("### ") {
+        return Line::from_styled_bold(Style::Cyan, rest.to_string());
+    }
+    if let Some(rest) = line.strip_prefix("## ") {
+        return Line::from_styled_bold(Style::Magenta, rest.to_string());
+    }
+    if let Some(rest) = line.strip_prefix("# ") {
+        return Line::from_styled_bold(Style::Magenta, rest.to_string());
+    }
+    // Unordered list: `- ` / `* ` → `• `.
+    let bullet = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "));
+    if let Some(rest) = bullet {
+        let mut l = Line::default();
+        l.push(Span::plain("• ".to_string()));
+        for span in parse_inline_spans(rest) {
+            l.push(span);
+        }
+        return l;
+    }
+    Line {
+        spans: parse_inline_spans(line),
+    }
+}
+
+/// Parse inline `**bold**` and `` `code` `` spans. Unclosed delimiters are
+/// treated as plain text. No escapes, no nesting — kept intentionally small.
+fn parse_inline_spans(s: &str) -> Vec<Span> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut buf = String::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < s.len() {
+        if bytes[i] == b'*' && i + 1 < s.len() && bytes[i + 1] == b'*' {
+            if let Some(rel) = s[i + 2..].find("**") {
+                if !buf.is_empty() {
+                    out.push(Span::plain(std::mem::take(&mut buf)));
+                }
+                let inner = &s[i + 2..i + 2 + rel];
+                out.push(Span::styled_bold(Style::Default, inner.to_string()));
+                i += 2 + rel + 2;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            if let Some(rel) = s[i + 1..].find('`') {
+                if !buf.is_empty() {
+                    out.push(Span::plain(std::mem::take(&mut buf)));
+                }
+                let inner = &s[i + 1..i + 1 + rel];
+                out.push(Span::styled(Style::Yellow, inner.to_string()));
+                i += 1 + rel + 1;
+                continue;
+            }
+        }
+        // Append next char (UTF-8 aware).
+        let ch = s[i..].chars().next().expect("byte index inside str");
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    if !buf.is_empty() {
+        out.push(Span::plain(buf));
+    }
+    if out.is_empty() {
+        out.push(Span::plain(String::new()));
+    }
+    out
+}
+
+/// Threshold past which long content (commit messages, plan summaries,
+/// permission scopes, etc.) gets extracted onto its own body line. Below
+/// the threshold it stays inline next to the tag.
+const INLINE_BODY_BUDGET: usize = 60;
+
+/// Render a tool-call entry as `[tag] inline-summary` followed by an
+/// optional body. The body becomes one `Line` per source line so the
+/// existing `gutter()` in `ui.rs` adds `│ ` to continuation rows.
+fn tagged(label: &str, style: Style, summary: impl Into<String>, body: Option<&str>) -> Vec<Line> {
+    let mut head = Line::default();
+    head.push(Span::styled_bold(style, format!("[{label}]")));
+    let summary = summary.into();
+    if !summary.is_empty() {
+        head.push(Span::plain(format!(" {summary}")));
+    }
+    let mut out = vec![head];
+    if let Some(text) = body.filter(|s| !s.trim().is_empty()) {
+        for raw in text.lines() {
+            if raw.trim().is_empty() {
+                out.push(Line::default());
+            } else {
+                out.push(Line::from_plain(raw.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// `true` when `s` is long enough or multi-line enough to warrant moving
+/// it onto its own body line instead of inlining next to the tag.
+fn needs_body(s: &str) -> bool {
+    s.contains('\n') || s.chars().count() > INLINE_BODY_BUDGET
+}
+
 /// Render one journal entry into one or more lines.
 pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
     use EntryKind as K;
     let id = short_id(&entry.id);
     match &entry.kind {
         K::UserIntent { text } => vec![prefixed("> user", Style::Magenta, text)],
-        K::AgentText { text } => vec![prefixed("agent", Style::Cyan, text)],
+        K::AgentText { text } => agent_text_block(text),
         K::AgentReasoning { text } => {
             if expanded.contains(&entry.id) {
-                let mut out = vec![Line::from_styled(
-                    Style::Dim,
-                    format!("agent (reasoning, {id})"),
-                )];
+                let mut out =
+                    tagged("reasoning", Style::Dim, format!("{id}"), None);
                 for ln in text.lines() {
-                    out.push(Line::from_plain(format!("  {ln}")));
+                    out.push(Line::from_styled(Style::Dim, ln.to_string()));
                 }
                 out
             } else {
                 let n = text.lines().count();
-                vec![Line::from_styled(
+                tagged(
+                    "reasoning",
                     Style::Dim,
-                    format!("agent (reasoning, {n} lines, /show {id})"),
-                )]
+                    format!("{n} lines · /show {id}"),
+                    None,
+                )
             }
         }
         K::AgentTurn {
@@ -222,7 +353,7 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             language,
             code,
         } => {
-            let mut out = vec![Line::from_styled(
+            let mut out = vec![Line::from_styled_bold(
                 Style::Dim,
                 format!("[cell {} {language} · running]", short_id(cell_id)),
             )];
@@ -237,10 +368,12 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             code,
             envelope,
         } => format_cell_exec(cell_id, language, code, envelope),
-        K::CellAborted { cell_id, reason } => vec![Line::from_styled(
+        K::CellAborted { cell_id, reason } => tagged(
+            &format!("cell {} aborted", short_id(cell_id)),
             Style::Red,
-            format!("cell {} aborted · {reason}", short_id(cell_id)),
-        )],
+            String::new(),
+            Some(reason),
+        ),
         K::ScriptStarted {
             script_id,
             path,
@@ -251,21 +384,27 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             } else {
                 format!(" {}", args.join(" "))
             };
-            vec![Line::from_styled(
+            tagged(
+                &format!("script {}", short_id(script_id)),
                 Style::Dim,
-                format!("[script {} {path}{argstr}]", short_id(script_id)),
-            )]
+                format!("{path}{argstr}"),
+                None,
+            )
         }
         K::ScriptExec {
             script_id, path, ..
-        } => vec![Line::from_styled(
+        } => tagged(
+            &format!("script {}", short_id(script_id)),
             Style::Dim,
-            format!("script {} {path} · done", short_id(script_id)),
-        )],
-        K::ScriptAborted { script_id, reason } => vec![Line::from_styled(
+            format!("{path} · done"),
+            None,
+        ),
+        K::ScriptAborted { script_id, reason } => tagged(
+            &format!("script {} aborted", short_id(script_id)),
             Style::Red,
-            format!("script {} aborted · {reason}", short_id(script_id)),
-        )],
+            String::new(),
+            Some(reason),
+        ),
         K::FileRead {
             path,
             returned_lines,
@@ -274,52 +413,64 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             ..
         } => {
             let trunc = if *truncated { " (truncated)" } else { "" };
-            vec![Line::from_styled(
+            tagged(
+                "read",
                 Style::Dim,
-                format!("read {path} · {returned_lines}/{total_lines} lines{trunc}"),
-            )]
+                format!("{path} · {returned_lines}/{total_lines} lines{trunc}"),
+                None,
+            )
         }
         K::FileCreated {
             path,
             bytes_written,
             lines_added,
             ..
-        } => vec![Line::from_styled(
+        } => tagged(
+            "create",
             Style::Green,
-            format!("created {path} · +{lines_added} lines, {bytes_written}B"),
-        )],
+            format!("{path} · +{lines_added} lines, {bytes_written}B"),
+            None,
+        ),
         K::FileEdited {
             path,
             lines_added,
             lines_removed,
             ..
-        } => vec![Line::from_styled(
-            Style::Default,
-            format!("edited {path} · +{lines_added} -{lines_removed}"),
-        )],
+        } => tagged(
+            "edit",
+            Style::Cyan,
+            format!("{path} · +{lines_added} -{lines_removed}"),
+            None,
+        ),
         K::FileDeleted {
             path,
             lines_removed,
             ..
-        } => vec![Line::from_styled(
+        } => tagged(
+            "delete",
             Style::Red,
-            format!("deleted {path} · -{lines_removed}"),
-        )],
-        K::FileMoved { from, to, .. } => vec![Line::from_styled(
-            Style::Default,
-            format!("moved {from} → {to}"),
-        )],
+            format!("{path} · -{lines_removed}"),
+            None,
+        ),
+        K::FileMoved { from, to, .. } => tagged(
+            "move",
+            Style::Cyan,
+            format!("{from} → {to}"),
+            None,
+        ),
         K::Glob {
             pattern,
             matches,
             truncated,
-        } => vec![Line::from_styled(
+        } => tagged(
+            "glob",
             Style::Dim,
             format!(
-                "glob {pattern} · {matches} matches{}",
+                "{pattern} · {matches} matches{}",
                 if *truncated { " (truncated)" } else { "" }
             ),
-        )],
+            None,
+        ),
         K::Grep {
             pattern,
             path,
@@ -330,13 +481,15 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
                 .as_ref()
                 .map(|p| format!(" in {p}"))
                 .unwrap_or_default();
-            vec![Line::from_styled(
+            tagged(
+                "grep",
                 Style::Dim,
                 format!(
-                    "grep /{pattern}/{in_path} · {matches} hits{}",
+                    "/{pattern}/{in_path} · {matches} hits{}",
                     if *truncated { " (truncated)" } else { "" }
                 ),
-            )]
+                None,
+            )
         }
         K::PermissionRequest {
             request_id,
@@ -352,25 +505,22 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
                 } else {
                     "create"
                 };
-                return vec![Line::from_styled(
+                return tagged(
+                    &format!("plan {verb}"),
                     Style::Yellow,
-                    format!("[plan {verb}] approval requested — see plan window"),
-                )];
+                    "approval requested — see plan window",
+                    None,
+                );
             }
-            let mut out = vec![Line {
-                spans: vec![
-                    Span::styled(Style::Yellow, "[perm "),
-                    Span::styled(Style::Yellow, short_id(request_id)),
-                    Span::styled(Style::Yellow, "] "),
-                    Span::plain(format!("{tool} · {scope}")),
-                ],
-            }];
-            if let Some(r) = rationale {
-                out.push(Line::from_styled(Style::Dim, format!("  {r}")));
-            }
+            let mut out = tagged(
+                &format!("perm {}", short_id(request_id)),
+                Style::Yellow,
+                format!("{tool} · {scope}"),
+                rationale.as_deref(),
+            );
             out.push(Line::from_styled(
                 Style::Dim,
-                "  [a]llow once  [s]ession  [w]always  [d]eny".to_string(),
+                "[a]llow once  [s]ession  [w]always  [d]eny".to_string(),
             ));
             out
         }
@@ -385,91 +535,116 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
                 crate::fs::journal::PermissionDecisionKind::Deny => Style::Red,
                 _ => Style::Green,
             };
-            vec![Line::from_styled(
-                style,
-                format!(
-                    "perm {} · {tool} · {scope} → {} ({actor})",
-                    short_id(request_id),
-                    crate::tui::state::App::decision_label(*decision),
-                ),
-            )]
+            let label = crate::tui::state::App::decision_label(*decision);
+            if needs_body(scope) {
+                tagged(
+                    &format!("perm {}", short_id(request_id)),
+                    style,
+                    format!("{tool} → {label} ({actor})"),
+                    Some(scope),
+                )
+            } else {
+                tagged(
+                    &format!("perm {}", short_id(request_id)),
+                    style,
+                    format!("{tool} · {scope} → {label} ({actor})"),
+                    None,
+                )
+            }
         }
-        K::AutonomyChanged { from, to } => vec![Line::from_styled(
-            Style::Dim,
-            format!("autonomy {from} → {to}"),
-        )],
+        K::AutonomyChanged { from, to } => tagged(
+            "autonomy",
+            Style::Cyan,
+            format!("{from} → {to}"),
+            None,
+        ),
         K::PlanCreated {
             goal,
             step_count,
             version,
             ..
-        } => vec![Line::from_styled(
-            Style::Default,
-            format!("plan v{version} · {step_count} steps · {goal}"),
-        )],
+        } => {
+            let summary = format!("{step_count} steps");
+            let body = if goal.is_empty() { None } else { Some(goal.as_str()) };
+            tagged(&format!("plan v{version}"), Style::Green, summary, body)
+        }
         K::PlanUpdated {
             step_id, from, to, ..
-        } => vec![Line::from_styled(
-            Style::Default,
-            format!("plan step {step_id}: {from} → {to}"),
-        )],
-        K::PlanFinished { summary } => vec![Line::from_styled(
+        } => tagged(
+            "plan",
+            Style::Cyan,
+            format!("step {step_id}: {from} → {to}"),
+            None,
+        ),
+        K::PlanFinished { summary } => tagged(
+            "plan ✓ finished",
             Style::Green,
-            format!("plan finished · {summary}"),
-        )],
-        K::BacklogAdded { id, item, .. } => vec![Line::from_styled(
+            String::new(),
+            Some(summary),
+        ),
+        K::BacklogAdded { id, item, .. } => tagged(
+            &format!("backlog +{id}"),
             Style::Default,
-            format!("backlog +{id} · {item}"),
-        )],
-        K::BacklogDropped { id, reason } => vec![Line::from_styled(
+            String::new(),
+            Some(item),
+        ),
+        K::BacklogDropped { id, reason } => tagged(
+            &format!("backlog -{id}"),
             Style::Dim,
-            format!("backlog -{id} · {reason}"),
-        )],
-        K::BacklogRead { open, dropped } => vec![Line::from_styled(
+            String::new(),
+            Some(reason),
+        ),
+        K::BacklogRead { open, dropped } => tagged(
+            "backlog read",
             Style::Dim,
-            format!("backlog read · {open} open / {dropped} dropped"),
-        )],
+            format!("{open} open / {dropped} dropped"),
+            None,
+        ),
         K::GitCommit {
             short_sha, message, ..
-        } => vec![Line::from_styled(
-            Style::Dim,
-            format!("git {short_sha} · {message}"),
-        )],
-        K::GitCommitFailed { reason, .. } => vec![Line::from_styled(
+        } => tagged(
+            &format!("git {short_sha}"),
+            Style::Cyan,
+            String::new(),
+            Some(message),
+        ),
+        K::GitCommitFailed { reason, .. } => tagged(
+            "git failed",
             Style::Yellow,
-            format!("git commit failed · {reason}"),
-        )],
-        K::SkillLoaded { name } => vec![Line::from_styled(
-            Style::Dim,
-            format!("skill loaded · {name}"),
-        )],
+            String::new(),
+            Some(reason),
+        ),
+        K::SkillLoaded { name } => tagged("skill", Style::Dim, name.clone(), None),
         K::TurnBudgetReset {
             iterations_used,
             resets_remaining,
-        } => vec![Line::from_styled(
+        } => tagged(
+            "budget reset",
             Style::Yellow,
-            format!("turn budget reset · used={iterations_used} resets_left={resets_remaining}"),
-        )],
+            format!("used={iterations_used} resets_left={resets_remaining}"),
+            None,
+        ),
         K::TurnBudgetExhausted {
             total_iterations,
             resets_used,
-        } => vec![Line::from_styled(
+        } => tagged(
+            "budget exhausted",
             Style::Yellow,
-            format!("turn budget exhausted · total={total_iterations} resets={resets_used}"),
-        )],
-        K::DoomLoop { tool, repeats } => vec![Line::from_styled(
+            format!("total={total_iterations} resets={resets_used}"),
+            None,
+        ),
+        K::DoomLoop { tool, repeats } => tagged(
+            "doom loop",
             Style::Yellow,
-            format!("doom loop · {tool} ×{repeats}"),
-        )],
+            format!("{tool} ×{repeats}"),
+            None,
+        ),
         K::Error { message, source } => {
-            let src = source
-                .as_ref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_default();
-            vec![Line::from_styled(
-                Style::Red,
-                format!("error{src}: {message}"),
-            )]
+            let label = match source {
+                Some(s) => format!("error: {s}"),
+                None => "error".to_string(),
+            };
+            tagged(&label, Style::Red, String::new(), Some(message))
         }
         // Unknown / less-interesting variants: short one-liner with the
         // type name. Matches web's `renderGeneric` collapsing behavior.
@@ -505,12 +680,12 @@ fn format_cell_exec(
 
     let mut out = vec![Line {
         spans: vec![
-            Span::styled(Style::Dim, "[cell "),
-            Span::styled(Style::Dim, short_id(cell_id)),
-            Span::styled(Style::Dim, format!(" {language} · ")),
-            Span::styled(status_style, status_label.to_string()),
-            Span::styled(Style::Dim, duration),
-            Span::styled(Style::Dim, "]"),
+            Span::styled_bold(Style::Dim, "[cell "),
+            Span::styled_bold(Style::Dim, short_id(cell_id)),
+            Span::styled_bold(Style::Dim, format!(" {language} · ")),
+            Span::styled_bold(status_style, status_label.to_string()),
+            Span::styled_bold(Style::Dim, duration),
+            Span::styled_bold(Style::Dim, "]"),
         ],
     }];
     for ln in code.lines() {
@@ -608,11 +783,47 @@ pub fn status_line(snapshot: &crate::tui::state::Snapshot, replaying: bool) -> L
     line.push_styled(Style::Dim, "cell: ".to_string());
     push_run_state(&mut line, snapshot.cell_running);
 
+    // plan: progress summary + active step (matches the web `plan` indicator).
+    if let Some(plan) = &snapshot.plan {
+        line.push_styled(Style::Dim, " · ".to_string());
+        push_plan_summary(&mut line, plan);
+    }
+
     if replaying {
         line.push(Span::styled_bold(Style::Yellow, "  · replaying…"));
     }
     line.push_styled(Style::Dim, "   [F2 auto | Tab mode | F10 quit]".to_string());
     line
+}
+
+/// Append the plan portion of the status line: `plan: D/T · step <id> (in_progress)`.
+/// When no steps exist, render `plan: empty`. When all steps are done/abandoned,
+/// render `plan: D/T · done`. When a step is running, highlight it green-bold.
+fn push_plan_summary(line: &mut Line, plan: &crate::plans::Plan) {
+    line.push_styled(Style::Dim, "plan: ".to_string());
+    let total = plan.steps.len();
+    if total == 0 {
+        line.push_styled(Style::Dim, "empty".to_string());
+        return;
+    }
+    let (done, in_progress, _planned, _abandoned) = plan.progress();
+    line.push(Span::styled_bold(
+        Style::Default,
+        format!("{done}/{total}"),
+    ));
+
+    if let Some(step) = plan.active_step() {
+        line.push_styled(Style::Dim, " · ".to_string());
+        line.push(Span::styled_bold(Style::Green, step.id.clone()));
+        line.push_styled(Style::Dim, " (in_progress)".to_string());
+    } else if plan.is_complete() {
+        line.push_styled(Style::Dim, " · ".to_string());
+        line.push(Span::styled_bold(Style::Green, "done".to_string()));
+    } else if in_progress == 0 {
+        // Have steps, none in progress and not all complete: waiting for the
+        // agent to start one (or for approval at L2).
+        line.push_styled(Style::Dim, " · idle".to_string());
+    }
 }
 
 /// Push a `running` (green bold) or `idle` (dim) state token onto a line.
@@ -624,14 +835,41 @@ fn push_run_state(line: &mut Line, running: bool) {
     }
 }
 
-/// Build the streaming-agent placeholder line shown while tokens are
-/// arriving but the final `agent_text` hasn't yet.
-pub fn streaming_line(text: &str) -> Line {
-    let mut line = Line::default();
-    line.push_styled(Style::Cyan, "agent: ".to_string());
-    line.push_plain(text.to_string());
-    line.push_styled(Style::Dim, "▎".to_string());
-    line
+/// Build the streaming-agent placeholder lines shown while tokens are
+/// arriving but the final `agent_text` hasn't yet. Same multi-line layout
+/// as a finalized `AgentText`, plus a `▎` cursor on the last line.
+pub fn streaming_lines(text: &str) -> Vec<Line> {
+    let mut lines = agent_text_block(text);
+    // Append the cursor to the last non-empty line if possible; otherwise
+    // append a new line carrying just the cursor next to the prefix.
+    if let Some(last) = lines.last_mut() {
+        last.push(Span::styled(Style::Dim, "▎".to_string()));
+    } else {
+        let mut l = Line::default();
+        l.push(Span::styled(Style::Cyan, "> agent: ".to_string()));
+        l.push(Span::styled(Style::Dim, "▎".to_string()));
+        lines.push(l);
+    }
+    lines
+}
+
+/// Render the agent-text block: light-markdown lines with `> agent: ` cyan
+/// prefix prepended to the first non-empty line. Leading blank lines are
+/// stripped so the prefix always sits on the first visible row.
+fn agent_text_block(text: &str) -> Vec<Line> {
+    let mut lines = agent_text_lines(text);
+    // Drop leading empty lines (otherwise the gutter prints a blank bar
+    // before the header).
+    while lines.first().map_or(false, |l| l.spans.is_empty()) {
+        lines.remove(0);
+    }
+    let prefix = Span::styled(Style::Cyan, "> agent: ".to_string());
+    if let Some(first) = lines.first_mut() {
+        first.spans.insert(0, prefix);
+    } else {
+        lines.push(Line { spans: vec![prefix] });
+    }
+    lines
 }
 
 /// Live cell-streaming card (replaces the static `cell_started` rendering
@@ -639,11 +877,11 @@ pub fn streaming_line(text: &str) -> Line {
 pub fn streaming_cell_lines(cell_id: &str, code: &str, stdout: &str, stderr: &str) -> Vec<Line> {
     let mut out = vec![Line {
         spans: vec![
-            Span::styled(Style::Dim, "[cell "),
-            Span::styled(Style::Dim, short_id(cell_id)),
-            Span::styled(Style::Dim, " python · "),
+            Span::styled_bold(Style::Dim, "[cell "),
+            Span::styled_bold(Style::Dim, short_id(cell_id)),
+            Span::styled_bold(Style::Dim, " python · "),
             Span::styled_bold(Style::Yellow, "running"),
-            Span::styled(Style::Dim, "]"),
+            Span::styled_bold(Style::Dim, "]"),
         ],
     }];
     for ln in code.lines() {
@@ -705,7 +943,7 @@ mod tests {
             &entry(EntryKind::AgentText { text: "ok".into() }),
             &HashSet::new(),
         );
-        assert_eq!(lines[0].plain_text(), "agent: ok");
+        assert_eq!(lines[0].plain_text(), "> agent: ok");
     }
 
     #[test]
@@ -840,6 +1078,358 @@ mod tests {
             false,
         );
         assert_eq!(span_with(&l2, "L2").unwrap().style, Style::Cyan);
+    }
+
+    fn make_step(id: &str, status: crate::plans::StepStatus) -> crate::plans::PlanStep {
+        crate::plans::PlanStep {
+            id: id.into(),
+            status,
+            question: String::new(),
+            method: String::new(),
+            risks: String::new(),
+            result: String::new(),
+            refs: Vec::new(),
+            reason: String::new(),
+            commit_sha: String::new(),
+            sync_commit_sha: String::new(),
+        }
+    }
+
+    #[test]
+    fn status_shows_plan_progress_and_active_step() {
+        use crate::plans::StepStatus;
+        let plan = crate::plans::Plan {
+            goal: "ship".into(),
+            steps: vec![
+                make_step("01_setup", StepStatus::Done),
+                make_step("02_train", StepStatus::InProgress),
+                make_step("03_eval", StepStatus::Planned),
+            ],
+            ..Default::default()
+        };
+        let line = status_line(
+            &Snapshot {
+                plan: Some(plan),
+                ..Default::default()
+            },
+            false,
+        );
+        let plain: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(plain.contains("plan: "), "{plain}");
+        assert!(plain.contains("1/3"), "{plain}");
+        assert!(plain.contains("02_train"), "{plain}");
+        // Active step id should be green + bold.
+        let span = span_with(&line, "02_train").expect("active step span");
+        assert_eq!(span.style, Style::Green);
+        assert!(span.bold);
+    }
+
+    #[test]
+    fn status_plan_complete_shows_done() {
+        use crate::plans::StepStatus;
+        let plan = crate::plans::Plan {
+            steps: vec![
+                make_step("01", StepStatus::Done),
+                make_step("02", StepStatus::Abandoned),
+            ],
+            ..Default::default()
+        };
+        let line = status_line(
+            &Snapshot {
+                plan: Some(plan),
+                ..Default::default()
+            },
+            false,
+        );
+        let plain: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(plain.contains("1/2"), "{plain}");
+        assert!(plain.contains("done"), "{plain}");
+    }
+
+    #[test]
+    fn status_omits_plan_section_when_no_plan() {
+        let line = status_line(&Snapshot::default(), false);
+        let plain: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(!plain.contains("plan:"), "{plain}");
+    }
+
+    #[test]
+    fn agent_text_multi_paragraph_splits_into_lines() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "first line\n\nsecond paragraph".into(),
+            }),
+            &HashSet::new(),
+        );
+        assert_eq!(lines.len(), 3, "got: {lines:?}");
+        assert_eq!(lines[0].plain_text(), "> agent: first line");
+        assert_eq!(lines[1].plain_text(), "");
+        assert_eq!(lines[2].plain_text(), "second paragraph");
+    }
+
+    #[test]
+    fn agent_text_bullet_rewrites_to_bullet_char() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "Steps:\n- do the thing\n- do another".into(),
+            }),
+            &HashSet::new(),
+        );
+        let joined: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("• do the thing"), "{joined}");
+        assert!(joined.contains("• do another"), "{joined}");
+    }
+
+    #[test]
+    fn agent_text_inline_code_styled_yellow() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "Use `cargo test` here".into(),
+            }),
+            &HashSet::new(),
+        );
+        let code = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.text == "cargo test")
+            .expect("inline code span");
+        assert_eq!(code.style, Style::Yellow);
+        assert!(!code.bold);
+    }
+
+    #[test]
+    fn agent_text_heading_styled_bold_magenta() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "# Summary\nbody".into(),
+            }),
+            &HashSet::new(),
+        );
+        assert_eq!(lines.len(), 2);
+        // First line: "> agent: " cyan prefix + "Summary" magenta bold.
+        let heading = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.text == "Summary")
+            .expect("heading span");
+        assert_eq!(heading.style, Style::Magenta);
+        assert!(heading.bold);
+    }
+
+    #[test]
+    fn agent_text_bold_inline() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "this is **important** info".into(),
+            }),
+            &HashSet::new(),
+        );
+        let bold = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.text == "important")
+            .expect("bold span");
+        assert!(bold.bold);
+    }
+
+    #[test]
+    fn agent_text_indented_code_block_dimmed() {
+        let lines = format_entry(
+            &entry(EntryKind::AgentText {
+                text: "Try this:\n\n    let x = 1;".into(),
+            }),
+            &HashSet::new(),
+        );
+        let code = lines
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .find(|s| s.text.contains("let x = 1;"))
+            .expect("indented code span");
+        assert_eq!(code.style, Style::Dim);
+    }
+
+    #[test]
+    fn tagged_short_entry_is_single_line() {
+        let lines = format_entry(
+            &entry(EntryKind::FileRead {
+                path: "src/main.rs".into(),
+                range_start: None,
+                range_end: None,
+                total_lines: 40,
+                returned_lines: 12,
+                truncated: false,
+            }),
+            &HashSet::new(),
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = lines[0].plain_text();
+        assert!(text.starts_with("[read]"), "{text}");
+        assert!(text.contains("src/main.rs"));
+        assert!(text.contains("12/40 lines"));
+    }
+
+    #[test]
+    fn tagged_long_body_splits_into_multiline_block() {
+        let long_msg =
+            "fix(stacking): rebalance OOF weights so the stacker isn't ".to_string()
+                + "drowning in correlated bases — also writes the equal-avg "
+                + "submission as a fallback artefact for the next Kaggle upload";
+        let lines = format_entry(
+            &entry(EntryKind::GitCommit {
+                sha: "ef4f12abcd1234567890".into(),
+                short_sha: "ef4f12a".into(),
+                kind: crate::fs::journal::GitCommitKind::Step,
+                step_id: "04_submission".into(),
+                message: long_msg.clone(),
+                files: Vec::new(),
+            }),
+            &HashSet::new(),
+        );
+        assert!(lines.len() >= 2, "expected header + body, got {lines:?}");
+        assert!(lines[0].plain_text().starts_with("[git ef4f12a]"));
+        let body: String = lines[1..]
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("stacking"), "body lost: {body}");
+        // The header tag must be bold + cyan (edit category).
+        let tag = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.text.starts_with("[git"))
+            .expect("git tag");
+        assert_eq!(tag.style, Style::Cyan);
+        assert!(tag.bold);
+    }
+
+    #[test]
+    fn permission_decision_long_scope_extracts_to_body() {
+        use crate::fs::journal::PermissionDecisionKind;
+        let long_scope = "Stacked HGB+CatBoost+v6_te under shared GKF; \
+            LR-meta 0.8154±0.0070 vs v6 0.8151±0.0050 (noise). Equal-avg \
+            0.8158±0.0048 marginally better. Submissions written.";
+        let lines = format_entry(
+            &entry(EntryKind::PermissionDecision {
+                request_id: "01KS123456789ABCDEFGH".into(),
+                decision: PermissionDecisionKind::AllowOnce,
+                actor: "user".into(),
+                tool: "plan.finish".into(),
+                scope: long_scope.into(),
+            }),
+            &HashSet::new(),
+        );
+        assert!(lines.len() >= 2, "expected header + body, got {lines:?}");
+        let head = lines[0].plain_text();
+        assert!(head.starts_with("[perm "), "{head}");
+        assert!(head.contains("plan.finish"));
+        assert!(head.contains("allow_once"));
+        assert!(head.contains("user"));
+        // Long scope must NOT be inlined.
+        assert!(!head.contains("Equal-avg"), "scope leaked into head: {head}");
+        // Body carries the scope text.
+        let body: String = lines[1..]
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.contains("Equal-avg"), "{body}");
+    }
+
+    #[test]
+    fn permission_decision_short_scope_stays_inline() {
+        use crate::fs::journal::PermissionDecisionKind;
+        let lines = format_entry(
+            &entry(EntryKind::PermissionDecision {
+                request_id: "01K".into(),
+                decision: PermissionDecisionKind::AllowOnce,
+                actor: "user".into(),
+                tool: "files.write".into(),
+                scope: "workspace".into(),
+            }),
+            &HashSet::new(),
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let text = lines[0].plain_text();
+        assert!(text.contains("workspace"));
+        assert!(text.contains("→ allow_once"));
+    }
+
+    #[test]
+    fn palette_categories_apply_expected_styles() {
+        use crate::fs::journal::PermissionDecisionKind;
+        let deny = format_entry(
+            &entry(EntryKind::PermissionDecision {
+                request_id: "01K".into(),
+                decision: PermissionDecisionKind::Deny,
+                actor: "user".into(),
+                tool: "files.write".into(),
+                scope: "workspace".into(),
+            }),
+            &HashSet::new(),
+        );
+        let deny_tag = deny[0]
+            .spans
+            .iter()
+            .find(|s| s.text.starts_with("[perm"))
+            .expect("perm tag");
+        assert_eq!(deny_tag.style, Style::Red, "deny → red");
+        assert!(deny_tag.bold);
+
+        let finished = format_entry(
+            &entry(EntryKind::PlanFinished {
+                summary: "done".into(),
+            }),
+            &HashSet::new(),
+        );
+        let fin_tag = finished[0]
+            .spans
+            .iter()
+            .find(|s| s.text.contains("plan"))
+            .expect("plan tag");
+        assert_eq!(fin_tag.style, Style::Green, "plan finished → green");
+        assert!(fin_tag.bold);
+
+        let edited = format_entry(
+            &entry(EntryKind::FileEdited {
+                path: "x.rs".into(),
+                bytes_before: 100,
+                bytes_after: 110,
+                snapshot_step: "00".into(),
+                lines_added: 1,
+                lines_removed: 0,
+                rationale: None,
+            }),
+            &HashSet::new(),
+        );
+        let edit_tag = edited[0]
+            .spans
+            .iter()
+            .find(|s| s.text == "[edit]")
+            .expect("edit tag");
+        assert_eq!(edit_tag.style, Style::Cyan, "edit → cyan");
+        assert!(edit_tag.bold);
+
+        let req = format_entry(
+            &entry(EntryKind::PermissionRequest {
+                request_id: "01K".into(),
+                tool: "files.write".into(),
+                scope: "workspace".into(),
+                rationale: None,
+            }),
+            &HashSet::new(),
+        );
+        let req_tag = req[0]
+            .spans
+            .iter()
+            .find(|s| s.text.starts_with("[perm"))
+            .expect("perm request tag");
+        assert_eq!(req_tag.style, Style::Yellow, "perm request → yellow");
+        assert!(req_tag.bold);
     }
 
     #[test]

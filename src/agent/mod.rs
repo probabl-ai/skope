@@ -7,7 +7,6 @@
 //! The agent is stateless across `Op::AgentRun` invocations: every run
 //! re-bootstraps from `journal.jsonl`. This matches `design/04`.
 
-pub mod anthropic;
 pub mod backlog_tool;
 pub mod context;
 pub mod doom;
@@ -18,6 +17,7 @@ pub mod run;
 pub mod tools;
 pub mod util;
 
-pub use anthropic::AnthropicProvider;
-pub use provider::{Provider, ProviderError};
+pub use provider::{
+    AnthropicProvider, ChatGptProvider, OpenAiProvider, Provider, ProviderError,
+};
 pub use run::{run_agent, AgentConfig};

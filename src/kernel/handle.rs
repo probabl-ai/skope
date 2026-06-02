@@ -251,30 +251,24 @@ impl KernelHandle {
     }
 
     /// Cooperative shutdown: send `shutdown`, wait briefly for exit, then
-    /// SIGTERM, then SIGKILL.
+    /// SIGKILL. The kernel namespace is ephemeral — we don't need atexit
+    /// handlers / module finalizers to run, so we keep the grace period
+    /// short to avoid blocking daemon teardown when heavy libraries are
+    /// loaded.
     pub async fn shutdown(&self) -> Result<()> {
         // Best-effort graceful command (channel may already be closed).
         let _ = self.inner.cmd_tx.send(KernelCommand::Shutdown).await;
 
         let mut guard = self.inner.child.lock().await;
         if let Some(mut child) = guard.take() {
-            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            match tokio::time::timeout(Duration::from_millis(200), child.wait()).await {
                 Ok(Ok(status)) => {
                     debug!(?status, "kernel exited gracefully");
                 }
                 _ => {
-                    warn!("kernel did not exit; sending SIGTERM");
-                    if let Some(pid) = child.id() {
-                        // SAFETY: see `interrupt`.
-                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-                    }
-                    if tokio::time::timeout(Duration::from_secs(1), child.wait())
-                        .await
-                        .is_err()
-                    {
-                        warn!("kernel still running; SIGKILL");
-                        let _ = child.kill().await;
-                    }
+                    debug!("kernel did not exit within 200ms; SIGKILL");
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                 }
             }
         }
