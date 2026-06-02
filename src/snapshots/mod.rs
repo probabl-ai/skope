@@ -147,6 +147,25 @@ impl Snapshots {
             Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
         }
     }
+
+    /// Remove a snapshot directory. Called by file-op sites when the
+    /// actual disk write fails *after* the snapshot was recorded, so
+    /// the snapshot store doesn't accumulate orphan steps that no
+    /// journal entry ever references. Best-effort: failures here are
+    /// logged but not returned (the original write error is the one
+    /// the caller wants to surface).
+    pub fn discard(&self, step_id: &str) {
+        let path = self.root.join(step_id);
+        if let Err(e) = std::fs::remove_dir_all(&path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    error = %e,
+                    step = %step_id,
+                    "failed to discard orphan snapshot"
+                );
+            }
+        }
+    }
 }
 
 fn write_manifest(step_dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
@@ -221,6 +240,25 @@ mod tests {
         assert_eq!(m.kind, SnapshotKind::Delete);
         let payload = s.read_payload(&step, "a/b.txt").unwrap().unwrap();
         assert_eq!(&payload, b"bye");
+    }
+
+    #[test]
+    fn discard_removes_step_directory() {
+        let (ws, sid) = tmp_session();
+        let s = Snapshots::for_session(&ws, &sid);
+        let step = s.record_pre_modify("src/x.py", b"abc").unwrap();
+        assert!(s.root().join(&step).exists());
+        s.discard(&step);
+        assert!(!s.root().join(&step).exists());
+    }
+
+    #[test]
+    fn discard_is_no_op_on_unknown_step() {
+        // Best-effort: a step id that was never created (or was already
+        // cleaned up) must not error or panic.
+        let (ws, sid) = tmp_session();
+        let s = Snapshots::for_session(&ws, &sid);
+        s.discard("01NOTREAL");
     }
 
     #[test]

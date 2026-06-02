@@ -62,7 +62,12 @@ pub fn execute(
         .record_pre_delete(&rel, &bytes)
         .context("record pre-delete snapshot")?;
 
-    std::fs::remove_file(&abs).with_context(|| format!("remove {}", abs.display()))?;
+    // Roll back the snapshot if unlink fails (rare: permissions, lock,
+    // FS error). Otherwise the snapshot store accumulates orphans.
+    if let Err(e) = std::fs::remove_file(&abs) {
+        snapshots.discard(&step_id);
+        return Err(e).with_context(|| format!("remove {}", abs.display()));
+    }
     cache.forget(&abs);
 
     Ok(DeleteResult {

@@ -48,7 +48,12 @@ pub fn execute(
         .record_pre_create(&rel)
         .context("record pre-create snapshot")?;
 
-    write_atomic(&abs, content.as_bytes())?;
+    // Roll back the snapshot if the write itself fails so we don't
+    // leak an orphan step that no journal entry will ever reference.
+    if let Err(e) = write_atomic(&abs, content.as_bytes()) {
+        snapshots.discard(&step_id);
+        return Err(e);
+    }
 
     let bytes_written = content.len() as u64;
     let lines_added = count_lines(content);
@@ -131,6 +136,27 @@ mod tests {
         let (root, sid, snap) = tmp_session();
         let err = execute(&root, &sid, &snap, "../escape.py", "x").unwrap_err();
         assert!(format!("{err:#}").contains("escapes workspace"));
+    }
+
+    #[test]
+    fn snapshot_is_discarded_if_write_fails() {
+        // Force write_atomic to fail by placing a *directory* at the
+        // would-be file path. The snapshot was recorded before the
+        // write attempt; the rollback should remove it so we don't
+        // leak an orphan step.
+        let (root, sid, snap) = tmp_session();
+        std::fs::create_dir_all(root.join("src/blocked.py")).unwrap();
+        let err = execute(&root, &sid, &snap, "src/blocked.py", "x").unwrap_err();
+        // The error path returned, but the snapshot directory must not
+        // remain. We can't read the step_id from the error, so verify
+        // by walking the snapshots root: it should contain zero entries.
+        let entries: Vec<_> = std::fs::read_dir(snap.root())
+            .map(|it| it.filter_map(|e| e.ok()).collect())
+            .unwrap_or_default();
+        assert!(
+            entries.is_empty(),
+            "snapshot should be discarded after write failure; found {entries:?} err={err:#}"
+        );
     }
 
     #[test]

@@ -81,15 +81,26 @@ pub fn execute(
         .context("record pre-create snapshot for destination")?;
 
     if let Some(parent) = abs_to.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            snapshots.discard(&snapshot_step);
+            snapshots.discard(&dest_snapshot_step);
+            return Err(e).with_context(|| format!("create {}", parent.display()));
+        }
     }
     // Try atomic rename first; fall back to copy+delete on cross-FS.
     if std::fs::rename(&abs_from, &abs_to).is_err() {
-        std::fs::copy(&abs_from, &abs_to)
-            .with_context(|| format!("copy {} -> {}", abs_from.display(), abs_to.display()))?;
+        if let Err(e) = std::fs::copy(&abs_from, &abs_to) {
+            snapshots.discard(&snapshot_step);
+            snapshots.discard(&dest_snapshot_step);
+            return Err(e)
+                .with_context(|| format!("copy {} -> {}", abs_from.display(), abs_to.display()));
+        }
         if let Err(e) = std::fs::remove_file(&abs_from) {
-            // Roll back the copy so we don't leave the file at both paths.
+            // Roll back the copy so we don't leave the file at both
+            // paths, plus drop both orphan snapshots.
             let _ = std::fs::remove_file(&abs_to);
+            snapshots.discard(&snapshot_step);
+            snapshots.discard(&dest_snapshot_step);
             return Err(e)
                 .with_context(|| format!("remove source after copy {}", abs_from.display()));
         }

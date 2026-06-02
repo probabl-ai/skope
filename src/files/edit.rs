@@ -94,7 +94,13 @@ pub fn execute(
         .record_pre_modify(&rel, original.as_bytes())
         .context("record pre-modify snapshot")?;
 
-    write_atomic(&abs, new_content.as_bytes())?;
+    // If the write fails, discard the snapshot we just took so it
+    // doesn't sit orphan in `.skope/.../snapshots/`. The caller sees
+    // the original write error.
+    if let Err(e) = write_atomic(&abs, new_content.as_bytes()) {
+        snapshots.discard(&step_id);
+        return Err(e);
+    }
 
     // Refresh read-cache so subsequent edits don't trip the staleness
     // check (we just wrote the file ourselves).
