@@ -39,7 +39,10 @@ impl ReadCache {
     }
 
     /// True if the cached record exists AND its mtime matches the on-disk
-    /// mtime within 1 second tolerance (the resolution of HFS+ on macOS).
+    /// mtime within 1 ms. APFS (default since macOS 10.13) records mtime
+    /// at nanosecond resolution; the old 1-second tolerance came from
+    /// HFS+ and meant a same-second external edit between `file_read`
+    /// and `file_edit` slipped through the read-before-edit gate.
     pub fn is_fresh(&self, path: &Path) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(rec) = inner.get(path) else {
@@ -78,7 +81,7 @@ fn same_mtime(a: SystemTime, b: SystemTime) -> bool {
         Ok(d) => d,
         Err(e) => e.duration(),
     };
-    diff.as_secs() == 0 && diff.subsec_nanos() < 1_000_000_000
+    diff < std::time::Duration::from_millis(1)
 }
 
 #[cfg(test)]
@@ -128,6 +131,27 @@ mod tests {
         std::fs::write(&path, b"second").unwrap();
         assert!(cache.was_read(&path));
         assert!(!cache.is_fresh(&path));
+    }
+
+    #[test]
+    fn same_mtime_rejects_one_millisecond_difference() {
+        // The HFS+-era tolerance was 1 second, which let a same-second
+        // external edit slip through. The new tolerance is 1 ms.
+        let t = SystemTime::now();
+        let later = t + Duration::from_millis(2);
+        assert!(!same_mtime(t, later));
+        assert!(!same_mtime(later, t));
+    }
+
+    #[test]
+    fn same_mtime_accepts_sub_microsecond_difference() {
+        // Some filesystems return slightly different SystemTime values
+        // from back-to-back metadata reads of the same file (rounding,
+        // caching, virtio quirks). Sub-millisecond differences are
+        // tolerated so the cache doesn't false-flag identical files.
+        let t = SystemTime::now();
+        let nearly = t + Duration::from_nanos(500);
+        assert!(same_mtime(t, nearly));
     }
 
     #[test]

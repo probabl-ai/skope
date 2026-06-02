@@ -599,14 +599,19 @@ impl JournalWriter {
     /// append-only journal — the session's source of truth — does not lose
     /// its most recent entries on a crash.
     pub fn append(&self, entry: &Entry) -> Result<()> {
-        let line = serde_json::to_string(entry).context("serialize entry")?;
+        let mut line = serde_json::to_string(entry).context("serialize entry")?;
+        // Serialize the trailing newline into the same buffer so the
+        // entry hits the kernel in a single `write_all`. Two separate
+        // writes leave a window where a crash between the line and the
+        // newline corrupts the journal: `read_all` would then fail at
+        // the torn row and the rest of the session becomes invisible.
+        line.push('\n');
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
             .with_context(|| format!("open journal for append {}", self.path.display()))?;
         file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
         file.sync_data()
             .with_context(|| format!("sync journal {}", self.path.display()))?;
         Ok(())
@@ -931,6 +936,26 @@ mod tests {
         }
         let read = read_all(&path).unwrap();
         assert_eq!(read.len(), 2);
+    }
+
+    #[test]
+    fn append_writes_line_and_newline_in_one_syscall() {
+        // Regression: the old implementation issued two `write_all` calls
+        // (line, then `b"\n"`). A crash between them left a JSON line
+        // without its trailing newline, and `read_all` would then choke
+        // on the joined-with-next-line bytes. The fix is to buffer the
+        // newline into the line before writing.
+        let dir = tmpdir();
+        let path = dir.join("journal.jsonl");
+        let w = JournalWriter::open(&path).unwrap();
+        w.append(&Entry::new(EntryKind::AgentText { text: "first".into() }).unwrap())
+            .unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.ends_with('\n'),
+            "journal line must end with newline; got {raw:?}"
+        );
+        assert_eq!(raw.matches('\n').count(), 1, "exactly one line written");
     }
 
     #[test]

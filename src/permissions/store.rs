@@ -97,8 +97,13 @@ impl PermissionStore {
     }
 
     /// Add a persisted rule and write it to disk atomically.
+    ///
+    /// The Mutex is released before `write_atomic` runs so a stalled
+    /// volume (NFS, full disk) doesn't block every concurrent
+    /// `is_allowed` check on the daemon. If the disk write fails the
+    /// in-memory rule is rolled back to keep memory and disk consistent.
     pub fn allow_always(&self, tool: String, scope: String) -> Result<()> {
-        {
+        let file = {
             let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if !inner
                 .persisted
@@ -106,15 +111,22 @@ impl PermissionStore {
                 .any(|r| r.tool == tool && r.scope == scope)
             {
                 inner.persisted.push(Rule {
-                    tool,
-                    scope,
+                    tool: tool.clone(),
+                    scope: scope.clone(),
                     action: RuleAction::Allow,
                 });
             }
-            let file = RuleFile {
+            RuleFile {
                 rules: inner.persisted.clone(),
-            };
-            write_atomic(&self.path, &file)?;
+            }
+        };
+        if let Err(e) = write_atomic(&self.path, &file) {
+            // Roll back the in-memory append so disk and RAM stay in sync.
+            let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner
+                .persisted
+                .retain(|r| !(r.tool == tool && r.scope == scope));
+            return Err(e);
         }
         Ok(())
     }

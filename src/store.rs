@@ -108,15 +108,32 @@ impl<D: MarkdownDoc> MarkdownStore<D> {
     /// Atomically write `doc` to disk. Errors with [`StoreError::Stale`]
     /// if the file's mtime advanced past what we last observed (someone —
     /// probably a human editor — saved their own changes since we read).
+    ///
+    /// The mtime is checked *immediately before* the final rename so the
+    /// window in which an external write can land unnoticed is as narrow
+    /// as possible.
     pub fn save(&self, doc: &D) -> Result<(), StoreError> {
         let mut state = self.lock();
         let observed = state.as_ref().and_then(|l| l.mtime);
-        match (observed, self.disk_mtime()) {
-            (Some(seen), Some(now)) if now > seen => return Err(StoreError::Stale),
-            (None, Some(_)) => return Err(StoreError::Stale),
-            _ => {}
+        // Cheap up-front check so we don't bother serializing+writing a
+        // temp file if we already know we'll have to bail.
+        check_not_stale(observed, self.disk_mtime())?;
+        let body = doc.render();
+        let tmp = self.prepare_tmp_path();
+        if let Some(parent) = self.path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        self.write_atomic(&doc.render())?;
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+        }
+        // Re-stat right before the rename to close the TOCTOU window.
+        if let Err(e) = check_not_stale(observed, self.disk_mtime()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        fs::rename(&tmp, &self.path)?;
         *state = Some(Loaded {
             doc: doc.clone(),
             warnings: Vec::new(),
@@ -159,13 +176,7 @@ impl<D: MarkdownDoc> MarkdownStore<D> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file_name = self
-            .path
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| D::file_name().to_string());
-        let mut tmp = self.path.clone();
-        tmp.set_file_name(format!(".{file_name}.tmp"));
+        let tmp = self.prepare_tmp_path();
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(body.as_bytes())?;
@@ -173,5 +184,27 @@ impl<D: MarkdownDoc> MarkdownStore<D> {
         }
         fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+
+    fn prepare_tmp_path(&self) -> PathBuf {
+        let file_name = self
+            .path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| D::file_name().to_string());
+        let mut tmp = self.path.clone();
+        tmp.set_file_name(format!(".{file_name}.tmp"));
+        tmp
+    }
+}
+
+fn check_not_stale(
+    observed: Option<SystemTime>,
+    now: Option<SystemTime>,
+) -> Result<(), StoreError> {
+    match (observed, now) {
+        (Some(seen), Some(now)) if now > seen => Err(StoreError::Stale),
+        (None, Some(_)) => Err(StoreError::Stale),
+        _ => Ok(()),
     }
 }
