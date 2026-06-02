@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod backlog;
+pub mod config;
 pub mod core;
 pub mod files;
 pub mod fs;
