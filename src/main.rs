@@ -73,6 +73,10 @@ struct TuiCliArgs {
 
     // --- forwarded to the auto-spawned daemon (no effect when
     //     attaching to an existing one) ---
+    /// Reuse an existing session by id for the auto-spawned daemon.
+    #[arg(long)]
+    session: Option<String>,
+
     /// Python interpreter for the auto-spawned daemon.
     #[arg(long)]
     python: Option<PathBuf>,
@@ -210,9 +214,12 @@ fn run_tui(args: TuiCliArgs) -> Result<()> {
         no_color: args.no_color,
         no_spawn: args.no_spawn,
         spawn: SpawnOptions {
+            session: args.session,
             python: args.python,
             http: args.http,
             model: args.model,
+            provider: args.provider,
+            base_url: args.base_url,
             autonomy: args.autonomy,
             debug: args.debug,
             binary: None,

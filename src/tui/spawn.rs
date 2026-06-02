@@ -31,9 +31,12 @@ use crate::fs::session::WorkspacePaths;
 /// not set here falls through to the daemon's own defaults.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
+    pub session: Option<String>,
     pub python: Option<PathBuf>,
     pub http: Option<std::net::SocketAddr>,
     pub model: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
     pub autonomy: Option<String>,
     pub debug: bool,
     /// Override the binary used to start the daemon. Defaults to
@@ -150,6 +153,9 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
 
+    if let Some(session) = &options.session {
+        cmd.arg("--session").arg(session);
+    }
     if let Some(python) = &options.python {
         cmd.arg("--python").arg(python);
     }
@@ -158,6 +164,12 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
     }
     if let Some(model) = &options.model {
         cmd.arg("--model").arg(model);
+    }
+    if let Some(provider) = &options.provider {
+        cmd.arg("--provider").arg(provider);
+    }
+    if let Some(base_url) = &options.base_url {
+        cmd.arg("--base-url").arg(base_url);
     }
     if let Some(autonomy) = &options.autonomy {
         cmd.arg("--autonomy").arg(autonomy);
