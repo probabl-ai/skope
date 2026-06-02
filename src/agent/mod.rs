@@ -17,5 +17,5 @@ pub mod run;
 pub mod tools;
 pub mod util;
 
-pub use provider::{AnthropicProvider, Provider, ProviderError};
+pub use provider::{AnthropicProvider, OpenAiProvider, Provider, ProviderError};
 pub use run::{run_agent, AgentConfig};

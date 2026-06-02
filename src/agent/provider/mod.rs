@@ -6,9 +6,11 @@
 
 pub mod anthropic;
 pub mod http;
+pub mod openai;
 pub mod sse;
 
 pub use anthropic::AnthropicProvider;
+pub use openai::OpenAiProvider;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
