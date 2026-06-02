@@ -150,7 +150,7 @@ main {
 .cell .status-badge.ok      { color: var(--ok); }
 .cell .status-badge.error   { color: var(--err); }
 .cell .status-badge.aborted { color: var(--aborted); }
-.cell .status-badge.running { color: var(--warn); }
+.cell .status-badge.running { color: var(--ok); }
 
 .cell .code {
   background: var(--code-bg);

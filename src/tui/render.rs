@@ -907,7 +907,7 @@ pub fn streaming_cell_lines(cell_id: &str, code: &str, stdout: &str, stderr: &st
             Span::styled_bold(Style::Dim, "[cell "),
             Span::styled_bold(Style::Dim, short_id(cell_id)),
             Span::styled_bold(Style::Dim, " python · "),
-            Span::styled_bold(Style::Yellow, "running"),
+            Span::styled_bold(Style::Green, "running"),
             Span::styled_bold(Style::Dim, "]"),
         ],
     }];
@@ -1470,6 +1470,6 @@ mod tests {
             .find(|s| s.text == "running")
             .expect("running badge present");
         assert!(badge.bold);
-        assert_eq!(badge.style, Style::Yellow);
+        assert_eq!(badge.style, Style::Green);
     }
 }

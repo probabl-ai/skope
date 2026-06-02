@@ -100,6 +100,9 @@ let agentRunning = false;
 // agent runs between `user_intent` and `agent_turn`; a cell runs between
 // `cell_started` and `cell_exec`/`cell_aborted`. See src/tui/state.rs.
 const runningCells = new Set();
+// Scripts share the exec slot with cells; kept separate so the live-cell
+// renderer never keys on a script id. See src/tui/state.rs.
+const runningScripts = new Set();
 let agentRunningInferred = false;
 let activeAgentText = null; // The DOM <pre> we're appending tokens into.
 let mode = "ask"; // "ask" or "code"
@@ -568,7 +571,7 @@ const setRunning = ({ cell, agent }) => {
 // for the locally-issued run, so the issuer lights up immediately.
 const refreshRunIndicators = () => {
   const agentOn = agentRunningInferred || agentRunning;
-  const cellOn = runningCells.size > 0 || !!activeCellId;
+  const cellOn = runningCells.size > 0 || runningScripts.size > 0 || !!activeCellId;
   agentStatusEl.classList.toggle("running", agentOn);
   cellStatusEl.classList.toggle("running", cellOn);
   agentStatusEl.querySelector('[data-role="state"]').textContent = agentOn
@@ -1801,6 +1804,23 @@ const renderEntry = (rawEntry) => {
     }
     case "error": {
       entriesEl.appendChild(renderError(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "script_started": {
+      runningScripts.add(entry.script_id);
+      refreshRunIndicators();
+      entriesEl.appendChild(renderGeneric(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
+    case "script_exec":
+    case "script_aborted": {
+      runningScripts.delete(entry.script_id);
+      refreshRunIndicators();
+      entriesEl.appendChild(renderGeneric(entry));
       setCount(count + 1);
       scrollIfAtBottom();
       return;

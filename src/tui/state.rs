@@ -93,6 +93,10 @@ pub struct App {
     pub cell_stderr: HashMap<String, String>,
     /// IDs of cells we know are still running (started but not exec'd).
     pub running_cells: Vec<String>,
+    /// IDs of scripts we know are still running (started but not exec'd).
+    /// Kept separate from `running_cells` so the live-cell renderer never
+    /// tries to draw a (nonexistent) streaming card for a script id.
+    pub running_scripts: Vec<String>,
     /// Reasoning entries the user explicitly expanded via `/show <id>`.
     pub expanded: std::collections::HashSet<String>,
     /// Single pending permission card.
@@ -126,6 +130,7 @@ impl Default for App {
             cell_stdout: HashMap::new(),
             cell_stderr: HashMap::new(),
             running_cells: Vec::new(),
+            running_scripts: Vec::new(),
             expanded: Default::default(),
             pending_permission: None,
             plan_overlay: None,
@@ -387,11 +392,19 @@ fn apply_entry(app: &mut App, entry: &Entry) {
         }
         EntryKind::CellExec { cell_id, .. } | EntryKind::CellAborted { cell_id, .. } => {
             app.running_cells.retain(|c| c != cell_id);
-            if app.running_cells.is_empty() {
-                app.snapshot.cell_running = false;
-            }
+            app.snapshot.cell_running =
+                !app.running_cells.is_empty() || !app.running_scripts.is_empty();
             app.cell_stdout.remove(cell_id);
             app.cell_stderr.remove(cell_id);
+        }
+        EntryKind::ScriptStarted { script_id, .. } => {
+            app.snapshot.cell_running = true;
+            app.running_scripts.push(script_id.clone());
+        }
+        EntryKind::ScriptExec { script_id, .. } | EntryKind::ScriptAborted { script_id, .. } => {
+            app.running_scripts.retain(|s| s != script_id);
+            app.snapshot.cell_running =
+                !app.running_cells.is_empty() || !app.running_scripts.is_empty();
         }
         EntryKind::PermissionDecision { decision, .. } => {
             // Belt-and-suspenders: a synchronous reading of the journal
@@ -592,6 +605,32 @@ mod tests {
         );
         assert!(!app.snapshot.cell_running);
         assert!(!app.cell_stdout.contains_key("c1"));
+    }
+
+    #[test]
+    fn script_lifecycle_drives_cell_running() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::ScriptStarted {
+                    script_id: "s1".into(),
+                    path: "experiments/train.py".into(),
+                    args: Vec::new(),
+                })),
+            },
+        );
+        assert!(app.snapshot.cell_running, "script start lights cell status");
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::ScriptAborted {
+                    script_id: "s1".into(),
+                    reason: "user".into(),
+                })),
+            },
+        );
+        assert!(!app.snapshot.cell_running, "script end clears cell status");
     }
 
     #[test]
