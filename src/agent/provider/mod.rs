@@ -5,12 +5,14 @@
 //! new providers thin.
 
 pub mod anthropic;
+pub mod chatgpt;
 pub mod chatgpt_auth;
 pub mod http;
 pub mod openai;
 pub mod sse;
 
 pub use anthropic::AnthropicProvider;
+pub use chatgpt::ChatGptProvider;
 pub use openai::OpenAiProvider;
 
 use async_trait::async_trait;
