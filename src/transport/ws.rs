@@ -60,6 +60,13 @@ where
                     }
                     Some(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                         warn!(skipped, "client lagged on broadcast");
+                        let ev = Event::Lagged {
+                            stream: "journal".into(),
+                            skipped,
+                        };
+                        if send_event(&mut writer, &ev).await.is_err() {
+                            break;
+                        }
                     }
                     Some(Err(broadcast::error::RecvError::Closed)) | None => break,
                 }
@@ -72,6 +79,13 @@ where
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         warn!(skipped, "client lagged on live events");
+                        let ev = Event::Lagged {
+                            stream: "live".into(),
+                            skipped,
+                        };
+                        if send_event(&mut writer, &ev).await.is_err() {
+                            break;
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }

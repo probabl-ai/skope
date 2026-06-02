@@ -362,6 +362,14 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             // Surfaced via the corresponding journal entry; nothing
             // extra to do at the ephemeral-event level.
         }
+        Event::Lagged { stream, skipped } => {
+            // Server told us our broadcast lagged. The journal stays
+            // authoritative; surface a footer note so the user knows
+            // the live view may be ahead/behind. A future client can
+            // re-Subscribe with `from: last_entry_id` to catch up.
+            app.snapshot.footer_note =
+                Some(format!("[lagged on {stream} ({skipped} skipped)]"));
+        }
     }
     true
 }

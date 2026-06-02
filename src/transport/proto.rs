@@ -140,6 +140,7 @@ impl Event {
             Event::AgentProviderStatus { .. } => "agent_provider_status",
             Event::AgentTurnBudgetReset { .. } => "agent_turn_budget_reset",
             Event::AgentTurnBudgetExhausted { .. } => "agent_turn_budget_exhausted",
+            Event::Lagged { .. } => "lagged",
         }
     }
 }
@@ -309,6 +310,16 @@ pub enum Event {
     AgentTurnBudgetExhausted {
         total_iterations: u32,
         resets_used: u32,
+    },
+    /// The client fell behind the server's broadcast and dropped frames.
+    /// `stream` is `"journal"` for missed journal entries (caller should
+    /// re-`Subscribe { from: last_seen_id }`) or `"live"` for missed
+    /// non-persisted live events (no replay available — journal entries
+    /// will follow with the durable record). `skipped` is how many
+    /// frames were lost.
+    Lagged {
+        stream: String,
+        skipped: u64,
     },
 }
 
@@ -565,5 +576,19 @@ mod tests {
     fn event_uses_event_discriminator() {
         let s = serde_json::to_string(&Event::Pong).unwrap();
         assert!(s.contains("\"event\":\"pong\""), "got {s}");
+    }
+
+    #[test]
+    fn lagged_event_roundtrips() {
+        let ev = Event::Lagged {
+            stream: "journal".into(),
+            skipped: 17,
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains("\"event\":\"lagged\""), "got {s}");
+        assert!(s.contains("\"stream\":\"journal\""), "got {s}");
+        assert!(s.contains("\"skipped\":17"), "got {s}");
+        let parsed: Event = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed, ev);
     }
 }

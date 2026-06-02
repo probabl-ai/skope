@@ -30,6 +30,13 @@ use crate::snapshots::Snapshots;
 const BROADCAST_CAPACITY: usize = 1024;
 const LIVE_CAPACITY: usize = 1024;
 
+/// Maximum wall-clock time a single `cell_run` may occupy the kernel.
+/// On expiry the cell is treated as hung: the kernel receives a Cancel,
+/// the journal gets a `CellAborted{reason: "timeout"}`, and the
+/// in-flight slot is released. Without this, a kernel that stops
+/// responding to commands pins the slot for the lifetime of the daemon.
+const CELL_RUN_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Cap on the persisted stdout/stderr string per cell envelope. When a
 /// cell produces more output than this (e.g. a 1000-step CatBoost
 /// progress bar), the middle of the stream is replaced with an elision
@@ -845,24 +852,41 @@ impl SessionHandle {
         let mut introspection: Option<serde_json::Value> = None;
         let mut displays: Vec<crate::fs::journal::Display> = Vec::new();
         let mut error_text: Option<String> = None;
+        let cell_deadline = Instant::now() + CELL_RUN_TIMEOUT;
 
         loop {
             // Pick the soonest pending live-flush deadline across both
             // streams, so we wake up to flush before the broadcast
-            // channel can lag. Defaults to "far future" when both
-            // coalescers are idle.
-            let next_deadline = match (stdout_live.deadline(), stderr_live.deadline()) {
+            // channel can lag. Defaults to the cell-run timeout so a
+            // wedged kernel can't pin the in-flight slot forever.
+            let live_deadline = match (stdout_live.deadline(), stderr_live.deadline()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            let next_deadline = match live_deadline {
+                Some(d) => d.min(cell_deadline),
+                None => cell_deadline,
+            };
             let recv = sub.recv();
             tokio::pin!(recv);
-            let ev = if let Some(deadline) = next_deadline {
-                tokio::select! {
-                    biased;
-                    res = &mut recv => res,
-                    _ = tokio::time::sleep_until(deadline.into()) => {
-                        // Time-based flush of whichever stream is due.
+            let ev = tokio::select! {
+                biased;
+                res = &mut recv => res,
+                _ = tokio::time::sleep_until(next_deadline.into()) => {
+                    if Instant::now() >= cell_deadline {
+                        // Hard timeout. Tell the kernel to abandon the
+                        // cell, flush any pending live bytes, append
+                        // CellAborted, and free the slot. The kernel
+                        // may or may not honor Cancel cleanly; that's
+                        // a kernel concern, not ours.
+                        warn!(cell_id = %cell_id, "cell_run timed out");
+                        let _ = self
+                            .inner
+                            .kernel
+                            .send(KernelCommand::Cancel {
+                                cell_id: cell_id.clone(),
+                            })
+                            .await;
                         if let Some(chunk) = stdout_live.take() {
                             self.emit_live(LiveEvent::CellStdout {
                                 cell_id: cell_id.clone(),
@@ -875,11 +899,31 @@ impl SessionHandle {
                                 chunk,
                             });
                         }
-                        continue;
+                        self.append(EntryKind::CellAborted {
+                            cell_id: cell_id.clone(),
+                            reason: format!(
+                                "timeout after {}s",
+                                CELL_RUN_TIMEOUT.as_secs()
+                            ),
+                        })
+                        .await?;
+                        return Ok(None);
                     }
+                    // Live-flush wake; loop to re-evaluate.
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::CellStdout {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::CellStderr {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    continue;
                 }
-            } else {
-                recv.await
             };
             let ev = match ev {
                 Ok(ev) => ev,

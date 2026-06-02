@@ -308,6 +308,17 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
 
     let server_paths = paths.clone();
     let tcp_bind = args.http;
+    // Refuse to bind anything other than localhost. The embedded web UI
+    // and the WS upgrade path have no origin checks; exposing the
+    // control plane on a routable interface would let any host on the
+    // network drive cell execution and the agent. If the user really
+    // wants a remote daemon, they have to come back with explicit
+    // intent — for now we just fail loud at startup.
+    if !tcp_bind.ip().is_loopback() {
+        anyhow::bail!(
+            "--http must bind to a loopback address (127.0.0.1 or ::1); got {tcp_bind}",
+        );
+    }
     let result = runtime.block_on(async move {
         let shutdown = async {
             if let Err(e) = tokio::signal::ctrl_c().await {
