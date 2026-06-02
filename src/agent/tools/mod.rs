@@ -18,7 +18,7 @@ use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
 use crate::files::FileError;
-use crate::fs::journal::EntryKind;
+use crate::fs::journal::{EntryKind, GitCommitKind};
 use crate::permissions::PermissionRequest;
 
 mod files;
@@ -193,6 +193,17 @@ pub enum ToolError {
 
     #[error("no active plan; call plan(op='set', ...) first")]
     NoActivePlan,
+
+    /// A plan-driven git commit attempt failed. Surfaces the same way
+    /// for libgit2-level errors and for pre-commit hook rejections —
+    /// the step status stays unchanged and the agent must fix the
+    /// underlying issue before retrying the transition. The matching
+    /// `GitCommitFailed` journal entry carries the captured details.
+    #[error("git {kind:?} commit failed: {message}")]
+    GitCommitFailed {
+        kind: GitCommitKind,
+        message: String,
+    },
 }
 
 impl ToolError {
@@ -223,6 +234,7 @@ impl ToolError {
             ToolError::UnknownBacklogItem { .. } => "unknown-backlog-item",
             ToolError::InvalidPlanTransition { .. } => "invalid-plan-transition",
             ToolError::NoActivePlan => "no-active-plan",
+            ToolError::GitCommitFailed { .. } => "git-commit-failed",
         }
     }
 

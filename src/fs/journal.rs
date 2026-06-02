@@ -97,6 +97,27 @@ pub enum GitCommitKind {
     Step,
 }
 
+/// Outcome of a plan-driven commit attempt. Folded into the `GitCommit`
+/// journal entry so every step transition records its git result —
+/// committed (with the sha) or clean tree (nothing to commit). Failures
+/// live in the separate `GitCommitFailed` variant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum GitCommitOutcome {
+    /// A commit was created.
+    Committed {
+        sha: String,
+        short_sha: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+    },
+    /// The working tree was clean — nothing to commit. This is normal
+    /// for cell-only/exploration steps and for sync attempts when the
+    /// previous step left a clean tree.
+    Clean,
+}
+
 /// Variant-specific payload. The `type` discriminator on the wire matches the
 /// table in `design/02-journal-format.md`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -363,17 +384,15 @@ pub enum EntryKind {
         open: usize,
         dropped: usize,
     },
-    /// A plan-driven git commit was successfully recorded.
-    /// `step_id` is the plan step that triggered it (always set in v0
-    /// because all commits are plan-driven).
+    /// A plan-driven git commit *attempt*. `step_id` is the plan step
+    /// that triggered it (always set in v0 because all commits are
+    /// plan-driven). `outcome` is `Committed { sha, … }` on success or
+    /// `Clean` when the working tree was clean and there was nothing
+    /// to commit. Failures live in [`EntryKind::GitCommitFailed`].
     GitCommit {
-        sha: String,
-        short_sha: String,
         kind: GitCommitKind,
         step_id: String,
-        message: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        files: Vec<String>,
+        outcome: GitCommitOutcome,
     },
     /// A plan-driven commit failed (typically because pre-commit hooks
     /// rejected the change after restage-once). The step transition is

@@ -588,34 +588,49 @@ fn write_entry(out: &mut String, entry: &Entry) {
             );
         }
         EntryKind::GitCommit {
-            sha: _,
-            short_sha,
             kind,
             step_id,
-            message,
-            files,
+            outcome,
         } => {
             let kind_str = match kind {
                 crate::fs::journal::GitCommitKind::Sync => "sync",
                 crate::fs::journal::GitCommitKind::Step => "step",
             };
-            let _ = writeln!(
-                out,
-                "<git_commit id=\"{}\" sha=\"{}\" kind=\"{}\" step=\"{}\">",
-                escape_attr(&entry.id),
-                escape_attr(short_sha),
-                kind_str,
-                escape_attr(step_id),
-            );
-            out.push_str("  <message>");
-            out.push_str(&escape_text(message));
-            out.push_str("</message>\n");
-            if !files.is_empty() {
-                out.push_str("  <files>");
-                out.push_str(&escape_text(&files.join(", ")));
-                out.push_str("</files>\n");
+            match outcome {
+                crate::fs::journal::GitCommitOutcome::Committed {
+                    short_sha,
+                    message,
+                    files,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "<git_commit id=\"{}\" kind=\"{}\" step=\"{}\" outcome=\"committed\" sha=\"{}\">",
+                        escape_attr(&entry.id),
+                        kind_str,
+                        escape_attr(step_id),
+                        escape_attr(short_sha),
+                    );
+                    out.push_str("  <message>");
+                    out.push_str(&escape_text(message));
+                    out.push_str("</message>\n");
+                    if !files.is_empty() {
+                        out.push_str("  <files>");
+                        out.push_str(&escape_text(&files.join(", ")));
+                        out.push_str("</files>\n");
+                    }
+                    out.push_str("</git_commit>\n");
+                }
+                crate::fs::journal::GitCommitOutcome::Clean => {
+                    let _ = writeln!(
+                        out,
+                        "<git_commit id=\"{}\" kind=\"{}\" step=\"{}\" outcome=\"clean\"/>",
+                        escape_attr(&entry.id),
+                        kind_str,
+                        escape_attr(step_id),
+                    );
+                }
             }
-            out.push_str("</git_commit>\n");
         }
         EntryKind::GitCommitFailed {
             kind,

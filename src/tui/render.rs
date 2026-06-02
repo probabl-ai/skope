@@ -601,13 +601,32 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             None,
         ),
         K::GitCommit {
-            short_sha, message, ..
-        } => tagged(
-            &format!("git {short_sha}"),
-            Style::Cyan,
-            String::new(),
-            Some(message),
-        ),
+            kind,
+            outcome,
+            step_id,
+            ..
+        } => {
+            let kind_str = match kind {
+                crate::fs::journal::GitCommitKind::Sync => "sync",
+                crate::fs::journal::GitCommitKind::Step => "step",
+            };
+            match outcome {
+                crate::fs::journal::GitCommitOutcome::Committed {
+                    short_sha, message, ..
+                } => tagged(
+                    &format!("git {short_sha}"),
+                    Style::Cyan,
+                    String::new(),
+                    Some(message),
+                ),
+                crate::fs::journal::GitCommitOutcome::Clean => tagged(
+                    &format!("git clean ({kind_str})"),
+                    Style::Dim,
+                    format!("step {step_id} — nothing to commit"),
+                    None,
+                ),
+            }
+        }
         K::GitCommitFailed { reason, .. } => tagged(
             "git failed",
             Style::Yellow,
@@ -1288,12 +1307,14 @@ mod tests {
                 + "submission as a fallback artefact for the next Kaggle upload";
         let lines = format_entry(
             &entry(EntryKind::GitCommit {
-                sha: "ef4f12abcd1234567890".into(),
-                short_sha: "ef4f12a".into(),
                 kind: crate::fs::journal::GitCommitKind::Step,
                 step_id: "04_submission".into(),
-                message: long_msg.clone(),
-                files: Vec::new(),
+                outcome: crate::fs::journal::GitCommitOutcome::Committed {
+                    sha: "ef4f12abcd1234567890".into(),
+                    short_sha: "ef4f12a".into(),
+                    message: long_msg.clone(),
+                    files: Vec::new(),
+                },
             }),
             &HashSet::new(),
         );

@@ -33,7 +33,20 @@ Manage the plan via the `plan` tool. Write tools refuse without an active plan (
 
 **Lifecycle invariants.** At most one step is `in_progress` at a time. `done` requires a `result` (and `refs` to the journal entry ULIDs that produced it). `abandoned` requires a `reason`. Mark `in_progress` before doing the work; mark `done` immediately after. Call `plan(op="finish", summary="…")` when the goal is met; never auto-create a new plan after `finish` — that's the user's call.
 
-**Plan steps and git.** Step transitions drive git history automatically — you do not have a `commit` tool. Entering `in_progress` produces a `chore(sync): pre <step-id>` commit if the tree was dirty. Marking a step `done` produces a Conventional Commits commit with the step id as scope: `<type>(<step-id>): <imperative summary>` followed by the step's `result` as the body. Type is picked from the step's `question` keywords (`feat`, `fix`, `refactor`, `docs`, `test`, `data`, `exp`, `chore`). If pre-commit hooks reject the change, the transition returns `<tool_error type="invalid-plan-transition"/>` and the step stays `in_progress` — read the latest `<git_commit_failed>` entry, fix the issue, and retry. Phrase your step `question` so the summary reads as an imperative ("load the CSV", not "can we load it") — it goes straight into the commit subject.
+**Plan steps and git.** Step transitions drive git history automatically — you do not have a `commit` tool. Two triggers fire:
+
+- Entering `in_progress` from any non-`in_progress` state → sync commit: `chore(sync): pre <step-id>` (only if the tree was dirty).
+- Reaching `done` from any non-`done` state → step commit: a Conventional Commits message `<type>(<step-id>): <imperative summary>` (body = step `result`). Type is picked from the step's `question` keywords (`feat`, `fix`, `refactor`, `docs`, `test`, `data`, `exp`, `chore`).
+
+The mark-`in_progress`-then-`done` flow is the recommended path — it separates pre-step WIP from the step's own work into two commits. A direct `approved → done` transition still produces a step commit, but everything dirty gets absorbed into it; you lose the sync/step separation in `git log`.
+
+Every transition that fires a commit trigger reports its result inline in the `plan_updated` XML:
+- `<git_commit kind="sync|step" outcome="committed" sha="…" subject="…"/>` — a commit was created (matching entry in the journal).
+- `<git_commit kind="sync|step" outcome="clean"/>` — the working tree was clean and there was nothing to commit. This is normal for cell-only/exploration steps.
+
+On commit failure (pre-commit hooks reject the change, or libgit2 errors out), the tool returns `<tool_error type="git-commit-failed"/>`. The step status is **not** updated — it stays at the previous status. A `<git_commit_failed>` entry is appended to the journal with the captured `details`. Fix the underlying issue (e.g. address the hook complaint, resolve a corrupt repo) and retry the same plan transition. **Do not move on to another step until the failure is resolved**, otherwise the next step will lack the prior step's commit.
+
+Phrase your step `question` so the summary reads as an imperative ("load the CSV", not "can we load it") — it goes straight into the commit subject. Note: `abandoned` is terminal; a step that was `abandoned` cannot be transitioned back to `in_progress`/`done` (create a new step instead).
 
 ## Backlog
 
