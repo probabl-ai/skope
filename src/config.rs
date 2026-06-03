@@ -32,6 +32,16 @@ pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_CHATGPT_AUTH_BASE_URL: &str = "https://auth.openai.com";
 
+pub const DEFAULT_AUTONOMY: &str = "L2";
+pub const DEFAULT_GIT_INTEGRATION: bool = true;
+
+pub const DEFAULT_MAX_ITERATIONS: u32 = 64;
+pub const DEFAULT_MAX_RESETS: u32 = 3;
+pub const DEFAULT_DOOM_REPEAT_LIMIT: u32 = 5;
+pub const DEFAULT_SCRIPT_TIMEOUT_S: u32 = 600;
+pub const DEFAULT_CELL_TIMEOUT_S: u64 = 600;
+pub const DEFAULT_STDOUT_CAP_BYTES: usize = 32 * 1024;
+
 /// Which LLM provider backs the agent for this daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -101,12 +111,64 @@ pub struct ProviderConfig {
     pub auth_base_url: Option<String>,
 }
 
+/// Agent / execution settings. All fields optional so an empty block (or
+/// a partial one) keeps today's hardcoded defaults.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct AgentSettings {
+    /// Tool-iteration budget per "window" before the loop soft-resets.
+    pub max_iterations: Option<u32>,
+    /// Number of soft resets allowed before `TurnBudgetExhausted`.
+    pub max_resets: Option<u32>,
+    /// Identical-call streak that trips the doom-loop detector.
+    pub doom_repeat_limit: Option<u32>,
+    /// Default `script_run` timeout in seconds. Per-call `timeout_s` still
+    /// wins; max-clamp (7200s) is not configurable.
+    pub script_timeout_s: Option<u32>,
+    /// Default `cell_run` timeout in seconds.
+    pub cell_timeout_s: Option<u64>,
+    /// Cap on the persisted stdout/stderr blob per cell/script envelope.
+    pub stdout_cap_bytes: Option<usize>,
+}
+
+impl AgentSettings {
+    pub fn max_iterations(&self) -> u32 {
+        self.max_iterations.unwrap_or(DEFAULT_MAX_ITERATIONS)
+    }
+    pub fn max_resets(&self) -> u32 {
+        self.max_resets.unwrap_or(DEFAULT_MAX_RESETS)
+    }
+    pub fn doom_repeat_limit(&self) -> u32 {
+        self.doom_repeat_limit.unwrap_or(DEFAULT_DOOM_REPEAT_LIMIT)
+    }
+    pub fn script_timeout_s(&self) -> u32 {
+        self.script_timeout_s.unwrap_or(DEFAULT_SCRIPT_TIMEOUT_S)
+    }
+    pub fn cell_timeout_s(&self) -> u64 {
+        self.cell_timeout_s.unwrap_or(DEFAULT_CELL_TIMEOUT_S)
+    }
+    pub fn stdout_cap_bytes(&self) -> usize {
+        self.stdout_cap_bytes.unwrap_or(DEFAULT_STDOUT_CAP_BYTES)
+    }
+}
+
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct SkopeConfig {
     /// Used by `main.rs` when `--provider` is not given on the CLI.
     pub default_provider: Option<String>,
     pub providers: HashMap<String, ProviderConfig>,
+    /// Default autonomy level (`L2` or `L3`) when `--autonomy` is not on
+    /// the CLI.
+    pub autonomy: Option<String>,
+    /// Optional path to a system prompt file. When set, replaces the
+    /// built-in `include_str!("agent/system.md")` for all sessions.
+    pub system_prompt_path: Option<PathBuf>,
+    /// Master switch for skope's git automation: `false` disables both
+    /// the workspace `git init` bootstrap and plan-step auto-commits.
+    /// Default = true.
+    pub git_integration: Option<bool>,
+    pub agent: AgentSettings,
 }
 
 impl SkopeConfig {
@@ -131,6 +193,26 @@ impl SkopeConfig {
     pub fn provider(&self, kind: ProviderKind) -> Option<&ProviderConfig> {
         self.providers.get(kind.id())
     }
+
+    /// Whether skope is allowed to touch git in this workspace
+    /// (`ensure_repo()` at startup and plan-step commits).
+    pub fn git_integration_enabled(&self) -> bool {
+        self.git_integration.unwrap_or(DEFAULT_GIT_INTEGRATION)
+    }
+}
+
+/// Resolve the autonomy level via CLI → config → built-in default.
+/// Returns the raw string; the caller parses it with `Autonomy::parse`.
+pub fn resolve_autonomy(cli: Option<&str>, cfg: &SkopeConfig) -> String {
+    if let Some(s) = cli {
+        return s.to_string();
+    }
+    if let Some(s) = cfg.autonomy.as_deref() {
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    DEFAULT_AUTONOMY.to_string()
 }
 
 /// `$SKOPE_HOME` if set, else `$HOME/.skope`. Falls back to `.skope` in
@@ -232,6 +314,76 @@ mod tests {
         assert!(cfg.providers.is_empty());
         std::env::remove_var("SKOPE_HOME");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn partial_file_keeps_defaults() {
+        // Only `agent.doom_repeat_limit` set; every other field falls
+        // through to its built-in default.
+        let raw = r#"{"agent": {"doom_repeat_limit": 9}}"#;
+        let cfg: SkopeConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.agent.doom_repeat_limit(), 9);
+        assert_eq!(cfg.agent.max_iterations(), DEFAULT_MAX_ITERATIONS);
+        assert_eq!(cfg.agent.max_resets(), DEFAULT_MAX_RESETS);
+        assert_eq!(cfg.agent.script_timeout_s(), DEFAULT_SCRIPT_TIMEOUT_S);
+        assert_eq!(cfg.agent.cell_timeout_s(), DEFAULT_CELL_TIMEOUT_S);
+        assert_eq!(cfg.agent.stdout_cap_bytes(), DEFAULT_STDOUT_CAP_BYTES);
+        assert!(cfg.git_integration_enabled());
+        assert!(cfg.autonomy.is_none());
+        assert!(cfg.system_prompt_path.is_none());
+    }
+
+    #[test]
+    fn full_shape_round_trips() {
+        let raw = r#"{
+            "autonomy": "L3",
+            "system_prompt_path": "/tmp/sp.md",
+            "git_integration": false,
+            "agent": {
+                "max_iterations": 128,
+                "max_resets": 1,
+                "doom_repeat_limit": 8,
+                "script_timeout_s": 30,
+                "cell_timeout_s": 45,
+                "stdout_cap_bytes": 8192
+            }
+        }"#;
+        let cfg: SkopeConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.autonomy.as_deref(), Some("L3"));
+        assert_eq!(
+            cfg.system_prompt_path.as_deref(),
+            Some(std::path::Path::new("/tmp/sp.md"))
+        );
+        assert!(!cfg.git_integration_enabled());
+        assert_eq!(cfg.agent.max_iterations(), 128);
+        assert_eq!(cfg.agent.max_resets(), 1);
+        assert_eq!(cfg.agent.doom_repeat_limit(), 8);
+        assert_eq!(cfg.agent.script_timeout_s(), 30);
+        assert_eq!(cfg.agent.cell_timeout_s(), 45);
+        assert_eq!(cfg.agent.stdout_cap_bytes(), 8192);
+    }
+
+    #[test]
+    fn resolve_autonomy_cascade() {
+        // No CLI, no config → default.
+        let cfg = SkopeConfig::default();
+        assert_eq!(resolve_autonomy(None, &cfg), DEFAULT_AUTONOMY);
+
+        // Config wins over default.
+        let cfg = SkopeConfig {
+            autonomy: Some("L3".into()),
+            ..SkopeConfig::default()
+        };
+        assert_eq!(resolve_autonomy(None, &cfg), "L3");
+        // CLI wins over config.
+        assert_eq!(resolve_autonomy(Some("L2"), &cfg), "L2");
+
+        // Empty config string falls through to the default.
+        let cfg = SkopeConfig {
+            autonomy: Some(String::new()),
+            ..SkopeConfig::default()
+        };
+        assert_eq!(resolve_autonomy(None, &cfg), DEFAULT_AUTONOMY);
     }
 
     #[test]

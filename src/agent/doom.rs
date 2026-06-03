@@ -22,10 +22,11 @@
 //! message back into the conversation and lets the model try again. The
 //! loop is not aborted by the detector.
 
-/// Repeat threshold for the identical-streak detector. Five is high
-/// enough that a legitimate retry-with-fix doesn't trip, low enough that
-/// a model burning context on the same empty grep gets caught quickly.
-pub const REPEAT_LIMIT: u32 = 5;
+/// Default repeat threshold for the identical-streak detector. Five is
+/// high enough that a legitimate retry-with-fix doesn't trip, low enough
+/// that a model burning context on the same empty grep gets caught
+/// quickly. Override via `SkopeConfig::agent.doom_repeat_limit`.
+pub const DEFAULT_REPEAT_LIMIT: u32 = 5;
 
 /// Maximum pattern length the cycle detector considers. `L = 2` catches
 /// A,B,A,B; `L = 5` catches A,B,C,D,E,A,B,C,D,E.
@@ -34,12 +35,19 @@ const MAX_CYCLE_LEN: usize = 5;
 /// Sliding window of observations kept for cycle detection.
 const CYCLE_WINDOW: usize = 2 * MAX_CYCLE_LEN;
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DoomLoopDetector {
     last_key: Option<String>,
     streak: u32,
+    repeat_limit: u32,
     /// Recent observations, oldest first. Capped at `CYCLE_WINDOW`.
     window: Vec<String>,
+}
+
+impl Default for DoomLoopDetector {
+    fn default() -> Self {
+        Self::with_limit(DEFAULT_REPEAT_LIMIT)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +69,17 @@ impl DoomLoopDetector {
         Self::default()
     }
 
+    /// Build with a custom identical-streak threshold. Used by the agent
+    /// run loop to honor `SkopeConfig::agent.doom_repeat_limit`.
+    pub fn with_limit(repeat_limit: u32) -> Self {
+        Self {
+            last_key: None,
+            streak: 0,
+            repeat_limit,
+            window: Vec::new(),
+        }
+    }
+
     /// Observe one tool call (by its outcome-class key). Returns the
     /// first trip condition that matches; the caller is responsible for
     /// rearming via `reset()`.
@@ -80,7 +99,7 @@ impl DoomLoopDetector {
             self.window.drain(0..drop);
         }
 
-        if self.streak >= REPEAT_LIMIT {
+        if self.streak >= self.repeat_limit {
             return DoomCheck::Tripped {
                 repeats: self.streak,
             };

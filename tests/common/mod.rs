@@ -74,6 +74,7 @@ impl Daemon {
                     model: String::new(),
                 },
                 Autonomy::default(),
+                std::sync::Arc::new(skope::config::SkopeConfig::default()),
                 async {
                     let _ = rx.await;
                 },

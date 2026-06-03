@@ -616,7 +616,8 @@ mod tests {
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let store = Arc::new(PermissionStore::load(&ws).unwrap());
         let gate = Gate::new(store, Autonomy::default());
-        Some(SessionHandle::new(ws, session, kernel, None, gate).unwrap())
+        let cfg = Arc::new(crate::config::SkopeConfig::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

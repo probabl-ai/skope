@@ -16,6 +16,7 @@ use tokio::net::UnixListener;
 use tracing::{error, info, info_span, warn, Instrument};
 
 use crate::agent::{Provider, ProviderError};
+use crate::config::SkopeConfig;
 use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::git::GitRepo;
 use crate::kernel::{KernelHandle, PythonPath};
@@ -82,6 +83,7 @@ pub async fn run<F>(
     provider: Option<std::sync::Arc<dyn Provider>>,
     provider_status: ProviderStatus,
     autonomy: Autonomy,
+    cfg: std::sync::Arc<SkopeConfig>,
     shutdown: F,
 ) -> Result<()>
 where
@@ -89,10 +91,15 @@ where
 {
     // Bootstrap the workspace git repo before anything else writes to
     // disk. The repo is the durable record of plan-step commits;
-    // creating it lazily later races with file edits.
+    // creating it lazily later races with file edits. Skipped entirely
+    // when `git_integration` is disabled in the user's config.
     let git = GitRepo::new(workspace.root().to_path_buf());
-    git.ensure().context("ensure workspace git repo")?;
-    info!(root = %workspace.root().display(), "git repo ready");
+    if cfg.git_integration_enabled() {
+        git.ensure().context("ensure workspace git repo")?;
+        info!(root = %workspace.root().display(), "git repo ready");
+    } else {
+        info!("git integration disabled in config; skipping ensure_repo()");
+    }
 
     info!(python = %python.as_path().display(), "starting python kernel");
     let kernel = KernelHandle::start_in(python, Some(workspace.root()))
@@ -115,6 +122,7 @@ where
         kernel.clone(),
         provider,
         gate,
+        cfg.clone(),
     )?;
 
     // Announce the provider's *configured* state immediately so clients
@@ -263,7 +271,8 @@ mod tests {
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let store = Arc::new(PermissionStore::load(&ws).unwrap());
         let gate = Gate::new(store, Autonomy::default());
-        Some(SessionHandle::new(ws, session, kernel, provider, gate).unwrap())
+        let cfg = Arc::new(SkopeConfig::default());
+        Some(SessionHandle::new(ws, session, kernel, provider, gate, cfg).unwrap())
     }
 
     fn extract_status(ev: &LiveEvent) -> (bool, bool, &str, Option<&str>) {

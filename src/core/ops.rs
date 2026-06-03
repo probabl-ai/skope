@@ -139,7 +139,7 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
                 }]);
             };
             let s = state.clone();
-            let cfg = crate::agent::AgentConfig::new(provider);
+            let cfg = crate::agent::AgentConfig::from_skope(provider, state.config());
             tokio::spawn(async move {
                 if let Err(e) = crate::agent::run_agent(s.clone(), cfg, prompt, cancel).await {
                     error!(error = %e, "agent run failed");
@@ -300,7 +300,8 @@ mod tests {
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let store = Arc::new(PermissionStore::load(&ws).unwrap());
         let gate = Gate::new(store, Autonomy::default());
-        Some(SessionHandle::new(ws, session, kernel, None, gate).unwrap())
+        let cfg = Arc::new(crate::config::SkopeConfig::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

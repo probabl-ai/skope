@@ -498,13 +498,21 @@ async fn run_update(
     let mut sync_outcome: Option<GitCommitOutcome> = None;
     let mut step_outcome: Option<GitCommitOutcome> = None;
 
-    let attempt_sync = matches!(new_status, StepStatus::InProgress)
+    // When git integration is disabled in `~/.skope/config.json`, the
+    // workspace repo was never initialized in `core::run` and the agent
+    // shouldn't try to commit. Skip both triggers so the plan transition
+    // still proceeds (state-only, no git side effects).
+    let git_enabled = state.config().git_integration_enabled();
+
+    let attempt_sync = git_enabled
+        && matches!(new_status, StepStatus::InProgress)
         && !matches!(from_status, StepStatus::InProgress);
     // Step commit fires on *any* non-Done → Done. This catches the
     // happy path `InProgress → Done` and the LLM-skip path
     // `Approved → Done`, where the step commit absorbs everything that
     // would otherwise have been a sync commit.
-    let attempt_step = matches!(new_status, StepStatus::Done)
+    let attempt_step = git_enabled
+        && matches!(new_status, StepStatus::Done)
         && !matches!(from_status, StepStatus::Done);
 
     if attempt_sync {
@@ -1194,7 +1202,8 @@ mod tests {
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let store = std::sync::Arc::new(PermissionStore::load(&ws).unwrap());
         let gate = Gate::new(store, Aut::L3);
-        let s = SessionHandle::new(ws, session, kernel, None, gate).unwrap();
+        let cfg = std::sync::Arc::new(crate::config::SkopeConfig::default());
+        let s = SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap();
         Some((s, p))
     }
 

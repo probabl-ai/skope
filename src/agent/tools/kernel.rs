@@ -131,7 +131,9 @@ pub(super) async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result
 
 // --- script_run ---------------------------------------------------------
 
-const SCRIPT_DEFAULT_TIMEOUT_S: u32 = 600;
+/// Hard upper bound (2 hours) on `script_run` timeout. Per-call
+/// `timeout_s` and the user's `agent.script_timeout_s` default both
+/// clamp against this — there's no path to disable it from config.
 const SCRIPT_MAX_TIMEOUT_S: u32 = 7200;
 
 pub(super) async fn run_script_tool(state: &SessionHandle, input: Value) -> Result<ToolOutcome> {
@@ -171,7 +173,7 @@ pub(super) async fn run_script_tool(state: &SessionHandle, input: Value) -> Resu
 
     let timeout_s = parsed
         .timeout_s
-        .unwrap_or(SCRIPT_DEFAULT_TIMEOUT_S)
+        .unwrap_or_else(|| state.config().agent.script_timeout_s())
         .clamp(1, SCRIPT_MAX_TIMEOUT_S);
     let timeout = std::time::Duration::from_secs(timeout_s as u64);
 

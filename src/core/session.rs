@@ -18,6 +18,7 @@ use tracing::warn;
 
 use crate::agent::Provider;
 use crate::backlog::BacklogStore;
+use crate::config::SkopeConfig;
 use crate::files::ReadCache;
 use crate::fs::journal::{read_all, Entry, EntryKind, JournalWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
@@ -29,21 +30,6 @@ use crate::snapshots::Snapshots;
 
 const BROADCAST_CAPACITY: usize = 1024;
 const LIVE_CAPACITY: usize = 1024;
-
-/// Maximum wall-clock time a single `cell_run` may occupy the kernel.
-/// On expiry the cell is treated as hung: the kernel receives a Cancel,
-/// the journal gets a `CellAborted{reason: "timeout"}`, and the
-/// in-flight slot is released. Without this, a kernel that stops
-/// responding to commands pins the slot for the lifetime of the daemon.
-const CELL_RUN_TIMEOUT: Duration = Duration::from_secs(600);
-
-/// Cap on the persisted stdout/stderr string per cell envelope. When a
-/// cell produces more output than this (e.g. a 1000-step CatBoost
-/// progress bar), the middle of the stream is replaced with an elision
-/// marker so the journal stays small and the LLM context renderer in
-/// `fs::render` has a bounded blob to work with. The full text is still
-/// delivered live during execution; only the archived blob is trimmed.
-const STDOUT_CAP_BYTES: usize = 32 * 1024;
 
 /// Bytes to buffer before flushing a coalesced live stdout/stderr event,
 /// and the maximum wall-clock latency between a byte arriving and the
@@ -381,6 +367,12 @@ struct Inner {
     plan_version: AtomicU64,
     backlog_store: Arc<BacklogStore>,
     git: Arc<GitRepo>,
+    cfg: Arc<SkopeConfig>,
+    /// Resolved system prompt for this session. Either the embedded
+    /// `include_str!("agent/system.md")` fallback or the contents of
+    /// `cfg.system_prompt_path` if set. Read once at session start so
+    /// the per-turn loop doesn't re-stat the file.
+    system_prompt: Arc<str>,
 }
 
 impl SessionHandle {
@@ -390,6 +382,7 @@ impl SessionHandle {
         kernel: KernelHandle,
         provider: Option<Arc<dyn Provider>>,
         gate: Gate,
+        cfg: Arc<SkopeConfig>,
     ) -> Result<Self> {
         let journal_path = workspace.journal_file(&session);
         let writer = JournalWriter::for_session(&workspace, &session)?;
@@ -407,6 +400,7 @@ impl SessionHandle {
         let backlog_store = Arc::new(BacklogStore::at(workspace.backlog_file()));
         let _ = backlog_store.load();
         let git = Arc::new(GitRepo::new(workspace.root().to_path_buf()));
+        let system_prompt = resolve_system_prompt(&cfg);
         Ok(Self {
             inner: Arc::new(Inner {
                 session,
@@ -433,8 +427,18 @@ impl SessionHandle {
                 plan_version: AtomicU64::new(initial_version),
                 backlog_store,
                 git,
+                cfg,
+                system_prompt,
             }),
         })
+    }
+
+    pub fn config(&self) -> &Arc<SkopeConfig> {
+        &self.inner.cfg
+    }
+
+    pub fn system_prompt(&self) -> &str {
+        &self.inner.system_prompt
     }
 
     pub fn git(&self) -> &Arc<GitRepo> {
@@ -844,15 +848,17 @@ impl SessionHandle {
             })
             .await?;
 
-        let mut stdout_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
-        let mut stderr_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let stdout_cap = self.inner.cfg.agent.stdout_cap_bytes();
+        let cell_timeout = Duration::from_secs(self.inner.cfg.agent.cell_timeout_s());
+        let mut stdout_acc = BoundedAccumulator::new(stdout_cap);
+        let mut stderr_acc = BoundedAccumulator::new(stdout_cap);
         let mut stdout_live = LiveCoalescer::new();
         let mut stderr_live = LiveCoalescer::new();
         let mut result: Option<ResultValue> = None;
         let mut introspection: Option<serde_json::Value> = None;
         let mut displays: Vec<crate::fs::journal::Display> = Vec::new();
         let mut error_text: Option<String> = None;
-        let cell_deadline = Instant::now() + CELL_RUN_TIMEOUT;
+        let cell_deadline = Instant::now() + cell_timeout;
 
         loop {
             // Pick the soonest pending live-flush deadline across both
@@ -903,7 +909,7 @@ impl SessionHandle {
                             cell_id: cell_id.clone(),
                             reason: format!(
                                 "timeout after {}s",
-                                CELL_RUN_TIMEOUT.as_secs()
+                                cell_timeout.as_secs()
                             ),
                         })
                         .await?;
@@ -1158,8 +1164,9 @@ impl SessionHandle {
         // existing cell semantics).
         let cancel_notify = self.inner.agent_cancel.lock().await.clone();
 
-        let mut stdout_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
-        let mut stderr_acc = BoundedAccumulator::new(STDOUT_CAP_BYTES);
+        let stdout_cap = self.inner.cfg.agent.stdout_cap_bytes();
+        let mut stdout_acc = BoundedAccumulator::new(stdout_cap);
+        let mut stderr_acc = BoundedAccumulator::new(stdout_cap);
         let mut stdout_live = LiveCoalescer::new();
         let mut stderr_live = LiveCoalescer::new();
 
@@ -1382,6 +1389,30 @@ impl SessionHandle {
             });
         }
     }
+}
+
+/// Embedded agent system prompt — the build-time fallback for sessions
+/// that have no `system_prompt_path` configured.
+const EMBEDDED_SYSTEM_PROMPT: &str = include_str!("../agent/system.md");
+
+/// Resolve the system prompt for a session: `cfg.system_prompt_path`
+/// when set and readable, else the embedded build-time prompt. A
+/// configured-but-unreadable path is logged and falls back to the
+/// embedded prompt — we don't want a session to refuse to start because
+/// a user's config points at a stale path.
+fn resolve_system_prompt(cfg: &SkopeConfig) -> Arc<str> {
+    if let Some(path) = cfg.system_prompt_path.as_deref() {
+        match std::fs::read_to_string(path) {
+            Ok(s) => {
+                tracing::info!(path = %path.display(), bytes = s.len(), "using custom system prompt");
+                return Arc::from(s);
+            }
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "system_prompt_path unreadable; falling back to embedded prompt");
+            }
+        }
+    }
+    Arc::from(EMBEDDED_SYSTEM_PROMPT)
 }
 
 #[cfg(test)]

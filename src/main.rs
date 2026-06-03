@@ -170,9 +170,10 @@ struct DaemonArgs {
 
     /// Initial autonomy level: `L2` (default, prompt on dangerous) or
     /// `L3` (yolo, auto inside the allow-list). Toggleable at runtime
-    /// via the UI.
-    #[arg(long, default_value = "L2")]
-    autonomy: String,
+    /// via the UI. Falls through to `autonomy` in
+    /// `~/.skope/config.json`, then the built-in default `L2`.
+    #[arg(long)]
+    autonomy: Option<String>,
 
     /// Enable verbose (debug) logging. Equivalent to `SKOPE_LOG=debug`.
     #[arg(long)]
@@ -303,8 +304,10 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         &cfg,
     )?;
 
-    let autonomy = Autonomy::parse(&args.autonomy)
-        .with_context(|| format!("invalid --autonomy `{}` (expected L2 or L3)", args.autonomy))?;
+    let autonomy_raw = config::resolve_autonomy(args.autonomy.as_deref(), &cfg);
+    let autonomy = Autonomy::parse(&autonomy_raw)
+        .with_context(|| format!("invalid autonomy `{autonomy_raw}` (expected L2 or L3)"))?;
+    let cfg = Arc::new(cfg);
 
     let server_paths = paths.clone();
     let tcp_bind = args.http;
@@ -334,6 +337,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
             provider,
             provider_status,
             autonomy,
+            cfg,
             shutdown,
         )
         .await

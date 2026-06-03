@@ -19,24 +19,16 @@ use tracing::{debug, info_span, warn, Instrument};
 
 use crate::agent::context::{
     build_messages, dedupe_unchanged_reads, inject_env_block, inject_plan, ToolCallTrace,
-    SYSTEM_PROMPT,
 };
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::env_block::render_env_block;
 use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
+use crate::config::SkopeConfig;
 use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
 use crate::fs::journal::EntryKind;
 
-/// Tool-iteration budget per "window". Once the loop hits this, it
-/// soft-resets (up to `MAX_RESETS` times) before terminating. See
-/// `design/22-turn-budget.md`.
-const MAX_ITERATIONS: u32 = 64;
-/// Maximum number of soft resets allowed in one `run_agent` invocation.
-/// The total ceiling on tool turns is `MAX_ITERATIONS * (MAX_RESETS + 1)`
-/// = 256 with current settings.
-const MAX_RESETS: u32 = 3;
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
 
@@ -152,13 +144,19 @@ fn observe_capture(
 pub struct AgentConfig {
     pub provider: Arc<dyn Provider>,
     pub max_iterations: u32,
+    pub max_resets: u32,
+    pub doom_repeat_limit: u32,
 }
 
 impl AgentConfig {
-    pub fn new(provider: Arc<dyn Provider>) -> Self {
+    /// Build from the loaded `SkopeConfig`, applying each agent knob's
+    /// resolver (`Option → built-in default`).
+    pub fn from_skope(provider: Arc<dyn Provider>, cfg: &SkopeConfig) -> Self {
         Self {
             provider,
-            max_iterations: MAX_ITERATIONS,
+            max_iterations: cfg.agent.max_iterations(),
+            max_resets: cfg.agent.max_resets(),
+            doom_repeat_limit: cfg.agent.doom_repeat_limit(),
         }
     }
 }
@@ -192,7 +190,7 @@ async fn run_agent_inner(
         .await?;
 
     let tools = registry();
-    let mut doom = DoomLoopDetector::new();
+    let mut doom = DoomLoopDetector::with_limit(cfg.doom_repeat_limit);
     let mut iterations: u32 = 0;
     let mut resets_used: u32 = 0;
     let mut tool_calls: u32 = 0;
@@ -219,15 +217,15 @@ async fn run_agent_inner(
 
     'outer: loop {
         if iterations >= cfg.max_iterations {
-            // Window exhausted. Soft-reset up to MAX_RESETS times: write
+            // Window exhausted. Soft-reset up to cfg.max_resets times: write
             // a journal entry the model will see on the next turn,
             // nudge it with a user-intent message, rearm the doom
             // detector, zero the per-window counter, and keep looping.
-            // Past MAX_RESETS, write `TurnBudgetExhausted` (NOT an
+            // Past cfg.max_resets, write `TurnBudgetExhausted` (NOT an
             // Error — the run terminated cleanly because the budget was
             // spent) and break.
-            if resets_used < MAX_RESETS {
-                let resets_remaining = MAX_RESETS.saturating_sub(resets_used + 1);
+            if resets_used < cfg.max_resets {
+                let resets_remaining = cfg.max_resets.saturating_sub(resets_used + 1);
                 state
                     .append(EntryKind::TurnBudgetReset {
                         iterations_used: cfg.max_iterations,
@@ -302,11 +300,12 @@ async fn run_agent_inner(
         let cancel_call = cancel.clone();
         let debug_state = state.clone();
         let turn_index = iterations;
+        let system_prompt = state.system_prompt().to_string();
 
         let call_task = tokio::spawn(async move {
             stream_with_retry(
                 provider,
-                SYSTEM_PROMPT,
+                system_prompt,
                 messages_for_call,
                 tools_cloned,
                 tx,
@@ -536,7 +535,7 @@ async fn run_agent_inner(
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_retry(
     provider: Arc<dyn Provider>,
-    system: &'static str,
+    system: String,
     messages: Vec<Message>,
     tools: Vec<crate::agent::provider::ToolSpec>,
     out: mpsc::Sender<ProviderEvent>,
@@ -555,7 +554,7 @@ async fn stream_with_retry(
             turn,
             attempt,
             model: provider.model().to_string(),
-            system: system.to_string(),
+            system: system.clone(),
             messages: messages_json,
             tools: tools_json,
         });
@@ -567,11 +566,12 @@ async fn stream_with_retry(
         let stream_tools = tools.clone();
         let cancel_inner = cancel.clone();
         let provider_inner = provider.clone();
+        let stream_system = system.clone();
         let mut stream_task = tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_inner.notified() => Err(ProviderError::Cancelled),
-                r = provider_inner.stream(system, stream_messages, stream_tools, capture_tx) => r,
+                r = provider_inner.stream(&stream_system, stream_messages, stream_tools, capture_tx) => r,
             }
         });
 
