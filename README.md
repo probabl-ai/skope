@@ -10,12 +10,29 @@ Design docs live in [`design/`](design/README.md). Contribution rules live in
 
 v0, walking skeleton. macOS dev only.
 
-## Requirements
+## Install
+
+skope ships as a PyPI wheel — a self-contained binary, no Rust toolchain
+needed:
+
+```sh
+uv tool install skope     # or: pipx install skope / pip install skope
+skope tui                  # opens a terminal client (auto-spawns the daemon)
+
+uvx skope tui              # zero-install trial
+```
+
+skope runs Python cells with whatever `python3` is on PATH, **not** its own
+install env — so activate your project's environment first (or use
+`uv run skope tui`) to give cells access to your packages. Override explicitly
+with `--python /path/to/python`. See [design/25-packaging.md](design/25-packaging.md).
+
+## Requirements (development)
 
 - Rust **stable** (pinned in `rust-toolchain.toml`)
 - [`just`](https://github.com/casey/just) for repo recipes
 
-## Quickstart
+## Quickstart (from source)
 
 ```sh
 just build                              # cargo build
