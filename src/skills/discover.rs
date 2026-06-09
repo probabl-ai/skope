@@ -169,7 +169,15 @@ fn discover_dir(root: &Path, source: SkillSource, warnings: &mut Vec<SkillWarnin
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let mut parsed = parse(&src, &dir_display);
+        // Use the directory (== skill) name as the warning scope so logs
+        // identify the skill rather than burying the name at the end of a
+        // long path. `name-mismatch` warnings still carry the full path.
+        let scope = if dir_name.is_empty() {
+            dir_display.clone()
+        } else {
+            dir_name.clone()
+        };
+        let mut parsed = parse(&src, &scope);
         warnings.extend(std::mem::take(&mut parsed.warnings));
         if parsed.frontmatter.name.is_empty() {
             continue;
