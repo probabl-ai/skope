@@ -128,7 +128,7 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
         Op::AgentRun { prompt } => {
             let Some(provider) = state.provider() else {
                 return OpOutcome::Send(vec![Event::Error {
-                    message: "agent disabled: no provider configured".into(),
+                    message: format!("agent disabled — {}", crate::core::AGENT_DISABLED_HINT),
                     op: Some("agent_run".into()),
                 }]);
             };

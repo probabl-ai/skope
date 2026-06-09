@@ -572,14 +572,33 @@ const setRunning = ({ cell, agent }) => {
 const refreshRunIndicators = () => {
   const agentOn = agentRunningInferred || agentRunning;
   const cellOn = runningCells.size > 0 || runningScripts.size > 0 || !!activeCellId;
-  agentStatusEl.classList.toggle("running", agentOn);
+  const disabled = !!agentDisabledReason;
+  agentStatusEl.classList.toggle("running", agentOn && !disabled);
+  agentStatusEl.classList.toggle("disabled", disabled);
   cellStatusEl.classList.toggle("running", cellOn);
-  agentStatusEl.querySelector('[data-role="state"]').textContent = agentOn
+  agentStatusEl.querySelector('[data-role="state"]').textContent = disabled
+    ? "disabled"
+    : agentOn
     ? "running"
     : "idle";
   cellStatusEl.querySelector('[data-role="state"]').textContent = cellOn
     ? "running"
     : "idle";
+};
+
+let agentDisabledReason = null;
+const agentDisabledBannerEl = document.getElementById("agent-disabled-banner");
+const agentDisabledReasonEl = document.getElementById("agent-disabled-reason");
+const setAgentDisabled = (reason) => {
+  agentDisabledReason = reason || null;
+  if (agentDisabledReason) {
+    agentDisabledReasonEl.textContent = agentDisabledReason;
+    agentDisabledBannerEl.hidden = false;
+  } else {
+    agentDisabledBannerEl.hidden = true;
+    agentDisabledReasonEl.textContent = "";
+  }
+  refreshRunIndicators();
 };
 
 const send = (op) => {
@@ -2046,6 +2065,17 @@ const handleEvent = (ev) => {
       break;
     case "subscribed":
       break;
+    case "agent_provider_status": {
+      // Banner only when the daemon has actually disabled the agent —
+      // either no creds at boot or a Permanent probe error. Transient
+      // probe failures (timeout / 5xx / 429) leave the provider alive and
+      // `disabled=false`; showing "agent disabled" when prompts still
+      // work is a lie. Daemon owns the reason string
+      // (src/core/mod.rs::AGENT_DISABLED_HINT).
+      const reason = ev.disabled ? ev.error || "agent disabled" : null;
+      setAgentDisabled(reason);
+      break;
+    }
     case "error":
       console.warn("server error:", ev);
       if (ev.op === "cell_run") setRunning({ cell: null });

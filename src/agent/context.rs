@@ -17,6 +17,7 @@ use crate::agent::provider::{Message, MessageBlock, Role};
 use crate::fs::journal::{Entry, EntryKind};
 use crate::fs::render::render_entry;
 use crate::plans::{Plan, PlanWarning};
+use crate::skills::Skill;
 
 pub const SYSTEM_PROMPT: &str = include_str!("system.md");
 
@@ -89,6 +90,53 @@ pub fn inject_plan(
         }
     }
     messages
+}
+
+/// Append the tier-1 `<available_skills>` summary block to the last
+/// user message. Each entry carries the skill `name`, on-disk
+/// `location`, and one-line `description` — cheap (~50 tokens per
+/// skill) and always available. The model loads the full body on
+/// demand via the `skill` tool.
+///
+/// No-op when `skills` is empty.
+pub fn inject_skill_summaries(mut messages: Vec<Message>, skills: &[Skill]) -> Vec<Message> {
+    if skills.is_empty() {
+        return messages;
+    }
+    let body = render_skills_block(skills);
+    let block = MessageBlock::Text { text: body };
+    match messages.last_mut() {
+        Some(m) if m.role == Role::User => {
+            m.content.push(block);
+        }
+        _ => {
+            messages.push(Message {
+                role: Role::User,
+                content: vec![block],
+            });
+        }
+    }
+    messages
+}
+
+fn render_skills_block(skills: &[Skill]) -> String {
+    use crate::agent::tools::xml_escape;
+    let mut out = String::with_capacity(skills.len() * 96);
+    out.push_str("<available_skills>\n");
+    for s in skills {
+        out.push_str("  <skill name=\"");
+        out.push_str(&xml_escape(&s.name));
+        out.push_str("\" location=\"");
+        out.push_str(&xml_escape(&s.location));
+        out.push_str("\">");
+        // Newlines inside the description are folded to spaces so each
+        // skill stays on one logical XML block.
+        let desc = s.description.replace(['\n', '\r'], " ");
+        out.push_str(&xml_escape(&desc));
+        out.push_str("</skill>\n");
+    }
+    out.push_str("</available_skills>");
+    out
 }
 
 fn render_plan_block(plan: &Plan, warnings: &[PlanWarning]) -> String {
@@ -304,7 +352,8 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             | EntryKind::PlanFinished { .. }
             | EntryKind::BacklogAdded { .. }
             | EntryKind::BacklogDropped { .. }
-            | EntryKind::BacklogRead { .. } => {
+            | EntryKind::BacklogRead { .. }
+            | EntryKind::SkillLoaded { .. } => {
                 // These tool calls store summary metadata on the journal
                 // but the full XML lives in the in-memory trace. Rehydrate
                 // the tool_use + tool_result pair if we have the trace;
@@ -591,6 +640,77 @@ mod tests {
             }
             other => panic!("expected Text block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inject_skill_summaries_appends_block() {
+        use crate::skills::{Skill, SkillSource};
+        let skill = Skill {
+            name: "audit-data".into(),
+            description: "Audit a tabular dataset before any modelling.".into(),
+            allowed_tools: vec![],
+            source: SkillSource::Workspace,
+            location: ".agent/skills/audit-data".into(),
+            body: "body".into(),
+            files: vec![],
+        };
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text {
+                text: "hello".into(),
+            }],
+        }];
+        let out = super::inject_skill_summaries(msgs, &[skill]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content.len(), 2);
+        let MessageBlock::Text { text } = &out[0].content[1] else {
+            panic!("expected text")
+        };
+        assert!(text.contains("<available_skills>"), "got: {text}");
+        assert!(text.contains("name=\"audit-data\""), "got: {text}");
+        assert!(
+            text.contains("location=\".agent/skills/audit-data\""),
+            "got: {text}"
+        );
+        assert!(text.contains("Audit a tabular"), "got: {text}");
+    }
+
+    #[test]
+    fn inject_skill_summaries_noop_when_empty() {
+        let msgs = vec![Message {
+            role: Role::User,
+            content: vec![MessageBlock::Text { text: "hi".into() }],
+        }];
+        let out = super::inject_skill_summaries(msgs, &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].content.len(), 1);
+    }
+
+    #[test]
+    fn inject_skill_summaries_escapes_xml_meta_chars() {
+        use crate::skills::{Skill, SkillSource};
+        let skill = Skill {
+            name: "weird<&>name".into(),
+            description: "desc with < and >".into(),
+            allowed_tools: vec![],
+            source: SkillSource::Workspace,
+            location: "loc<&>".into(),
+            body: String::new(),
+            files: vec![],
+        };
+        let out = super::inject_skill_summaries(vec![], &[skill]);
+        let MessageBlock::Text { text } = &out[0].content[0] else {
+            panic!("expected text")
+        };
+        assert!(
+            text.contains("name=\"weird&lt;&amp;&gt;name\""),
+            "got: {text}"
+        );
+        assert!(
+            text.contains("location=\"loc&lt;&amp;&gt;\""),
+            "got: {text}"
+        );
+        assert!(text.contains("desc with &lt; and &gt;"), "got: {text}");
     }
 
     #[test]

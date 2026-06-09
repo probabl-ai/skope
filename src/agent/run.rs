@@ -18,7 +18,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, info_span, warn, Instrument};
 
 use crate::agent::context::{
-    build_messages, dedupe_unchanged_reads, inject_env_block, inject_plan, ToolCallTrace,
+    build_messages, dedupe_unchanged_reads, inject_env_block, inject_plan, inject_skill_summaries,
+    ToolCallTrace,
 };
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::env_block::render_env_block;
@@ -277,6 +278,19 @@ async fn run_agent_inner(
         dedupe_unchanged_reads(&mut traces);
         let mut messages = build_messages(&entries, &traces);
         messages = inject_env_block(messages, &env_block);
+        // Tier-1 skills block (design 07): summary per skill so the
+        // model knows which `skill(name=…)` calls are available. Cheap
+        // to recompute per turn — discovery is a small directory walk,
+        // and reading fresh lets hand-edited workspace skills land
+        // mid-session without a daemon restart.
+        let (skills, skill_warnings) = crate::skills::discover_for_session(
+            state.workspace(),
+            state.config().skills.enable_builtins(),
+        );
+        for w in &skill_warnings {
+            warn!(scope = %w.scope, "skill discovery: {}", w.message);
+        }
+        messages = inject_skill_summaries(messages, &skills);
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
         }
@@ -749,11 +763,9 @@ mod tests {
         let (_k, tag) =
             doom_key_for_outcome("glob", "glob::data/*", "<glob matches=\"0\"></glob>", false);
         assert_eq!(tag, "empty");
-        let (_k, tag) =
-            doom_key_for_outcome("read", "read::/tmp/x", "<read>x</read>", false);
+        let (_k, tag) = doom_key_for_outcome("read", "read::/tmp/x", "<read>x</read>", false);
         assert_eq!(tag, "ok");
-        let (_k, tag) =
-            doom_key_for_outcome("read", "read::/tmp/x", "<tool_error/>", true);
+        let (_k, tag) = doom_key_for_outcome("read", "read::/tmp/x", "<tool_error/>", true);
         assert_eq!(tag, "error");
     }
 
@@ -810,12 +822,8 @@ mod tests {
         // The intentional positive case: model keeps calling
         // plan_update with the *same* (step, status). After 5 it trips.
         let mut d = DoomLoopDetector::new();
-        let (k, _) = doom_key_for_outcome(
-            "plan",
-            "plan::update::01::in_progress",
-            "<plan/>",
-            false,
-        );
+        let (k, _) =
+            doom_key_for_outcome("plan", "plan::update::01::in_progress", "<plan/>", false);
         let trip = observe_n(&mut d, &k, 5);
         assert!(matches!(trip, DoomCheck::Tripped { repeats: 5 }));
     }

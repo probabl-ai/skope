@@ -307,6 +307,11 @@ pub enum LiveEvent {
     AgentProviderStatus {
         configured: bool,
         ok: bool,
+        /// True when the daemon has nulled out the provider and any
+        /// `AgentRun` will fail — either no creds at boot, or a Permanent
+        /// validation error. Transient probe failures leave `disabled=false`
+        /// because the provider stays alive and stream() works.
+        disabled: bool,
         model: String,
         error: Option<String>,
     },

@@ -21,11 +21,10 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, warn};
 
 use super::chatgpt_auth::ChatGptAuth;
-use super::http::{classify_http_status, classify_send_error, classify_validate_status};
+use super::http::{classify_http_status, classify_send_error};
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
 use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
 
-const VALIDATE_TIMEOUT_SECS: u64 = 10;
 const ORIGINATOR: &str = "codex_cli_rs";
 const OPENAI_BETA: &str = "responses=experimental";
 
@@ -133,49 +132,19 @@ impl Provider for ChatGptProvider {
     }
 
     async fn validate(&self) -> Result<(), ProviderError> {
-        let (access_token, account_id) = self.current_creds().await?;
-        let body = serde_json::json!({
-            "model": self.model,
-            "instructions": "",
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": "ping" }],
-            }],
-            "stream": false,
-            "store": false,
-            "max_output_tokens": 1,
-        });
-
-        let resp = match tokio::time::timeout(
-            std::time::Duration::from_secs(VALIDATE_TIMEOUT_SECS),
-            self.client
-                .post(&self.responses_url)
-                .bearer_auth(&access_token)
-                .header("chatgpt-account-id", &account_id)
-                .header("OpenAI-Beta", OPENAI_BETA)
-                .header("originator", ORIGINATOR)
-                .header("session_id", &self.session_id)
-                .header("content-type", "application/json")
-                .json(&body)
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(classify_send_error(&e)),
-            Err(_) => {
-                return Err(ProviderError::Transient(format!(
-                    "validate timed out after {VALIDATE_TIMEOUT_SECS}s",
-                )));
-            }
-        };
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body_text = resp.text().await.unwrap_or_default();
-        Err(classify_validate_status(status, &body_text))
+        // The official codex_cli_rs does NOT preflight /responses. Every
+        // attempt we made to mirror that endpoint with a "ping" probe
+        // drifted from stream()'s real request — stream:false,
+        // max_output_tokens, intermittent transient timeouts — and the
+        // daemon kept reporting the agent disabled while real prompts
+        // worked fine. The only meaningful boot check is "is the OAuth
+        // token usable"; current_creds() proves that via refresh_if_needed
+        // and maps refresh errors to ProviderError::Permanent, which
+        // routes correctly through run_provider_validation's Permanent
+        // arm. Bad model / account / backend state surfaces on the user's
+        // first prompt, same place official Codex surfaces it.
+        self.current_creds().await?;
+        Ok(())
     }
 
     async fn stream(
@@ -288,7 +257,9 @@ async fn consume_stream(
                     continue;
                 }
             };
-            let Some(data) = sse_data(block) else { continue };
+            let Some(data) = sse_data(block) else {
+                continue;
+            };
             if data.trim().is_empty() {
                 continue;
             }
@@ -357,7 +328,9 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.added" => {
-            let Some(item) = value.get("item") else { return Ok(()) };
+            let Some(item) = value.get("item") else {
+                return Ok(());
+            };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
                 return Ok(());
@@ -393,10 +366,7 @@ async fn handle_sse_data(
             );
         }
         "response.function_call_arguments.delta" => {
-            let item_id = value
-                .get("item_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
+            let item_id = value.get("item_id").and_then(|s| s.as_str()).unwrap_or("");
             if let Some(delta) = value.get("delta").and_then(|d| d.as_str()) {
                 if let Some(t) = tools.get_mut(item_id) {
                     t.args_buf.push_str(delta);
@@ -404,7 +374,9 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.done" => {
-            let Some(item) = value.get("item") else { return Ok(()) };
+            let Some(item) = value.get("item") else {
+                return Ok(());
+            };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
                 return Ok(());

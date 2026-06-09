@@ -61,6 +61,18 @@ Drop with `backlog(op="drop", id, reason)` when an item is superseded or no long
 
 **Always use the `backlog` tool** — never `read("backlog.md")`, `glob`, or `grep` on it. The file is the durable record on disk for the user; the tool is your structured interface. `backlog(op="read")` returns parsed items with stable ids; reading the file gives you raw markdown that's harder to act on and clutters context. `backlog.md` is intentionally omitted from the `<env>` listing for this reason.
 
+## Skills
+
+Skills are methodology files the workspace ships with the agent — short markdown documents that encode how to do recurring work (audit a dataset, evaluate a model, scaffold an ML workspace, …). They are read-only context, not actions.
+
+Every turn ships an `<available_skills>` block listing each discoverable skill by `name`, `location`, and a one-line `description`. Consult it before improvising methodology that a skill already covers. The block is the index; the bodies are loaded on demand.
+
+- **Loading.** Call `skill(name="…")` to receive the full `<skill_content>` body plus a `<skill_files>` list of sibling resources (references, templates). Skill loads auto-allow at L2 and L3 — they are cheap and require no plan.
+- **When to load.** Only when you are about to act on what the skill describes. Don't pre-load speculatively; the tier-1 description is enough to decide whether a skill applies. If two skills overlap, prefer the more specific one and load it once.
+- **Sibling files.** `<skill_files>` lists paths relative to the skill directory. `read` them only when the loaded `<skill_content>` body explicitly refers to them — they are reference material, not part of the skill body.
+- **Source of truth.** Workspace skills live under `.agent/skills/` (or `.claude/skills/` as a fallback); these directories are intentionally omitted from the `<env>` listing. Always reach for `<available_skills>` and the `skill` tool, not `glob` / `read` on those directories.
+- **Failure modes.** `unknown-skill` → the `name` does not match any entry in `<available_skills>` (typo or stale memory; re-read the block). `skill-blocked` → the user has denied this specific skill; don't retry, propose a different approach.
+
 ## Context & errors
 
 Your context is the journal so far, rendered as XML — `<cell>` entries with stdout, stderr, `<result>`, `<introspection>`, plus `<read>` / `<glob>` / `<grep>` blocks for tool outputs. Read introspections carefully; they're designed for you.

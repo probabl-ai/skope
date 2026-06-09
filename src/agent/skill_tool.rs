@@ -1,0 +1,248 @@
+//! `skill` tool — load a named skill on demand (tier 2).
+//!
+//! The tier-1 `<available_skills>` block (injected by `agent::context`)
+//! gives the model a per-turn summary of every discovered skill. When
+//! the model decides to use one it calls `skill(name=...)`; this tool
+//! returns the full SKILL.md body plus the relative paths of sibling
+//! files so the model can `read` them via the normal file tool.
+//!
+//! Skill loads auto-allow at L2 and L3 — the body is read-only
+//! methodology, not an action. The model can still set
+//! `require_approval=true` to force a prompt for sensitive skills.
+//! Per-name persisted `allow` rules use the `skill` tool name with the
+//! skill's exact name as the scope (see `design/07-skills.md`).
+
+use anyhow::Result;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::agent::provider::ToolSpec;
+use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
+use crate::core::session::PermissionOutcome;
+use crate::core::SessionHandle;
+use crate::fs::journal::EntryKind;
+use crate::permissions::PermissionRequest;
+use crate::skills::{discover_for_session, Skill};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SkillInput {
+    /// Exact `name` from the tier-1 `<available_skills>` listing.
+    pub name: String,
+    /// Force a prompt even though `skill` auto-allows by default.
+    #[serde(default)]
+    pub require_approval: bool,
+}
+
+pub fn spec() -> ToolSpec {
+    ToolSpec {
+        name: "skill".into(),
+        description: "Load a named skill on demand. The tier-1 `<available_skills>` block in this turn's context lists every skill you can call by `name` — pick one and call `skill(name=\"…\")` to receive its full SKILL.md body and a listing of its sibling files (references, templates). Read referenced files with the normal `read` tool.\n\nSkills are methodology, not actions: a skill load is read-only and cheap. Load a skill only when you are about to act on the work it describes; do not pre-load speculatively. Set `require_approval=true` on a sensitive or one-shot load to force a prompt.".into(),
+        input_schema: schema::<SkillInput>(),
+    }
+}
+
+pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome> {
+    let parsed: SkillInput = match serde_json::from_value(input) {
+        Ok(p) => p,
+        Err(e) => {
+            return Ok(ToolOutcome::err(
+                ToolError::BadInput {
+                    message: format!("skill: {e}"),
+                },
+                "skill::?".into(),
+            ));
+        }
+    };
+    let SkillInput {
+        name,
+        require_approval,
+    } = parsed;
+    let doom = format!("skill::{name}");
+
+    let (skills, warnings) = discover_for_session(
+        state.workspace(),
+        state.config().skills.enable_builtins(),
+    );
+    for w in &warnings {
+        tracing::warn!(scope = %w.scope, "skill discovery: {}", w.message);
+    }
+    let Some(skill) = skills.into_iter().find(|s| s.name == name) else {
+        return Ok(ToolOutcome::err(
+            ToolError::UnknownSkill { name: name.clone() },
+            doom,
+        ));
+    };
+
+    let req = PermissionRequest {
+        tool: "skill".into(),
+        scope: name.clone(),
+        rationale: None,
+        require_approval,
+        ..Default::default()
+    };
+    let state_for_action = state.clone();
+    let doom_for_action = doom.clone();
+    let action = move || async move {
+        let xml = render_skill_xml(&skill);
+        let entry = state_for_action
+            .append(EntryKind::SkillLoaded {
+                name: skill.name.clone(),
+            })
+            .await
+            .ok();
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+    };
+    match state.run_with_permission(req, action).await? {
+        PermissionOutcome::Ran(o) => Ok(o),
+        PermissionOutcome::Denied { .. } => Ok(ToolOutcome::err(
+            ToolError::SkillBlocked { name },
+            doom,
+        )),
+    }
+}
+
+fn render_skill_xml(skill: &Skill) -> String {
+    let mut out = String::with_capacity(skill.body.len() + 256);
+    out.push_str("<skill_content name=\"");
+    out.push_str(&xml_escape(&skill.name));
+    out.push_str("\">\n");
+    out.push_str(&skill.body);
+    if !skill.body.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("</skill_content>");
+    if !skill.files.is_empty() {
+        out.push_str("\n<skill_files>\n");
+        for f in &skill.files {
+            out.push_str("- ");
+            out.push_str(f);
+            out.push('\n');
+        }
+        out.push_str("</skill_files>");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::daemon::bootstrap;
+    use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::kernel::{find_python, KernelHandle};
+    use crate::permissions::{Autonomy, Gate, PermissionStore};
+    use std::env;
+    use std::sync::Arc;
+    use ulid::Ulid;
+
+    async fn tmp_state() -> Option<SessionHandle> {
+        let python = find_python().ok()?;
+        let kernel = KernelHandle::start(python).await.ok()?;
+        let mut p = env::temp_dir();
+        p.push(format!("skope-skill-tool-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        let ws = WorkspacePaths::new(p);
+        bootstrap(&ws).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+        let store = Arc::new(PermissionStore::load(&ws).unwrap());
+        let gate = Gate::new(store, Autonomy::default());
+        let cfg = Arc::new(crate::config::SkopeConfig::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap())
+    }
+
+    #[test]
+    fn schema_is_flat_object_with_name() {
+        let s = spec();
+        let obj = s.input_schema.as_object().unwrap();
+        assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("object"));
+        let props = obj["properties"].as_object().unwrap();
+        assert!(props.contains_key("name"));
+        for forbidden in ["oneOf", "anyOf", "allOf"] {
+            assert!(!obj.contains_key(forbidden), "had {forbidden}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unknown_skill_returns_unknown_skill_error() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let out = dispatch(&s, serde_json::json!({"name": "nope-does-not-exist"}))
+            .await
+            .unwrap();
+        assert!(out.is_error);
+        assert!(
+            out.content.contains("type=\"unknown-skill\""),
+            "got: {}",
+            out.content
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn loads_builtin_example_and_appends_skill_loaded() {
+        let Some(s) = tmp_state().await else {
+            return;
+        };
+        let out = dispatch(&s, serde_json::json!({"name": "example"}))
+            .await
+            .unwrap();
+        assert!(!out.is_error, "got: {}", out.content);
+        assert!(out.content.contains("<skill_content name=\"example\">"));
+        assert!(out.content.contains("<skill_files>"));
+        assert!(out.content.contains("references/about.md"));
+        let entry_id = out.entry_id.expect("dispatch must record a journal entry");
+        // Tighten beyond "an entry exists": confirm the typed kind is
+        // SkillLoaded with the right name. Without this assertion the
+        // dispatcher could silently regress to writing a generic
+        // ToolCall audit row via the fallback in tools::mod.rs and the
+        // test would still pass.
+        let entry = s
+            .read_all()
+            .into_iter()
+            .find(|e| e.id == entry_id)
+            .expect("recorded entry id must be present in the journal");
+        assert!(
+            matches!(&entry.kind, EntryKind::SkillLoaded { name } if name == "example"),
+            "expected SkillLoaded {{ name: \"example\" }}, got {:?}",
+            entry.kind,
+        );
+        s.kernel().shutdown().await.ok();
+    }
+
+    #[test]
+    fn render_xml_includes_body_and_files() {
+        let skill = Skill {
+            name: "audit-data".into(),
+            description: "d".into(),
+            allowed_tools: vec![],
+            source: crate::skills::SkillSource::Workspace,
+            location: ".agent/skills/audit-data".into(),
+            body: "# audit-data\n\nbody\n".into(),
+            files: vec!["references/leakage.md".into(), "templates/data.md".into()],
+        };
+        let xml = render_skill_xml(&skill);
+        assert!(xml.contains("<skill_content name=\"audit-data\">"));
+        assert!(xml.contains("# audit-data"));
+        assert!(xml.contains("<skill_files>"));
+        assert!(xml.contains("- references/leakage.md"));
+        assert!(xml.contains("- templates/data.md"));
+    }
+
+    #[test]
+    fn render_xml_omits_files_section_when_empty() {
+        let skill = Skill {
+            name: "x".into(),
+            description: "d".into(),
+            allowed_tools: vec![],
+            source: crate::skills::SkillSource::Workspace,
+            location: ".agent/skills/x".into(),
+            body: "body\n".into(),
+            files: vec![],
+        };
+        let xml = render_skill_xml(&skill);
+        assert!(!xml.contains("<skill_files>"));
+    }
+}

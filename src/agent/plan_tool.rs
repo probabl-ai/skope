@@ -341,9 +341,12 @@ async fn run_create(
         // Fold-drop any backlog items the agent rolled into this plan so
         // they don't drift back into future `backlog.read`s.
         let fold_reason = format!("folded into plan: {}", truncate(&goal, 80));
-        let folded =
-            crate::agent::backlog_tool::fold_into_plan(&state_for_action, &from_backlog, &fold_reason)
-                .await;
+        let folded = crate::agent::backlog_tool::fold_into_plan(
+            &state_for_action,
+            &from_backlog,
+            &fold_reason,
+        )
+        .await;
         let folded_attr = if folded.is_empty() {
             String::new()
         } else {
@@ -449,8 +452,7 @@ async fn run_update(
     // Abandoned is terminal — once a step records a `reason`, it can't
     // be resurrected as Done/InProgress (which expect a `result`). The
     // agent should create a new step instead.
-    if matches!(from_status, StepStatus::Abandoned)
-        && !matches!(new_status, StepStatus::Abandoned)
+    if matches!(from_status, StepStatus::Abandoned) && !matches!(new_status, StepStatus::Abandoned)
     {
         return Ok(ToolOutcome::err(
             ToolError::InvalidPlanTransition {
@@ -1260,7 +1262,9 @@ mod tests {
 
         assert!(!outcome.is_error, "got error: {}", outcome.content);
         assert!(
-            outcome.content.contains("<git_commit kind=\"step\" outcome=\"committed\""),
+            outcome
+                .content
+                .contains("<git_commit kind=\"step\" outcome=\"committed\""),
             "expected step-commit element, got: {}",
             outcome.content,
         );

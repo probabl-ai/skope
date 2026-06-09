@@ -480,8 +480,13 @@ mod tests {
         let mut ot = None;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"plan"}}"#,
-            &tx, &mut tool, &mut it, &mut ot,
-        ).await.unwrap();
+            &tx,
+            &mut tool,
+            &mut it,
+            &mut ot,
+        )
+        .await
+        .unwrap();
         let err = handle_sse_data(
             r#"{"type":"content_block_stop"}"#,
             &tx,
@@ -526,4 +531,3 @@ mod tests {
         }
     }
 }
-

@@ -286,13 +286,17 @@ pub enum Event {
     },
     /// Result of the startup credential/model probe (see
     /// `design/19-provider-validation.md`). `configured=false` means
-    /// no `ANTHROPIC_API_KEY` was set at boot. When `configured=true`,
-    /// `ok=false` means the probe failed and the agent has been
-    /// disabled for this session; the `error` string carries the
-    /// reason for the UI to display.
+    /// no provider credentials were set at boot. `ok=false` means the
+    /// probe didn't return `Ok`; this covers both Permanent failures
+    /// (where the agent is genuinely disabled) and Transient failures
+    /// (timeout / 5xx / 429 — the provider stays alive and `AgentRun`
+    /// still works). UIs that want a hard "agent disabled" indicator
+    /// must key off `disabled`, not `!ok`.
     AgentProviderStatus {
         configured: bool,
         ok: bool,
+        #[serde(default)]
+        disabled: bool,
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
@@ -400,11 +404,13 @@ impl From<crate::core::session::LiveEvent> for Event {
             L::AgentProviderStatus {
                 configured,
                 ok,
+                disabled,
                 model,
                 error,
             } => Event::AgentProviderStatus {
                 configured,
                 ok,
+                disabled,
                 model,
                 error,
             },

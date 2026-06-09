@@ -83,16 +83,15 @@ impl ChatGptAuth {
                     .with_context(|| format!("read {}", path.display()))
             }
         };
-        let auth: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let auth: Self =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         Ok(auth)
     }
 
     /// Atomically write the auth file to disk with mode 0600.
     pub fn save(&self) -> Result<()> {
         let dir = config::auth_dir();
-        std::fs::create_dir_all(&dir)
-            .with_context(|| format!("create {}", dir.display()))?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
         #[cfg(unix)]
         {
             let mut perm = std::fs::metadata(&dir)?.permissions();
@@ -102,8 +101,7 @@ impl ChatGptAuth {
         let path = config::auth_file(ProviderKind::ChatGpt);
         let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(self).context("serialize auth")?;
-        std::fs::write(&tmp, json)
-            .with_context(|| format!("write {}", tmp.display()))?;
+        std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
         #[cfg(unix)]
         {
             let mut perm = std::fs::metadata(&tmp)?.permissions();
@@ -117,11 +115,7 @@ impl ChatGptAuth {
 
     /// Refresh the access token if it expires within the refresh window.
     /// Persists the new bundle to disk on success.
-    pub async fn refresh_if_needed(
-        &mut self,
-        client: &Client,
-        auth_base_url: &str,
-    ) -> Result<()> {
+    pub async fn refresh_if_needed(&mut self, client: &Client, auth_base_url: &str) -> Result<()> {
         if !self.needs_refresh() {
             return Ok(());
         }
@@ -243,8 +237,7 @@ pub async fn run_login_flow(auth_base_url: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("token response missing id_token"))?;
     let account_id = chatgpt_account_id_from_id_token(&id_token)
         .ok_or_else(|| anyhow!("id_token missing chatgpt_account_id claim"))?;
-    let expires_at =
-        access_token_expires_at(&access_token).unwrap_or_else(|| iso8601_in(3600));
+    let expires_at = access_token_expires_at(&access_token).unwrap_or_else(|| iso8601_in(3600));
 
     let auth = ChatGptAuth {
         access_token,
@@ -286,10 +279,7 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
     loop {
         let (mut sock, _) = listener.accept().await.context("accept loopback")?;
         let mut buf = [0u8; 8192];
-        let n = sock
-            .read(&mut buf)
-            .await
-            .context("read loopback request")?;
+        let n = sock.read(&mut buf).await.context("read loopback request")?;
         let request = String::from_utf8_lossy(&buf[..n]);
         let first_line = request.lines().next().unwrap_or("");
         let Some(query) = extract_query_string(first_line) else {
@@ -297,8 +287,14 @@ async fn wait_for_callback(listener: TcpListener, expected_state: &str) -> Resul
             continue;
         };
         let pairs: Vec<(String, String)> = parse_query(&query);
-        let code = pairs.iter().find(|(k, _)| k == "code").map(|(_, v)| v.clone());
-        let state = pairs.iter().find(|(k, _)| k == "state").map(|(_, v)| v.clone());
+        let code = pairs
+            .iter()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.clone());
+        let state = pairs
+            .iter()
+            .find(|(k, _)| k == "state")
+            .map(|(_, v)| v.clone());
         let err = pairs
             .iter()
             .find(|(k, _)| k == "error")
@@ -483,7 +479,9 @@ fn iso8601_from_unix(ts: i64) -> String {
 fn parse_rfc3339_to_unix(s: &str) -> Option<i64> {
     use time::format_description::well_known::Rfc3339;
     use time::OffsetDateTime;
-    OffsetDateTime::parse(s, &Rfc3339).ok().map(|t| t.unix_timestamp())
+    OffsetDateTime::parse(s, &Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp())
 }
 
 // ---- Tiny percent-encoding -------------------------------------------
@@ -579,7 +577,10 @@ mod tests {
     #[test]
     fn extract_query_string_grabs_part_after_question_mark() {
         let line = "GET /auth/callback?code=abc&state=xyz HTTP/1.1";
-        assert_eq!(extract_query_string(line).as_deref(), Some("code=abc&state=xyz"));
+        assert_eq!(
+            extract_query_string(line).as_deref(),
+            Some("code=abc&state=xyz")
+        );
     }
 
     #[test]
@@ -611,9 +612,8 @@ mod tests {
     #[test]
     fn account_id_extracted_from_namespaced_claim() {
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
-        let payload = URL_SAFE_NO_PAD.encode(
-            br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_abc123"}}"#,
-        );
+        let payload = URL_SAFE_NO_PAD
+            .encode(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_abc123"}}"#);
         let token = format!("{header}.{payload}.sig");
         assert_eq!(
             chatgpt_account_id_from_id_token(&token).as_deref(),

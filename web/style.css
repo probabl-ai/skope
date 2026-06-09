@@ -313,6 +313,45 @@ footer {
   padding: 8px 14px;
 }
 
+/* `:not([hidden])` is load-bearing — without it, `display: flex` overrides
+   the user-agent stylesheet's `display: none` for the `[hidden]` attribute,
+   pinning the banner visible regardless of what setAgentDisabled does. */
+.agent-disabled-banner:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--err);
+  color: #fff;
+  padding: 8px 12px;
+  border-radius: 3px;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.agent-disabled-badge {
+  background: rgba(255, 255, 255, 0.18);
+  color: #fff;
+  padding: 2px 8px;
+  border-radius: 2px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-weight: 700;
+  flex: 0 0 auto;
+}
+
+.agent-disabled-reason {
+  flex: 1 1 auto;
+  word-break: break-word;
+}
+
+.run-status.disabled .run-state {
+  color: var(--err);
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
 #composer {
   display: flex;
   flex-direction: column;

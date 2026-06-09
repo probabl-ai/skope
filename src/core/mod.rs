@@ -25,6 +25,17 @@ use crate::transport::{tcp, ws};
 
 pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 
+/// Single source of truth for the "agent disabled, here's how to fix it"
+/// hint. Surfaced in:
+///   - the daemon's startup log,
+///   - the `AgentProviderStatus.error` field for fresh subscribers,
+///   - the `Event::Error` returned when `Op::AgentRun` is attempted while
+///     disabled.
+/// Clients (TUI, web) just display this string verbatim — no
+/// provider-list logic duplicated per client.
+pub const AGENT_DISABLED_HINT: &str =
+    "no provider credentials — see `skope --help` or ~/.skope/config.json";
+
 /// Probe the provider once and broadcast the result via `emit_live`. On
 /// a permanent error (bad key / bad model id) we also `disable_provider`
 /// so subsequent `AgentRun`s fail fast instead of hitting the API
@@ -38,25 +49,26 @@ pub async fn run_provider_validation(
     provider: std::sync::Arc<dyn Provider>,
     model: String,
 ) {
-    let (ok, error) = match provider.validate().await {
+    let (ok, disabled, error) = match provider.validate().await {
         Ok(()) => {
             info!(model = %model, "agent provider validated");
-            (true, None)
+            (true, false, None)
         }
         Err(ProviderError::Permanent(msg)) => {
             error!(error = %msg, "agent provider validation failed; disabling agent");
             state.disable_provider();
-            (false, Some(msg))
+            (false, true, Some(msg))
         }
         Err(other) => {
             let msg = format!("{other}");
             warn!(error = %msg, "agent provider probe inconclusive; keeping provider configured");
-            (false, Some(msg))
+            (false, false, Some(msg))
         }
     };
     state.emit_live(LiveEvent::AgentProviderStatus {
         configured: true,
         ok,
+        disabled,
         model,
         error,
     });
@@ -109,7 +121,10 @@ where
     if let Some(p) = provider.as_ref() {
         info!(model = p.model(), "agent provider configured");
     } else {
-        info!("agent disabled (no provider)");
+        error!("======================================================================");
+        error!("  AGENT DISABLED");
+        error!("  {AGENT_DISABLED_HINT}");
+        error!("======================================================================");
     }
 
     let store = std::sync::Arc::new(PermissionStore::load(&workspace).context("load permissions")?);
@@ -133,8 +148,17 @@ where
     state.emit_live(LiveEvent::AgentProviderStatus {
         configured: provider_status.configured,
         ok: provider_status.configured,
+        // No creds at boot → genuinely disabled; otherwise optimistic until
+        // validation either confirms or flips us into the Permanent path.
+        disabled: !provider_status.configured,
         model: provider_status.model.clone(),
-        error: None,
+        // Daemon owns the user-facing hint so TUI/web don't each carry a
+        // copy that drifts when providers are added.
+        error: if provider_status.configured {
+            None
+        } else {
+            Some(AGENT_DISABLED_HINT.to_string())
+        },
     });
 
     // Background validation: probe the provider, then re-broadcast the
@@ -275,14 +299,21 @@ mod tests {
         Some(SessionHandle::new(ws, session, kernel, provider, gate, cfg).unwrap())
     }
 
-    fn extract_status(ev: &LiveEvent) -> (bool, bool, &str, Option<&str>) {
+    fn extract_status(ev: &LiveEvent) -> (bool, bool, bool, &str, Option<&str>) {
         match ev {
             LiveEvent::AgentProviderStatus {
                 configured,
                 ok,
+                disabled,
                 model,
                 error,
-            } => (*configured, *ok, model.as_str(), error.as_deref()),
+            } => (
+                *configured,
+                *ok,
+                *disabled,
+                model.as_str(),
+                error.as_deref(),
+            ),
             other => panic!("expected AgentProviderStatus, got {other:?}"),
         }
     }
@@ -296,8 +327,8 @@ mod tests {
         let mut rx = state.subscribe_live();
         run_provider_validation(state.clone(), provider, "m".into()).await;
         let ev = rx.recv().await.expect("status broadcast");
-        let (configured, ok, model, error) = extract_status(&ev);
-        assert!(configured && ok && model == "m" && error.is_none());
+        let (configured, ok, disabled, model, error) = extract_status(&ev);
+        assert!(configured && ok && !disabled && model == "m" && error.is_none());
         // Provider is still configured for `AgentRun`.
         assert!(state.provider().is_some(), "provider should remain enabled");
         // Cache is populated for late subscribers.
@@ -321,8 +352,9 @@ mod tests {
         let mut rx = state.subscribe_live();
         run_provider_validation(state.clone(), provider, "m".into()).await;
         let ev = rx.recv().await.expect("status broadcast");
-        let (_, ok, _, error) = extract_status(&ev);
+        let (_, ok, disabled, _, error) = extract_status(&ev);
         assert!(!ok);
+        assert!(disabled, "Permanent failure must set disabled=true");
         assert_eq!(error, Some("bad key"));
         // Permanent error → provider dropped so the next AgentRun short-circuits.
         assert!(
@@ -342,9 +374,13 @@ mod tests {
         let mut rx = state.subscribe_live();
         run_provider_validation(state.clone(), provider, "m".into()).await;
         let ev = rx.recv().await.expect("status broadcast");
-        let (configured, ok, _, error) = extract_status(&ev);
+        let (configured, ok, disabled, _, error) = extract_status(&ev);
         assert!(configured);
         assert!(!ok);
+        assert!(
+            !disabled,
+            "Transient probe failure must NOT flip disabled — provider stays alive"
+        );
         assert!(error.is_some());
         // Transient → provider stays so the user can retry by sending a prompt.
         assert!(
@@ -363,12 +399,14 @@ mod tests {
         state.emit_live(LiveEvent::AgentProviderStatus {
             configured: true,
             ok: false,
+            disabled: false,
             model: "m".into(),
             error: Some("probing".into()),
         });
         state.emit_live(LiveEvent::AgentProviderStatus {
             configured: true,
             ok: true,
+            disabled: false,
             model: "m".into(),
             error: None,
         });
@@ -376,7 +414,7 @@ mod tests {
         // Late subscriber would only see the second event via the cache,
         // since `tokio::sync::broadcast` does not replay history.
         let ev = state.current_provider_status().unwrap();
-        let (_, ok, _, error) = extract_status(&ev);
+        let (_, ok, _, _, error) = extract_status(&ev);
         assert!(ok && error.is_none(), "cache should hold the latest emit");
     }
 }

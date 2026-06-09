@@ -118,6 +118,12 @@ impl Gate {
             ("plan.create" | "plan.finish", Autonomy::L3) => GateOutcome::Allow,
             // Backlog tool: all ops auto-allow at both levels (design 17).
             ("backlog.add" | "backlog.drop" | "backlog.read", _) => GateOutcome::Allow,
+            // Skill loads: read-only methodology, auto-allow at both
+            // levels (design 07). The model can still set
+            // `require_approval=true` to force a per-load prompt; a
+            // persisted `skill <name> allow` rule covers the same
+            // scope key.
+            ("skill", _) => GateOutcome::Allow,
             // Unknown tool: deny.
             (other, _) => GateOutcome::Deny {
                 reason: format!("unknown tool: {other}"),

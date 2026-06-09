@@ -114,16 +114,37 @@ impl Terminal {
             }
         }
 
-        // 4) bottom separator (rows - 2)
+        // 4) bottom separator (rows - 2). When the agent is disabled we
+        // commandeer this row for a red banner — same coordinates, no
+        // layout shift, but impossible to miss while typing.
         let sep_row = (rows - 2) as u16;
         out.queue(MoveTo(0, sep_row)).ok();
         out.queue(Clear(ClearType::CurrentLine)).ok();
-        if !self.no_color {
-            out.queue(SetForegroundColor(Color::DarkGrey)).ok();
-        }
-        out.queue(Print(&sep)).ok();
-        if !self.no_color {
-            out.queue(ResetColor).ok();
+        if let Some(reason) = &app.snapshot.agent_disabled {
+            if !self.no_color {
+                out.queue(SetForegroundColor(Color::DarkRed)).ok();
+                out.queue(SetAttribute(Attribute::Bold)).ok();
+            }
+            let label = format!(" ✕ agent disabled — {reason} ");
+            let label_w = label.chars().count();
+            let dash_total = safe_cols.saturating_sub(label_w);
+            let left = dash_total / 2;
+            let right = dash_total - left;
+            out.queue(Print(&"━".repeat(left))).ok();
+            out.queue(Print(&label)).ok();
+            out.queue(Print(&"━".repeat(right))).ok();
+            if !self.no_color {
+                out.queue(SetAttribute(Attribute::Reset)).ok();
+                out.queue(ResetColor).ok();
+            }
+        } else {
+            if !self.no_color {
+                out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+            }
+            out.queue(Print(&sep)).ok();
+            if !self.no_color {
+                out.queue(ResetColor).ok();
+            }
         }
 
         // 5) input row (rows - 1)

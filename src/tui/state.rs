@@ -76,6 +76,11 @@ pub struct Snapshot {
     pub agent_running: bool,
     pub cell_running: bool,
     pub footer_note: Option<String>,
+    /// Set when the agent provider is unavailable (no credentials, or the
+    /// startup probe failed). Surfaced as a persistent red banner above the
+    /// composer and an indicator in the status line, so a `/run` attempt
+    /// never silently no-ops.
+    pub agent_disabled: Option<String>,
 }
 
 /// In-memory state for the TUI.
@@ -352,16 +357,25 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.snapshot.backlog = Some(backlog.clone());
         }
         Event::AgentProviderStatus {
-            configured,
-            ok,
+            disabled,
             error,
             ..
         } => {
-            if *configured && !*ok {
-                app.snapshot.footer_note = error
-                    .clone()
-                    .or_else(|| Some("agent disabled (provider probe failed)".into()));
-            }
+            // Show the "agent disabled" hint only when the daemon actually
+            // nulled the provider (no creds at boot or a Permanent probe
+            // error). Transient probe failures leave `disabled=false` —
+            // the provider is still alive, `AgentRun` still works, and we
+            // don't want a misleading red banner. Daemon owns the
+            // user-facing text via `core::AGENT_DISABLED_HINT`.
+            app.snapshot.agent_disabled = if *disabled {
+                Some(
+                    error
+                        .clone()
+                        .unwrap_or_else(|| "agent disabled".into()),
+                )
+            } else {
+                None
+            };
         }
         Event::AgentTurnBudgetReset { .. } | Event::AgentTurnBudgetExhausted { .. } => {
             // Surfaced via the corresponding journal entry; nothing

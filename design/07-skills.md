@@ -6,10 +6,13 @@ Same format as Claude Code / opencode. Compatible with skills-poc2.
 
 ## File layout
 
-A skill is a directory with a `SKILL.md` plus optional resources:
+A skill is a directory with a `SKILL.md` plus optional resources. In a
+workspace, skills live under `.agent/skills/` (preferred) or
+`.claude/skills/` (fallback when only the Claude Code layout is
+present):
 
 ```
-skills/
+.agent/skills/
 └── audit-data/
     ├── SKILL.md
     ├── references/
@@ -50,12 +53,8 @@ Borrowed from opencode and skills-poc2.
 
 ```xml
 <available_skills>
-  <skill name="audit-data" location="skills/audit-data/">
-    Audit a tabular dataset before any modelling. ...
-  </skill>
-  <skill name="iterate-ml-experiment" location="skills/iterate-ml-experiment/">
-    ...
-  </skill>
+  <skill name="audit-data" location=".agent/skills/audit-data">Audit a tabular dataset before any modelling. ...</skill>
+  <skill name="iterate-ml-experiment" location=".agent/skills/iterate-ml-experiment">...</skill>
 </available_skills>
 ```
 
@@ -78,7 +77,9 @@ The agent then reads referenced files via the normal `read` tool.
 Skills are discovered from these locations, in order:
 
 1. **Built-in** — bundled in the binary.
-2. **Workspace** — `skills/**/SKILL.md` in the current workspace.
+2. **Workspace** — `<root>/.agent/skills/*/SKILL.md`; falls back to
+   `<root>/.claude/skills/*/SKILL.md` when only the Claude Code layout
+   is present.
 3. **User** — `~/.config/skope/skills/**/SKILL.md`.
 4. **Project-config paths** — anything listed in `daemon/config.toml`.
 
@@ -149,17 +150,50 @@ built, narrowing the design above where it left room.
   `src/backlog/` and `src/plans/`): `types`, `parse`, `discover`.
 - **Built-in skills are embedded in the binary** via the `include_dir`
   crate, rooted at `src/skills/builtin/`. Each is a directory with a
-  `SKILL.md` (plus optional `references/`, `templates/`). The initial
-  set is seeded by adapting existing skills (skills-poc2 and the
-  sklearn / skrub / skore skills) rather than authored from scratch.
-- Workspace skills are discovered under `<workspace>/skills/**/SKILL.md`
-  using the `ignore` walker already used by `files::glob`. A
-  `WorkspacePaths::skills_dir()` accessor returns `<root>/skills`.
+  `SKILL.md` (plus optional `references/`, `templates/`). v0 ships a
+  single `example` placeholder skill (with a sibling
+  `references/about.md`) so the embed/loader path is covered end-to-end
+  by tests; the wider catalogue (`audit-data`, `iterate-*`, …) is
+  authored later from skills-poc2 and the sklearn/skrub/skore skills.
+- Workspace skills follow the [agentskills.io](https://agentskills.io)
+  / Claude Code convention: `WorkspacePaths::skills_dir()` returns
+  `<root>/.agent/skills` when `<root>/.agent/` exists, else falls back
+  to `<root>/.claude/skills` when `<root>/.claude/` exists, else `None`.
+  The walk uses plain `std::fs::read_dir` over the resolved directory;
+  the `ignore` crate isn't needed because the skills directory is a
+  flat one-level deep tree of skill directories.
 - User skills come from `~/.config/skope/skills/**/SKILL.md`.
 - Precedence is built-in < workspace < user; **same `name` → most
   specific source wins** (later source overrides earlier).
 - Project-config paths (`daemon/config.toml`) are **deferred**; there is
   no config.toml in v0.
+- A single `skills.enable_builtins` boolean in `~/.skope/config.json`
+  (default `true`) suppresses the built-in layer; workspace and user
+  skills are unaffected. See `SkillsSettings` in `src/config.rs`.
+
+### Authoring a built-in skill
+
+To ship a new built-in:
+
+1. Create `src/skills/builtin/<name>/SKILL.md` with the YAML frontmatter
+   block (`name`, `description`, optional `allowed-tools: [...]`)
+   followed by the markdown body.
+2. Pick a `name` that is short, stable, and unique within the built-in
+   set. Workspace and user layers can override by `name` — collisions
+   silently shadow built-ins, which is the intended escape hatch for
+   per-workspace customisation.
+3. Keep `description` to a one-line tier-1 summary. Newlines in the
+   frontmatter description are folded to spaces by the
+   `<available_skills>` renderer (`render_skills_block` in
+   `src/agent/context.rs`), so multi-paragraph descriptions are wasted.
+4. Optional: add sibling resources under `references/` / `templates/` /
+   etc. Any non-`SKILL.md` file in the skill directory appears under
+   `<skill_files>` when the skill loads; the model reads them via the
+   normal `read` tool only when the body refers to them.
+5. Rebuild the binary. `include_dir!` re-walks the directory at compile
+   time — no registration step, no allow-list. A skill author who
+   prefers an on-disk crib sheet finds the same procedure in
+   `src/skills/builtin/README.md`.
 
 ### Frontmatter
 

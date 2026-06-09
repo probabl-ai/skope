@@ -166,7 +166,9 @@ impl Provider for OpenAiProvider {
             model: &self.model,
             max_tokens: self.max_tokens,
             stream: true,
-            stream_options: StreamOptions { include_usage: true },
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
             messages: wire_messages,
             tools: wire_tools,
         };
@@ -221,7 +223,9 @@ impl Provider for OpenAiProvider {
                         continue;
                     }
                 };
-                let Some(data) = sse_data(block) else { continue };
+                let Some(data) = sse_data(block) else {
+                    continue;
+                };
                 let trimmed = data.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -358,14 +362,18 @@ async fn handle_sse_data(
             .and_then(|t| t.as_u64())
             .map(|t| t as u32);
     }
-    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else { return Ok(()) };
+    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
+        return Ok(());
+    };
     if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
         *stop_reason = Some(reason.to_string());
         // finish_reason ends the assistant message; flush any accumulated
         // tool calls so the agent loop sees them before we send Done.
         flush_tools(tools, events).await?;
     }
-    let Some(delta) = choice.get("delta") else { return Ok(()) };
+    let Some(delta) = choice.get("delta") else {
+        return Ok(());
+    };
     if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
         if !text.is_empty() {
             let _ = events
@@ -508,7 +516,11 @@ fn translate_assistant(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
     }
     out.push(WireMessage {
         role: "assistant",
-        content: if text_buf.is_empty() { None } else { Some(text_buf) },
+        content: if text_buf.is_empty() {
+            None
+        } else {
+            Some(text_buf)
+        },
         tool_call_id: None,
         tool_calls,
     });
@@ -579,7 +591,9 @@ mod tests {
         let msgs = vec![Message {
             role: Role::User,
             content: vec![
-                MessageBlock::Text { text: "do it".into() },
+                MessageBlock::Text {
+                    text: "do it".into(),
+                },
                 MessageBlock::ToolResult {
                     tool_use_id: "call_1".into(),
                     content: "<ok/>".into(),
@@ -614,8 +628,14 @@ mod tests {
         // finish_reason flushes tools.
         handle_sse_data(
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
-            &tx, &mut tools, &mut input_tokens, &mut output_tokens, &mut stop_reason,
-        ).await.unwrap();
+            &tx,
+            &mut tools,
+            &mut input_tokens,
+            &mut output_tokens,
+            &mut stop_reason,
+        )
+        .await
+        .unwrap();
 
         let ev = rx.try_recv().expect("expected one ToolUse event");
         match ev {
