@@ -625,6 +625,13 @@ impl SessionHandle {
                             actor: "auto".into(),
                         })
                         .await?;
+                        // Mirror the resolved path: without this, every
+                        // connected UI keeps showing the stale approval
+                        // card after the prompt is cancelled.
+                        self.emit_live(LiveEvent::PermissionResolved {
+                            request_id,
+                            decision: PermissionDecisionKind::Deny,
+                        });
                         return Ok(PermissionOutcome::Denied {
                             reason: "approval cancelled".into(),
                         });
