@@ -47,7 +47,9 @@ impl OpenAiProvider {
 #[derive(Debug, Serialize)]
 struct Request<'a> {
     model: &'a str,
-    max_tokens: u32,
+    /// `max_tokens` is deprecated on Chat Completions and rejected by
+    /// o-series / newer models; `max_completion_tokens` works on all.
+    max_completion_tokens: u32,
     stream: bool,
     stream_options: StreamOptions,
     messages: Vec<WireMessage>,
@@ -110,7 +112,7 @@ impl Provider for OpenAiProvider {
     async fn validate(&self) -> Result<(), ProviderError> {
         let body = serde_json::json!({
             "model": self.model,
-            "max_tokens": 1,
+            "max_completion_tokens": 1,
             "stream": false,
             "messages": [{ "role": "user", "content": "ping" }],
         });
@@ -164,7 +166,7 @@ impl Provider for OpenAiProvider {
             .collect();
         let body = Request {
             model: &self.model,
-            max_tokens: self.max_tokens,
+            max_completion_tokens: self.max_tokens,
             stream: true,
             stream_options: StreamOptions {
                 include_usage: true,
@@ -436,8 +438,12 @@ fn build_wire_messages(system: &str, messages: Vec<Message>) -> Vec<WireMessage>
 fn translate_user(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
     // OpenAI's Chat Completions schema mixes user-text and tool-result on
     // different role values: text rides on `role: "user"`, each
-    // tool-result emits its own `role: "tool"` message. Flush text
-    // before any tool-result so journal ordering is preserved.
+    // tool-result emits its own `role: "tool"` message. The API requires
+    // every `role:"tool"` message to directly follow the assistant
+    // message carrying the matching tool_calls, so tool results are
+    // emitted first (in order) and any user text after them — flushing
+    // text first would wedge a user message between the assistant turn
+    // and its tool results and get rejected with a 400.
     let mut text_buf = String::new();
     for block in blocks {
         match block {
@@ -452,14 +458,6 @@ fn translate_user(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
                 content,
                 ..
             } => {
-                if !text_buf.is_empty() {
-                    out.push(WireMessage {
-                        role: "user",
-                        content: Some(std::mem::take(&mut text_buf)),
-                        tool_call_id: None,
-                        tool_calls: Vec::new(),
-                    });
-                }
                 out.push(WireMessage {
                     role: "tool",
                     content: Some(content),
@@ -587,7 +585,10 @@ mod tests {
     }
 
     #[test]
-    fn user_text_then_tool_result_emits_two_messages_in_order() {
+    fn user_tool_result_is_emitted_before_user_text() {
+        // role:"tool" messages must directly follow the assistant message
+        // carrying the matching tool_calls; user text in the same journal
+        // turn (e.g. a doom-loop corrective injection) goes after.
         let msgs = vec![Message {
             role: Role::User,
             content: vec![
@@ -603,8 +604,9 @@ mod tests {
         }];
         let wire = build_wire_messages("", msgs);
         assert_eq!(wire.len(), 2);
-        assert_eq!(wire[0].role, "user");
-        assert_eq!(wire[1].role, "tool");
+        assert_eq!(wire[0].role, "tool");
+        assert_eq!(wire[1].role, "user");
+        assert_eq!(wire[1].content.as_deref(), Some("do it"));
     }
 
     #[tokio::test]
