@@ -1148,7 +1148,7 @@ impl SessionHandle {
             .map_err(|e| anyhow::anyhow!("find python: {e}"))?;
         let workspace_root = self.inner.workspace.root().to_path_buf();
 
-        let handle =
+        let (handle, mut sub) =
             ScriptHandle::spawn(&python, &workspace_root, path.clone(), args.clone()).await?;
         let script_id = handle.script_id().to_string();
 
@@ -1159,7 +1159,6 @@ impl SessionHandle {
         })
         .await?;
 
-        let mut sub = handle.subscribe();
         {
             let mut slot = self.inner.current_script.lock().await;
             *slot = Some(handle.clone());
@@ -1199,12 +1198,21 @@ impl SessionHandle {
                     std::future::pending::<()>().await;
                 }
             };
-            let timeout_fut = tokio::time::sleep_until(timeout_at.into());
-            let cancel_fut = async {
-                if let Some(n) = &cancel_notify {
-                    n.notified().await;
-                } else {
+            // One-shot arms: after the timeout (or cancel) has fired
+            // once and shutdown escalation has run, go pending instead
+            // of re-firing on every loop iteration. The `Done` envelope
+            // from the wait driver — or `Closed` once the drivers exit —
+            // terminates the loop.
+            let timeout_fut = async {
+                if timed_out {
                     std::future::pending::<()>().await;
+                }
+                tokio::time::sleep_until(timeout_at.into()).await;
+            };
+            let cancel_fut = async {
+                match &cancel_notify {
+                    Some(n) if !aborted => n.notified().await,
+                    _ => std::future::pending::<()>().await,
                 }
             };
 

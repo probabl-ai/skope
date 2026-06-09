@@ -1,7 +1,9 @@
 //! Async supervisor for a single running Python script.
 //!
 //! `ScriptHandle::spawn` forks the child, emits a `Started` envelope on
-//! a broadcast channel, and launches three driver tasks:
+//! a broadcast channel (whose receiver it returns, created before the
+//! first send so no envelope can be missed), and launches three driver
+//! tasks:
 //!
 //! - **stdout reader**: forwards arbitrary-size byte chunks from the
 //!   child's stdout as `ScriptEnvelope::Stdout`.
@@ -47,21 +49,23 @@ pub struct ScriptHandle {
 struct Inner {
     script_id: String,
     pid: Option<u32>,
-    envelopes: broadcast::Sender<ScriptEnvelope>,
     drivers: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ScriptHandle {
-    /// Spawn `script` under `workspace_root` and return a handle whose
-    /// broadcast yields a [`ScriptEnvelope::Started`] immediately
-    /// followed by interleaved `Stdout` / `Stderr` chunks, terminated
-    /// by a single [`ScriptEnvelope::Done`].
+    /// Spawn `script` under `workspace_root` and return a handle plus a
+    /// receiver whose stream yields a [`ScriptEnvelope::Started`]
+    /// immediately followed by interleaved `Stdout` / `Stderr` chunks,
+    /// terminated by a single [`ScriptEnvelope::Done`].
+    ///
+    /// The receiver is created before any envelope is sent, so the
+    /// caller cannot miss early output (or `Done`) from a fast script.
     pub async fn spawn(
         python: &PythonPath,
         workspace_root: &Path,
         script: PathBuf,
         args: Vec<String>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, broadcast::Receiver<ScriptEnvelope>)> {
         let script_id = Ulid::new().to_string();
         let mut child =
             spawn_script(python, workspace_root, &script, &args).context("spawn script")?;
@@ -75,11 +79,12 @@ impl ScriptHandle {
             .take()
             .ok_or_else(|| anyhow!("script has no stderr"))?;
 
-        let (env_tx, _) = broadcast::channel::<ScriptEnvelope>(ENVELOPE_CAPACITY);
+        let (env_tx, env_rx) = broadcast::channel::<ScriptEnvelope>(ENVELOPE_CAPACITY);
 
         // Surface Started before any stdout/stderr can arrive. The
         // session loop's BoundedAccumulator + LiveCoalescer don't care
-        // about ordering vs. data, but downstream UI does.
+        // about ordering vs. data, but downstream UI does. `env_rx`
+        // already exists, so this send is never dropped.
         let _ = env_tx.send(ScriptEnvelope::Started {
             script_id: script_id.clone(),
             pid: pid.unwrap_or(0),
@@ -116,14 +121,16 @@ impl ScriptHandle {
             wait_driver(child_slot, env_tx.clone(), script_id.clone(), started_at).instrument(span),
         ));
 
-        Ok(Self {
-            inner: Arc::new(Inner {
-                script_id,
-                pid,
-                envelopes: env_tx,
-                drivers: Mutex::new(drivers),
-            }),
-        })
+        Ok((
+            Self {
+                inner: Arc::new(Inner {
+                    script_id,
+                    pid,
+                    drivers: Mutex::new(drivers),
+                }),
+            },
+            env_rx,
+        ))
     }
 
     pub fn script_id(&self) -> &str {
@@ -132,10 +139,6 @@ impl ScriptHandle {
 
     pub fn pid(&self) -> Option<u32> {
         self.inner.pid
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<ScriptEnvelope> {
-        self.inner.envelopes.subscribe()
     }
 
     /// Best-effort SIGINT to the child's process group. Succeeds even
@@ -360,10 +363,9 @@ mod tests {
         };
         let ws = tmp_workspace();
         let script = write_script(&ws, "hello.py", "print('hi')\n");
-        let handle = ScriptHandle::spawn(&python, &ws, script.clone(), Vec::new())
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script.clone(), Vec::new())
             .await
             .unwrap();
-        let mut sub = handle.subscribe();
 
         let mut saw_stdout = false;
         let (final_status, final_code) = loop {
@@ -389,6 +391,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn started_is_the_first_envelope_even_for_a_fast_script() {
+        let Some(python) = maybe_python() else {
+            return;
+        };
+        let ws = tmp_workspace();
+        let script = write_script(&ws, "fast.py", "print('x')\n");
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script, Vec::new())
+            .await
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first, ScriptEnvelope::Started { .. }),
+            "expected Started first, got: {first:?}"
+        );
+        // Drain to Done so the child is reaped.
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, ScriptEnvelope::Done { .. }) {
+                break;
+            }
+        }
+        handle.join().await;
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn nonzero_exit_is_reported_as_error_with_code() {
         let Some(python) = maybe_python() else {
             return;
@@ -399,10 +433,9 @@ mod tests {
             "boom.py",
             "import sys\nsys.stderr.write('bye\\n')\nsys.exit(3)\n",
         );
-        let handle = ScriptHandle::spawn(&python, &ws, script, Vec::new())
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script, Vec::new())
             .await
             .unwrap();
-        let mut sub = handle.subscribe();
         let mut saw_stderr = false;
         let outcome = loop {
             let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
@@ -440,10 +473,9 @@ mod tests {
              print('up', flush=True)\n\
              time.sleep(60)\n",
         );
-        let handle = ScriptHandle::spawn(&python, &ws, script, Vec::new())
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script, Vec::new())
             .await
             .unwrap();
-        let mut sub = handle.subscribe();
         // Wait for the script to actually start producing output so the
         // shutdown isn't racing the fork.
         loop {
@@ -491,10 +523,9 @@ mod tests {
             "use_pkg.py",
             "from spaceship import GREETING\nprint(GREETING)\n",
         );
-        let handle = ScriptHandle::spawn(&python, &ws, script, Vec::new())
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script, Vec::new())
             .await
             .unwrap();
-        let mut sub = handle.subscribe();
         let mut saw = false;
         let outcome = loop {
             let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
