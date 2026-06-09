@@ -316,7 +316,7 @@ async fn run_agent_inner(
         let turn_index = iterations;
         let system_prompt = state.system_prompt().to_string();
 
-        let call_task = tokio::spawn(async move {
+        let mut call_task = tokio::spawn(async move {
             stream_with_retry(
                 provider,
                 system_prompt,
@@ -338,6 +338,13 @@ async fn run_agent_inner(
                 biased;
                 _ = cancel.notified() => {
                     drop(rx);
+                    // Reap the provider task instead of leaking it: a
+                    // leaked stream keeps hitting the provider API after
+                    // the slot is released, racing the next run. Abort
+                    // cascades into the per-attempt stream task via the
+                    // closed capture channel.
+                    call_task.abort();
+                    let _ = (&mut call_task).await;
                     cancelled = true;
                     break 'outer;
                 }
@@ -563,6 +570,15 @@ async fn stream_with_retry(
     debug_state: crate::core::SessionHandle,
     turn: u32,
 ) -> Result<(), ProviderError> {
+    // Register cancellation interest up front. `notify_waiters` only
+    // wakes futures that are already registered, so a cancel landing
+    // during the backoff sleep (where nothing used to listen) would
+    // otherwise be lost and the retry loop would keep calling the
+    // provider.
+    let cancelled = cancel.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
+
     let mut attempt: u32 = 0;
     loop {
         attempt += 1;
@@ -659,7 +675,11 @@ async fn stream_with_retry(
             Err(e) if e.is_transient() && attempt < MAX_BACKOFF_ATTEMPTS => {
                 let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
                 warn!(attempt, ?delay, error = %e, "transient provider error; backing off");
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    biased;
+                    _ = &mut cancelled => return Err(ProviderError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
                 continue;
             }
             Err(e) => return Err(e),
