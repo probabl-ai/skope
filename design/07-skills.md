@@ -6,7 +6,9 @@ Same format as Claude Code / opencode. Compatible with skills-poc2.
 
 ## File layout
 
-A skill is a directory with a `SKILL.md` plus optional resources. In a
+A skill is a directory with a `SKILL.md` plus optional resources
+(`scripts/`, `references/`, `assets/` per the
+[agentskills.io spec](https://agentskills.io/specification)). In a
 workspace, skills live under `.agent/skills/` (preferred) or
 `.claude/skills/` (fallback when only the Claude Code layout is
 present):
@@ -15,13 +17,19 @@ present):
 .agent/skills/
 └── audit-data/
     ├── SKILL.md
+    ├── scripts/
+    │   └── extract.py
     ├── references/
     │   └── leakage-checks.md
-    └── templates/
-        └── data-readme.md
+    └── assets/
+        └── data-readme.template.md
 ```
 
-`SKILL.md` has YAML frontmatter and a markdown body:
+`SKILL.md` has YAML frontmatter and a markdown body. The frontmatter
+follows the agentskills.io spec — `name` and `description` are
+required; `license`, `compatibility`, `metadata`, and `allowed-tools`
+are optional. `allowed-tools` is a **space-separated** string per
+spec (our parser also accepts a legacy YAML list with a warning).
 
 ```markdown
 ---
@@ -30,7 +38,11 @@ description: |
   Audit a tabular dataset before any modelling.
   Produces data/README.md with schema, target, groups, leakage findings.
   USE WHEN: a new dataset enters the workspace, or data/README.md is missing.
-allowed-tools: [read, cell.exec, file.author]
+allowed-tools: read cell_run
+license: Apache-2.0
+metadata:
+  author: probabl-ai
+  version: "1.0"
 ---
 
 # audit-data
@@ -58,19 +70,18 @@ Borrowed from opencode and skills-poc2.
 </available_skills>
 ```
 
-**Tier 2 — full content on demand.** When the agent decides to use a skill, it calls the `skill(name)` tool. The tool returns the full SKILL.md content plus a sampled list of related files in the skill's directory.
+**Tier 2 — full content on demand.** When the agent decides to use a skill, it calls the `skill(name)` tool. The tool returns the `SKILL.md` body **verbatim** (no XML envelope), prefixed with a single line that names the skill and its on-disk `location` so the model can anchor relative-path reads:
 
-```xml
-<skill_content name="audit-data">
-... full SKILL.md body ...
-</skill_content>
-<skill_files>
-- references/leakage-checks.md
-- templates/data-readme.md
-</skill_files>
+```
+loaded skill: audit-data (from .agent/skills/audit-data)
+
+# audit-data
+
+## Stop conditions
+...
 ```
 
-The agent then reads referenced files via the normal `read` tool.
+Sibling files under `scripts/` / `references/` / `assets/` are **not** enumerated at activation — per the spec's progressive-disclosure model, the SKILL.md body references them by relative path and the agent reads them on demand via the normal `read` tool.
 
 ## Discovery
 
@@ -80,7 +91,8 @@ Skills are discovered from these locations, in order:
 2. **Workspace** — `<root>/.agent/skills/*/SKILL.md`; falls back to
    `<root>/.claude/skills/*/SKILL.md` when only the Claude Code layout
    is present.
-3. **User** — `~/.config/skope/skills/**/SKILL.md`.
+3. **User** — `~/.agent/skills/*/SKILL.md`; falls back to
+   `~/.claude/skills/*/SKILL.md`.
 4. **Project-config paths** — anything listed in `daemon/config.toml`.
 
 Later sources override earlier ones (same `name` → most specific wins).
@@ -150,8 +162,8 @@ built, narrowing the design above where it left room.
   `src/backlog/` and `src/plans/`): `types`, `parse`, `discover`.
 - **Built-in skills are embedded in the binary** via the `include_dir`
   crate, rooted at `src/skills/builtin/`. Each is a directory with a
-  `SKILL.md` (plus optional `references/`, `templates/`). v0 ships a
-  single `example` placeholder skill (with a sibling
+  `SKILL.md` (plus optional `scripts/`, `references/`, `assets/`). v0
+  ships a single `example` placeholder skill (with a sibling
   `references/about.md`) so the embed/loader path is covered end-to-end
   by tests; the wider catalogue (`audit-data`, `iterate-*`, …) is
   authored later from skills-poc2 and the sklearn/skrub/skore skills.
@@ -162,7 +174,10 @@ built, narrowing the design above where it left room.
   The walk uses plain `std::fs::read_dir` over the resolved directory;
   the `ignore` crate isn't needed because the skills directory is a
   flat one-level deep tree of skill directories.
-- User skills come from `~/.config/skope/skills/**/SKILL.md`.
+- User skills follow the same convention at the home root:
+  `user_skills_dir()` in `src/skills/discover.rs` returns
+  `~/.agent/skills` when it exists, else falls back to `~/.claude/skills`
+  when it exists, else `None`.
 - Precedence is built-in < workspace < user; **same `name` → most
   specific source wins** (later source overrides earlier).
 - Project-config paths (`daemon/config.toml`) are **deferred**; there is
@@ -175,21 +190,28 @@ built, narrowing the design above where it left room.
 
 To ship a new built-in:
 
-1. Create `src/skills/builtin/<name>/SKILL.md` with the YAML frontmatter
-   block (`name`, `description`, optional `allowed-tools: [...]`)
-   followed by the markdown body.
-2. Pick a `name` that is short, stable, and unique within the built-in
-   set. Workspace and user layers can override by `name` — collisions
-   silently shadow built-ins, which is the intended escape hatch for
-   per-workspace customisation.
-3. Keep `description` to a one-line tier-1 summary. Newlines in the
-   frontmatter description are folded to spaces by the
-   `<available_skills>` renderer (`render_skills_block` in
-   `src/agent/context.rs`), so multi-paragraph descriptions are wasted.
-4. Optional: add sibling resources under `references/` / `templates/` /
-   etc. Any non-`SKILL.md` file in the skill directory appears under
-   `<skill_files>` when the skill loads; the model reads them via the
-   normal `read` tool only when the body refers to them.
+1. Create `src/skills/builtin/<name>/SKILL.md` with the YAML
+   frontmatter block followed by the markdown body. Required:
+   `name`, `description`. Optional: `license`, `compatibility`,
+   `metadata`, `allowed-tools` (space-separated string per the
+   agentskills.io spec).
+2. Pick a `name` that matches the directory exactly: lowercase a-z,
+   0-9, hyphens; no leading/trailing/consecutive hyphens; ≤ 64 chars.
+   Mismatches between frontmatter `name` and directory basename are
+   skipped at discovery with a warning. Workspace and user layers
+   override by `name` — collisions silently shadow built-ins, which is
+   the intended escape hatch for per-workspace customisation.
+3. Keep `description` to a one-line tier-1 summary (spec max 1024
+   chars; longer values truncate at the listing renderer). Newlines
+   in the frontmatter description are folded to spaces by
+   `render_skills_block` in `src/agent/context.rs`, so multi-paragraph
+   descriptions are wasted.
+4. Optional: add sibling resources under `scripts/`, `references/`, or
+   `assets/`. Reference them from the body using relative paths
+   (`See [references/REFERENCE.md](references/REFERENCE.md)`); the
+   agent resolves them against the skill's `location` and reads them
+   via the normal `read` tool only when the body directs it to.
+   Discovery does **not** enumerate these files anywhere.
 5. Rebuild the binary. `include_dir!` re-walks the directory at compile
    time — no registration step, no allow-list. A skill author who
    prefers an on-disk crib sheet finds the same procedure in
@@ -197,12 +219,26 @@ To ship a new built-in:
 
 ### Frontmatter
 
-- `SKILL.md` is split on the leading `---` fence; the frontmatter block
-  is parsed with `serde_yaml` into `{ name, description, allowed-tools? }`.
-- Parsing is **lenient** (mirrors the plan/backlog parsers): a malformed
-  or missing frontmatter block warns and the skill is skipped, never
-  panics. `allowed-tools` is advisory metadata in v0 — it is surfaced to
-  the model but not enforced by the gate.
+- `SKILL.md` is split on the leading `---` fence; the frontmatter is
+  parsed with `serde_yaml` into the spec's full schema —
+  required `name` and `description`, optional `license`,
+  `compatibility` (≤ 500 chars), `metadata` (string→string map), and
+  `allowed-tools`.
+- `name` is validated against the spec: 1–64 chars, `[a-z0-9-]`, no
+  leading/trailing/consecutive hyphens, and **must match the
+  parent directory name**. Violations skip the skill with a warning.
+- `description` over 1024 chars truncates at the listing renderer with
+  a warning (the skill stays usable). `compatibility` over 500 chars
+  is dropped with a warning. Both follow the
+  [agentskills.io spec](https://agentskills.io/specification) limits.
+- `allowed-tools` canonical form is a **space-separated string**. The
+  parser also accepts a YAML list or comma-separated string (with a
+  warning) for backward compatibility with pre-spec skills. It remains
+  advisory metadata in v0 — surfaced to the model but not enforced by
+  the gate.
+- Parsing is otherwise **lenient** (mirrors the plan/backlog parsers):
+  malformed YAML, missing fences, or extra unknown keys never panic;
+  the discovery walker records a warning and moves on.
 
 ### Tool surface
 
@@ -210,15 +246,21 @@ To ship a new built-in:
   ```
   skill(name)
   ```
-- On success it appends a `SkillLoaded { name }` journal entry (the entry
-  kind and all three render surfaces already exist) and returns:
-  ```xml
-  <skill_content name="…">… full SKILL.md body …</skill_content>
-  <skill_files>
-  - references/…
-  - templates/…
-  </skill_files>
+- On success it appends a `SkillLoaded { name }` journal entry (the
+  entry kind and all three render surfaces already exist) and returns
+  the `SKILL.md` body **verbatim** (no XML envelope, no sibling-file
+  enumeration), prefixed with a single line that names the skill and
+  its on-disk `location`:
   ```
+  loaded skill: audit-data (from .agent/skills/audit-data)
+
+  # audit-data
+  …
+  ```
+  The prefix line lets the model anchor relative-path reads of
+  `scripts/` / `references/` / `assets/` siblings. Resources stay on
+  disk until the body references them and the agent calls `read`
+  itself — the agentskills.io progressive-disclosure model.
 - New typed tool errors: `UnknownSkill { name }` and `SkillBlocked
   { name }` (permission denied), each with a stable kebab-case
   discriminator like every other `ToolError`.

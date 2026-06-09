@@ -615,7 +615,10 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         paint_line(&mut out, &l, 80, false).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(!s.contains("\x1b[1m"), "colored span should not be bold: {s:?}");
+        assert!(
+            !s.contains("\x1b[1m"),
+            "colored span should not be bold: {s:?}"
+        );
         // DarkCyan = normal ANSI slot 6 (not bright slot 14).
         assert!(s.contains("\x1b[38;5;6m"), "missing dark-cyan fg: {s:?}");
     }
@@ -630,7 +633,10 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         paint_line(&mut out, &l, 80, false).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\x1b[1m"), "default bold span should emit bold: {s:?}");
+        assert!(
+            s.contains("\x1b[1m"),
+            "default bold span should emit bold: {s:?}"
+        );
     }
 
     #[test]

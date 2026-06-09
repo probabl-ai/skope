@@ -202,9 +202,7 @@ fn agent_text_line(raw: &str) -> Line {
         return Line::from_styled_bold(Style::Magenta, rest.to_string());
     }
     // Unordered list: `- ` / `* ` → `• `.
-    let bullet = line
-        .strip_prefix("- ")
-        .or_else(|| line.strip_prefix("* "));
+    let bullet = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
     if let Some(rest) = bullet {
         let mut l = Line::default();
         l.push(Span::plain("• ".to_string()));
@@ -305,8 +303,7 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
         K::AgentText { text } => agent_text_block(text),
         K::AgentReasoning { text } => {
             if expanded.contains(&entry.id) {
-                let mut out =
-                    tagged("reasoning", Style::Dim, format!("{id}"), None);
+                let mut out = tagged("reasoning", Style::Dim, id.to_string(), None);
                 for ln in text.lines() {
                     out.push(Line::from_styled(Style::Dim, ln.to_string()));
                 }
@@ -452,12 +449,9 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             format!("{path} · -{lines_removed}"),
             None,
         ),
-        K::FileMoved { from, to, .. } => tagged(
-            "move",
-            Style::Cyan,
-            format!("{from} → {to}"),
-            None,
-        ),
+        K::FileMoved { from, to, .. } => {
+            tagged("move", Style::Cyan, format!("{from} → {to}"), None)
+        }
         K::Glob {
             pattern,
             matches,
@@ -552,12 +546,9 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
                 )
             }
         }
-        K::AutonomyChanged { from, to } => tagged(
-            "autonomy",
-            Style::Cyan,
-            format!("{from} → {to}"),
-            None,
-        ),
+        K::AutonomyChanged { from, to } => {
+            tagged("autonomy", Style::Cyan, format!("{from} → {to}"), None)
+        }
         K::PlanCreated {
             goal,
             step_count,
@@ -565,7 +556,11 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             ..
         } => {
             let summary = format!("{step_count} steps");
-            let body = if goal.is_empty() { None } else { Some(goal.as_str()) };
+            let body = if goal.is_empty() {
+                None
+            } else {
+                Some(goal.as_str())
+            };
             tagged(&format!("plan v{version}"), Style::Green, summary, body)
         }
         K::PlanUpdated {
@@ -627,12 +622,9 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
                 ),
             }
         }
-        K::GitCommitFailed { reason, .. } => tagged(
-            "git failed",
-            Style::Yellow,
-            String::new(),
-            Some(reason),
-        ),
+        K::GitCommitFailed { reason, .. } => {
+            tagged("git failed", Style::Yellow, String::new(), Some(reason))
+        }
         K::SkillLoaded { name } => tagged("skill", Style::Dim, name.clone(), None),
         K::TurnBudgetReset {
             iterations_used,
@@ -652,11 +644,7 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             format!("total={total_iterations} resets={resets_used}"),
             None,
         ),
-        K::DoomLoop {
-            tool,
-            repeats,
-            key,
-        } => tagged(
+        K::DoomLoop { tool, repeats, key } => tagged(
             "doom loop",
             Style::Yellow,
             if key.is_empty() {
@@ -838,10 +826,7 @@ fn push_plan_summary(line: &mut Line, plan: &crate::plans::Plan) {
         return;
     }
     let (done, in_progress, _planned, _abandoned) = plan.progress();
-    line.push(Span::styled_bold(
-        Style::Default,
-        format!("{done}/{total}"),
-    ));
+    line.push(Span::styled_bold(Style::Default, format!("{done}/{total}")));
 
     if let Some(step) = plan.active_step() {
         line.push_styled(Style::Dim, " · ".to_string());
@@ -891,14 +876,16 @@ fn agent_text_block(text: &str) -> Vec<Line> {
     let mut lines = agent_text_lines(text);
     // Drop leading empty lines (otherwise the gutter prints a blank bar
     // before the header).
-    while lines.first().map_or(false, |l| l.spans.is_empty()) {
+    while lines.first().is_some_and(|l| l.spans.is_empty()) {
         lines.remove(0);
     }
     let prefix = Span::styled(Style::Cyan, "> agent: ".to_string());
     if let Some(first) = lines.first_mut() {
         first.spans.insert(0, prefix);
     } else {
-        lines.push(Line { spans: vec![prefix] });
+        lines.push(Line {
+            spans: vec![prefix],
+        });
     }
     lines
 }
@@ -1305,10 +1292,9 @@ mod tests {
 
     #[test]
     fn tagged_long_body_splits_into_multiline_block() {
-        let long_msg =
-            "fix(stacking): rebalance OOF weights so the stacker isn't ".to_string()
-                + "drowning in correlated bases — also writes the equal-avg "
-                + "submission as a fallback artefact for the next Kaggle upload";
+        let long_msg = "fix(stacking): rebalance OOF weights so the stacker isn't ".to_string()
+            + "drowning in correlated bases — also writes the equal-avg "
+            + "submission as a fallback artefact for the next Kaggle upload";
         let lines = format_entry(
             &entry(EntryKind::GitCommit {
                 kind: crate::fs::journal::GitCommitKind::Step,
@@ -1363,7 +1349,10 @@ mod tests {
         assert!(head.contains("allow_once"));
         assert!(head.contains("user"));
         // Long scope must NOT be inlined.
-        assert!(!head.contains("Equal-avg"), "scope leaked into head: {head}");
+        assert!(
+            !head.contains("Equal-avg"),
+            "scope leaked into head: {head}"
+        );
         // Body carries the scope text.
         let body: String = lines[1..]
             .iter()

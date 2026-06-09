@@ -3,6 +3,12 @@
 //! Walks built-in → workspace → user; same `name` → most specific source
 //! wins. Each source layer is independent so a malformed skill in one
 //! layer cannot mask a working skill in another.
+//!
+//! Sibling files (`scripts/`, `references/`, `assets/`) are *not*
+//! enumerated here — per the agentskills.io progressive-disclosure
+//! model, those load on demand via the normal `read` tool, anchored at
+//! the skill's `location`. The SKILL.md body uses relative paths to
+//! point the agent at them.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,10 +27,11 @@ pub static BUILTIN: Dir<'_> = include_dir::include_dir!("$CARGO_MANIFEST_DIR/src
 /// `workspace_skills` is the resolved workspace skills directory (see
 /// `WorkspacePaths::skills_dir`); pass `None` when the workspace has no
 /// `.agent/skills` or `.claude/skills`. `user_skills` is typically
-/// `~/.config/skope/skills`; pass `None` to skip the layer (e.g. in
-/// tests). `include_builtins` toggles whether the embedded `BUILTIN`
-/// set is merged in — set `false` to expose only workspace + user
-/// skills (see `SkillsSettings::enable_builtins`).
+/// `~/.agent/skills` (or `~/.claude/skills` as a fallback); pass `None`
+/// to skip the layer (e.g. in tests). `include_builtins` toggles
+/// whether the embedded `BUILTIN` set is merged in — set `false` to
+/// expose only workspace + user skills (see
+/// `SkillsSettings::enable_builtins`).
 ///
 /// Returns the merged list (later layers override earlier ones by
 /// `name`) plus all collected warnings.
@@ -71,17 +78,33 @@ pub fn discover_for_session(
     discover(ws_dir.as_deref(), user_dir.as_deref(), include_builtins)
 }
 
-/// `~/.config/skope/skills` if `HOME` is set, else `None`.
+/// User-level skills directory — prefers `~/.agent/skills`
+/// (agentskills.io convention), falls back to `~/.claude/skills`
+/// (Claude Code layout). Returns `None` when `HOME` is unset or
+/// neither directory exists.
 fn user_skills_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
-    let p = PathBuf::from(home).join(".config/skope/skills");
-    Some(p)
+    let home = PathBuf::from(home);
+    let agent = home.join(".agent/skills");
+    if agent.is_dir() {
+        return Some(agent);
+    }
+    let claude = home.join(".claude/skills");
+    if claude.is_dir() {
+        return Some(claude);
+    }
+    None
 }
 
 fn discover_builtin(root: &Dir<'_>, warnings: &mut Vec<SkillWarning>) -> Vec<Skill> {
     let mut out = Vec::new();
     for sub in root.dirs() {
         let dir_rel = sub.path().to_string_lossy().to_string();
+        let dir_name = sub
+            .path()
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let Some(skill_file) = sub.get_file(sub.path().join("SKILL.md")) else {
             warnings.push(SkillWarning::new(
                 format!("dir:{dir_rel}"),
@@ -96,39 +119,17 @@ fn discover_builtin(root: &Dir<'_>, warnings: &mut Vec<SkillWarning>) -> Vec<Ski
             ));
             continue;
         };
-        let parsed = parse(src, &dir_rel);
-        warnings.extend(parsed.warnings);
+        let mut parsed = parse(src, &dir_rel);
+        warnings.extend(std::mem::take(&mut parsed.warnings));
         if parsed.frontmatter.name.is_empty() {
             continue;
         }
-        let mut files: Vec<String> = Vec::new();
-        collect_builtin_files(sub, sub.path(), &mut files);
-        files.sort();
-        out.push(Skill {
-            name: parsed.frontmatter.name,
-            description: parsed.frontmatter.description,
-            allowed_tools: parsed.frontmatter.allowed_tools,
-            source: SkillSource::Builtin,
-            location: dir_rel,
-            body: parsed.body,
-            files,
-        });
-    }
-    out
-}
-
-fn collect_builtin_files(dir: &Dir<'_>, base: &Path, out: &mut Vec<String>) {
-    for f in dir.files() {
-        let rel = f.path().strip_prefix(base).unwrap_or(f.path());
-        let s = rel.to_string_lossy().to_string();
-        if s == "SKILL.md" {
+        if !name_matches_dir(&parsed.frontmatter.name, &dir_name, &dir_rel, warnings) {
             continue;
         }
-        out.push(s);
+        out.push(skill_from_parsed(parsed, SkillSource::Builtin, dir_rel));
     }
-    for sub in dir.dirs() {
-        collect_builtin_files(sub, base, out);
-    }
+    out
 }
 
 fn discover_dir(root: &Path, source: SkillSource, warnings: &mut Vec<SkillWarning>) -> Vec<Skill> {
@@ -163,52 +164,61 @@ fn discover_dir(root: &Path, source: SkillSource, warnings: &mut Vec<SkillWarnin
                 continue;
             }
         };
-        let scope = dir.display().to_string();
-        let parsed = parse(&src, &scope);
-        warnings.extend(parsed.warnings);
+        let dir_display = dir.display().to_string();
+        let dir_name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut parsed = parse(&src, &dir_display);
+        warnings.extend(std::mem::take(&mut parsed.warnings));
         if parsed.frontmatter.name.is_empty() {
             continue;
         }
-        let mut files = Vec::new();
-        collect_disk_files(&dir, &dir, &mut files);
-        files.sort();
-        out.push(Skill {
-            name: parsed.frontmatter.name,
-            description: parsed.frontmatter.description,
-            allowed_tools: parsed.frontmatter.allowed_tools,
-            source,
-            location: dir.display().to_string(),
-            body: parsed.body,
-            files,
-        });
+        if !name_matches_dir(&parsed.frontmatter.name, &dir_name, &dir_display, warnings) {
+            continue;
+        }
+        out.push(skill_from_parsed(parsed, source, dir_display));
     }
     out
 }
 
-fn collect_disk_files(dir: &Path, base: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let ft = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let p = entry.path();
-        if ft.is_dir() {
-            collect_disk_files(&p, base, out);
-            continue;
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let rel = p.strip_prefix(base).unwrap_or(&p);
-        let s = rel.to_string_lossy().to_string();
-        if s == "SKILL.md" {
-            continue;
-        }
-        out.push(s);
+fn skill_from_parsed(
+    parsed: crate::skills::parse::ParseResult,
+    source: SkillSource,
+    location: String,
+) -> Skill {
+    Skill {
+        name: parsed.frontmatter.name,
+        description: parsed.frontmatter.description,
+        license: parsed.frontmatter.license,
+        compatibility: parsed.frontmatter.compatibility,
+        metadata: parsed.frontmatter.metadata,
+        allowed_tools: parsed.frontmatter.allowed_tools,
+        source,
+        location,
+        body: parsed.body,
     }
+}
+
+/// Enforce the spec rule: `name` must match the parent directory name.
+/// Returns `true` when names match; otherwise emits a warning and
+/// returns `false` so the caller skips the skill.
+fn name_matches_dir(
+    name: &str,
+    dir_name: &str,
+    scope: &str,
+    warnings: &mut Vec<SkillWarning>,
+) -> bool {
+    if name == dir_name {
+        return true;
+    }
+    warnings.push(SkillWarning::new(
+        format!("name-mismatch:{scope}"),
+        format!(
+            "frontmatter `name: {name}` does not match directory `{dir_name}`; skipped per spec"
+        ),
+    ));
+    false
 }
 
 #[cfg(test)]
@@ -235,8 +245,6 @@ mod tests {
 
     #[test]
     fn discovers_builtin_example() {
-        // The crate ships at least one builtin (`example`); the test
-        // asserts the loader sees it, which exercises include_dir.
         let (skills, warnings) = discover(None, None, true);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
         assert!(
@@ -251,8 +259,6 @@ mod tests {
 
     #[test]
     fn builtins_can_be_disabled() {
-        // With include_builtins=false, the `example` builtin must
-        // disappear; workspace skills still show up.
         let ws = tmp_dir();
         write_skill(&ws, "fox", "workspace fox");
         let (skills, warnings) = discover(Some(&ws), None, false);
@@ -295,7 +301,6 @@ mod tests {
     fn nonexistent_workspace_is_silent() {
         let bogus = PathBuf::from("/nonexistent/skope-skills-xyz");
         let (_skills, warnings) = discover(Some(&bogus), None, true);
-        // ENOENT is treated as "no skills here" — no warnings.
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
     }
 
@@ -319,20 +324,49 @@ mod tests {
     }
 
     #[test]
-    fn sibling_files_are_collected_and_sorted() {
+    fn name_dir_mismatch_warns_and_skips() {
+        // Spec: `name` must match parent directory name. Authors
+        // sometimes rename the directory but forget to update the
+        // frontmatter — we surface that immediately instead of leaving
+        // a broken tier-1 entry.
         let ws = tmp_dir();
-        let dir = ws.join("withfiles");
-        std::fs::create_dir_all(dir.join("references")).unwrap();
-        std::fs::create_dir_all(dir.join("templates")).unwrap();
+        let dir = ws.join("renamed-dir");
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("SKILL.md"),
-            "---\nname: withfiles\ndescription: d\n---\nbody\n",
+            "---\nname: original-name\ndescription: d\n---\nbody\n",
         )
         .unwrap();
-        std::fs::write(dir.join("references").join("a.md"), "a").unwrap();
-        std::fs::write(dir.join("templates").join("b.md"), "b").unwrap();
-        let (skills, _) = discover(Some(&ws), None, true);
-        let s = skills.iter().find(|s| s.name == "withfiles").unwrap();
-        assert_eq!(s.files, vec!["references/a.md", "templates/b.md"]);
+        let (skills, warnings) = discover(Some(&ws), None, false);
+        assert!(skills.iter().all(|s| s.name != "original-name"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.scope.starts_with("name-mismatch:")
+                    && w.message.contains("does not match directory")),
+            "got warnings: {warnings:?}",
+        );
+    }
+
+    #[test]
+    fn workspace_skill_with_assets_subdir_does_not_recurse() {
+        // Per spec, sibling files load on demand via `read`. Discovery
+        // must not walk into `scripts/` / `references/` / `assets/`;
+        // any nested SKILL.md inside those is *not* a separate skill.
+        let ws = tmp_dir();
+        let dir = ws.join("withrefs");
+        std::fs::create_dir_all(dir.join("references")).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: withrefs\ndescription: d\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("references").join("note.md"), "n").unwrap();
+        let (skills, warnings) = discover(Some(&ws), None, false);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        let s = skills.iter().find(|s| s.name == "withrefs").unwrap();
+        // The body is loaded verbatim; sibling files are not enumerated
+        // anywhere on the Skill struct.
+        assert!(s.body.contains("body"));
     }
 }

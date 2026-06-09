@@ -357,9 +357,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.snapshot.backlog = Some(backlog.clone());
         }
         Event::AgentProviderStatus {
-            disabled,
-            error,
-            ..
+            disabled, error, ..
         } => {
             // Show the "agent disabled" hint only when the daemon actually
             // nulled the provider (no creds at boot or a Permanent probe
@@ -368,11 +366,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             // don't want a misleading red banner. Daemon owns the
             // user-facing text via `core::AGENT_DISABLED_HINT`.
             app.snapshot.agent_disabled = if *disabled {
-                Some(
-                    error
-                        .clone()
-                        .unwrap_or_else(|| "agent disabled".into()),
-                )
+                Some(error.clone().unwrap_or_else(|| "agent disabled".into()))
             } else {
                 None
             };
@@ -386,8 +380,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             // authoritative; surface a footer note so the user knows
             // the live view may be ahead/behind. A future client can
             // re-Subscribe with `from: last_entry_id` to catch up.
-            app.snapshot.footer_note =
-                Some(format!("[lagged on {stream} ({skipped} skipped)]"));
+            app.snapshot.footer_note = Some(format!("[lagged on {stream} ({skipped} skipped)]"));
         }
     }
     true

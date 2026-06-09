@@ -648,11 +648,13 @@ mod tests {
         let skill = Skill {
             name: "audit-data".into(),
             description: "Audit a tabular dataset before any modelling.".into(),
+            license: None,
+            compatibility: None,
+            metadata: Default::default(),
             allowed_tools: vec![],
             source: SkillSource::Workspace,
             location: ".agent/skills/audit-data".into(),
             body: "body".into(),
-            files: vec![],
         };
         let msgs = vec![Message {
             role: Role::User,
@@ -688,15 +690,21 @@ mod tests {
 
     #[test]
     fn inject_skill_summaries_escapes_xml_meta_chars() {
+        // The names that reach this renderer would normally have been
+        // rejected by `skills::parse::validate_name`; the test exercises
+        // the escaper as defense-in-depth in case a malformed name ever
+        // sneaks past discovery via a future code path.
         use crate::skills::{Skill, SkillSource};
         let skill = Skill {
             name: "weird<&>name".into(),
             description: "desc with < and >".into(),
+            license: None,
+            compatibility: None,
+            metadata: Default::default(),
             allowed_tools: vec![],
             source: SkillSource::Workspace,
             location: "loc<&>".into(),
             body: String::new(),
-            files: vec![],
         };
         let out = super::inject_skill_summaries(vec![], &[skill]);
         let MessageBlock::Text { text } = &out[0].content[0] else {

@@ -3,8 +3,12 @@
 //! The tier-1 `<available_skills>` block (injected by `agent::context`)
 //! gives the model a per-turn summary of every discovered skill. When
 //! the model decides to use one it calls `skill(name=...)`; this tool
-//! returns the full SKILL.md body plus the relative paths of sibling
-//! files so the model can `read` them via the normal file tool.
+//! returns the full `SKILL.md` body verbatim, prefixed with a single
+//! line that names the skill and its on-disk location so the model can
+//! anchor relative-path reads of `scripts/` / `references/` / `assets/`
+//! siblings. Per the agentskills.io progressive-disclosure model, those
+//! siblings are loaded on demand via the normal `read` tool — never
+//! pre-enumerated here.
 //!
 //! Skill loads auto-allow at L2 and L3 — the body is read-only
 //! methodology, not an action. The model can still set
@@ -18,7 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::agent::provider::ToolSpec;
-use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
+use crate::agent::tools::{schema, ToolError, ToolOutcome};
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
 use crate::fs::journal::EntryKind;
@@ -38,7 +42,7 @@ pub struct SkillInput {
 pub fn spec() -> ToolSpec {
     ToolSpec {
         name: "skill".into(),
-        description: "Load a named skill on demand. The tier-1 `<available_skills>` block in this turn's context lists every skill you can call by `name` — pick one and call `skill(name=\"…\")` to receive its full SKILL.md body and a listing of its sibling files (references, templates). Read referenced files with the normal `read` tool.\n\nSkills are methodology, not actions: a skill load is read-only and cheap. Load a skill only when you are about to act on the work it describes; do not pre-load speculatively. Set `require_approval=true` on a sensitive or one-shot load to force a prompt.".into(),
+        description: "Load a named skill on demand. The tier-1 `<available_skills>` block in this turn's context lists every skill you can call by `name` — pick one and call `skill(name=\"…\")` to receive its full SKILL.md body. The body may reference sibling files under `scripts/`, `references/`, or `assets/` using paths relative to the skill directory; resolve those against the skill's `location` (also in the tier-1 block) and load them with the normal `read` tool only when the body directs you to.\n\nSkills are methodology, not actions: a skill load is read-only and cheap. Load a skill only when you are about to act on the work it describes; do not pre-load speculatively. Set `require_approval=true` on a sensitive or one-shot load to force a prompt.".into(),
         input_schema: schema::<SkillInput>(),
     }
 }
@@ -61,10 +65,8 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
     } = parsed;
     let doom = format!("skill::{name}");
 
-    let (skills, warnings) = discover_for_session(
-        state.workspace(),
-        state.config().skills.enable_builtins(),
-    );
+    let (skills, warnings) =
+        discover_for_session(state.workspace(), state.config().skills.enable_builtins());
     for w in &warnings {
         tracing::warn!(scope = %w.scope, "skill discovery: {}", w.message);
     }
@@ -85,42 +87,44 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
     let state_for_action = state.clone();
     let doom_for_action = doom.clone();
     let action = move || async move {
-        let xml = render_skill_xml(&skill);
+        let payload = render_skill_load(&skill);
         let entry = state_for_action
             .append(EntryKind::SkillLoaded {
                 name: skill.name.clone(),
             })
             .await
             .ok();
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            payload,
+            doom_for_action,
+            entry.map(|e| e.id),
+        ))
     };
     match state.run_with_permission(req, action).await? {
         PermissionOutcome::Ran(o) => Ok(o),
-        PermissionOutcome::Denied { .. } => Ok(ToolOutcome::err(
-            ToolError::SkillBlocked { name },
-            doom,
-        )),
+        PermissionOutcome::Denied { .. } => {
+            Ok(ToolOutcome::err(ToolError::SkillBlocked { name }, doom))
+        }
     }
 }
 
-fn render_skill_xml(skill: &Skill) -> String {
-    let mut out = String::with_capacity(skill.body.len() + 256);
-    out.push_str("<skill_content name=\"");
-    out.push_str(&xml_escape(&skill.name));
-    out.push_str("\">\n");
+/// Per the agentskills.io spec, activating a skill loads the SKILL.md
+/// body into context verbatim. We add a single prefix line — `loaded
+/// skill: <name> (from <location>)` — so the model knows which skill
+/// just arrived (the call site already had the name, but the trace
+/// rehydrate path may surface this body to the model many turns later)
+/// and so it can anchor relative-path reads at the right directory.
+/// No XML envelope, no sibling-file enumeration.
+fn render_skill_load(skill: &Skill) -> String {
+    let mut out = String::with_capacity(skill.body.len() + 128);
+    out.push_str("loaded skill: ");
+    out.push_str(&skill.name);
+    out.push_str(" (from ");
+    out.push_str(&skill.location);
+    out.push_str(")\n\n");
     out.push_str(&skill.body);
-    if !skill.body.ends_with('\n') {
+    if !out.ends_with('\n') {
         out.push('\n');
-    }
-    out.push_str("</skill_content>");
-    if !skill.files.is_empty() {
-        out.push_str("\n<skill_files>\n");
-        for f in &skill.files {
-            out.push_str("- ");
-            out.push_str(f);
-            out.push('\n');
-        }
-        out.push_str("</skill_files>");
     }
     out
 }
@@ -190,15 +194,24 @@ mod tests {
             .await
             .unwrap();
         assert!(!out.is_error, "got: {}", out.content);
-        assert!(out.content.contains("<skill_content name=\"example\">"));
-        assert!(out.content.contains("<skill_files>"));
-        assert!(out.content.contains("references/about.md"));
+        // Spec-compliant payload: plain markdown, no XML envelope, no
+        // pre-enumerated sibling-file list.
+        assert!(
+            out.content.starts_with("loaded skill: example (from "),
+            "expected prefix line, got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("<skill_content"),
+            "envelope leaked, got: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("<skill_files>"),
+            "sibling-file block leaked, got: {}",
+            out.content
+        );
         let entry_id = out.entry_id.expect("dispatch must record a journal entry");
-        // Tighten beyond "an entry exists": confirm the typed kind is
-        // SkillLoaded with the right name. Without this assertion the
-        // dispatcher could silently regress to writing a generic
-        // ToolCall audit row via the fallback in tools::mod.rs and the
-        // test would still pass.
         let entry = s
             .read_all()
             .into_iter()
@@ -213,36 +226,39 @@ mod tests {
     }
 
     #[test]
-    fn render_xml_includes_body_and_files() {
+    fn render_skill_load_returns_body_verbatim_with_prefix() {
         let skill = Skill {
             name: "audit-data".into(),
             description: "d".into(),
+            license: None,
+            compatibility: None,
+            metadata: Default::default(),
             allowed_tools: vec![],
             source: crate::skills::SkillSource::Workspace,
             location: ".agent/skills/audit-data".into(),
             body: "# audit-data\n\nbody\n".into(),
-            files: vec!["references/leakage.md".into(), "templates/data.md".into()],
         };
-        let xml = render_skill_xml(&skill);
-        assert!(xml.contains("<skill_content name=\"audit-data\">"));
-        assert!(xml.contains("# audit-data"));
-        assert!(xml.contains("<skill_files>"));
-        assert!(xml.contains("- references/leakage.md"));
-        assert!(xml.contains("- templates/data.md"));
+        let payload = render_skill_load(&skill);
+        assert!(payload.starts_with("loaded skill: audit-data (from .agent/skills/audit-data)\n\n"));
+        assert!(payload.contains("# audit-data\n\nbody\n"));
+        assert!(!payload.contains("<skill_content"));
+        assert!(!payload.contains("<skill_files"));
     }
 
     #[test]
-    fn render_xml_omits_files_section_when_empty() {
+    fn render_skill_load_ensures_trailing_newline() {
         let skill = Skill {
             name: "x".into(),
             description: "d".into(),
+            license: None,
+            compatibility: None,
+            metadata: Default::default(),
             allowed_tools: vec![],
             source: crate::skills::SkillSource::Workspace,
-            location: ".agent/skills/x".into(),
-            body: "body\n".into(),
-            files: vec![],
+            location: "loc".into(),
+            body: "body-no-newline".into(),
         };
-        let xml = render_skill_xml(&skill);
-        assert!(!xml.contains("<skill_files>"));
+        let payload = render_skill_load(&skill);
+        assert!(payload.ends_with('\n'));
     }
 }

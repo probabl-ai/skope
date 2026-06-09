@@ -2,10 +2,11 @@
 name: example
 description: |
   Placeholder skill that exercises the loader path. Demonstrates SKILL.md
-  frontmatter, the body section, and how sibling references are surfaced.
-  USE WHEN: you want to see what a working skill looks like end-to-end,
-  or you are exercising the discovery / tool wiring during development.
-allowed-tools: [read]
+  frontmatter, the body section, and how a reference under references/
+  is loaded on demand. USE WHEN: you want to see what a working skill
+  looks like end-to-end, or you are exercising discovery / tool wiring
+  during development.
+allowed-tools: read
 ---
 
 # example
@@ -22,4 +23,7 @@ illustrate the on-disk shape for skill authors.
 
 ## See also
 
-- `references/about.md` for a sibling-file example.
+See [references/about.md](references/about.md) for a sibling-file
+example. Resolve the path relative to this skill's `location` (reported
+in the tier-1 `<available_skills>` block and in the prefix line of this
+skill's load output) and read it with the normal `read` tool.

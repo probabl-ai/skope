@@ -124,7 +124,8 @@ pub struct SkillsSettings {
 
 impl SkillsSettings {
     pub fn enable_builtins(&self) -> bool {
-        self.enable_builtins.unwrap_or(DEFAULT_SKILLS_ENABLE_BUILTINS)
+        self.enable_builtins
+            .unwrap_or(DEFAULT_SKILLS_ENABLE_BUILTINS)
     }
 }
 
@@ -206,8 +207,8 @@ impl SkopeConfig {
                     .with_context(|| format!("read {}", path.display()))
             }
         };
-        let cfg: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let cfg: Self =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -316,9 +317,15 @@ mod tests {
 
     #[test]
     fn parse_known_provider_ids() {
-        assert_eq!(ProviderKind::parse("anthropic").unwrap(), ProviderKind::Anthropic);
+        assert_eq!(
+            ProviderKind::parse("anthropic").unwrap(),
+            ProviderKind::Anthropic
+        );
         assert_eq!(ProviderKind::parse("openai").unwrap(), ProviderKind::OpenAi);
-        assert_eq!(ProviderKind::parse("chatgpt").unwrap(), ProviderKind::ChatGpt);
+        assert_eq!(
+            ProviderKind::parse("chatgpt").unwrap(),
+            ProviderKind::ChatGpt
+        );
         assert!(ProviderKind::parse("bogus").is_err());
     }
 

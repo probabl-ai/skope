@@ -31,6 +31,7 @@ pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 ///   - the `AgentProviderStatus.error` field for fresh subscribers,
 ///   - the `Event::Error` returned when `Op::AgentRun` is attempted while
 ///     disabled.
+///
 /// Clients (TUI, web) just display this string verbatim — no
 /// provider-list logic duplicated per client.
 pub const AGENT_DISABLED_HINT: &str =
