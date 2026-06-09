@@ -331,7 +331,7 @@ async fn run_agent_inner(
         });
 
         let mut text_buf = String::new();
-        let mut tool_use: Option<(String, String, serde_json::Value)> = None;
+        let mut tool_uses: Vec<(String, String, serde_json::Value)> = Vec::new();
 
         loop {
             tokio::select! {
@@ -349,7 +349,7 @@ async fn run_agent_inner(
                             state.emit_live(LiveEvent::AgentToken { delta });
                         }
                         ProviderEvent::ToolUse { id, name, input } => {
-                            tool_use = Some((id, name, input));
+                            tool_uses.push((id, name, input));
                         }
                         ProviderEvent::Done {
                             stop_reason,
@@ -403,13 +403,18 @@ async fn run_agent_inner(
                 .await?;
         }
 
-        // If there was a tool call, dispatch it and loop. Otherwise the
-        // turn is final.
-        let Some((tool_id, tool_name, tool_input)) = tool_use else {
+        // If there were tool calls, dispatch each in order and loop.
+        // Otherwise the turn is final. Providers may emit several tool
+        // calls per assistant turn; every one must get a result, or the
+        // next request ships an assistant message with unanswered
+        // tool_use blocks (Anthropic rejects those with a 400).
+        if tool_uses.is_empty() {
             break;
-        };
+        }
 
-        tool_calls = tool_calls.saturating_add(1);
+        // Every dispatched call costs one iteration against the turn
+        // budget; the provider turn itself already paid for the first.
+        iterations = iterations.saturating_add(tool_uses.len().saturating_sub(1) as u32);
 
         // No tool is exempt from the iteration cap or the doom-loop
         // detector. Older code carved out `plan` (and previously
@@ -419,103 +424,104 @@ async fn run_agent_inner(
         // tools: every call costs one iteration and gets observed by
         // the detector. Plan-bookkeeping outcomes are usually distinct
         // enough that the detector won't trip on them in practice.
+        for (tool_id, tool_name, tool_input) in tool_uses {
+            tool_calls = tool_calls.saturating_add(1);
 
-        // Dispatch the tool. Outcome is rendered XML; the model will see it
-        // via the next iteration's build_messages.
-        debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
-        let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
-            Ok(o) => o,
-            Err(e) => {
-                warn!(error = %e, "tool dispatch failed");
+            // Dispatch the tool. Outcome is rendered XML; the model will see it
+            // via the next iteration's build_messages.
+            debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
+            let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
+                Ok(o) => o,
+                Err(e) => {
+                    warn!(error = %e, "tool dispatch failed");
+                    tool_errors = tool_errors.saturating_add(1);
+                    state
+                        .append(EntryKind::Error {
+                            message: format!("tool {tool_name} failed: {e}"),
+                            source: Some("agent".into()),
+                        })
+                        .await?;
+                    continue;
+                }
+            };
+            if outcome.is_error {
                 tool_errors = tool_errors.saturating_add(1);
-                state
-                    .append(EntryKind::Error {
-                        message: format!("tool {tool_name} failed: {e}"),
-                        source: Some("agent".into()),
-                    })
-                    .await?;
-                continue;
             }
-        };
-        if outcome.is_error {
-            tool_errors = tool_errors.saturating_add(1);
-        }
 
-        // Invariant: every dispatched tool writes exactly one primary
-        // journal entry. Known tools write their typed entry
-        // (FileRead, Glob, PlanUpdated, BacklogRead, CellExec, …); the
-        // unknown-tool branch writes a generic `ToolCall`. No tool is
-        // allowed to leave the dispatcher entry-less — without an
-        // entry, a tight loop produces zero on-disk trace and is
-        // impossible to debug after the fact. The debug_assert is the
-        // structural enforcement: in dev/test it panics on regression;
-        // in release it's a no-op (the unknown-tool branch is the
-        // exhaustive catch-all). See `design/22-turn-budget.md`.
-        debug_assert!(
-            outcome.entry_id.is_some(),
-            "tool `{tool_name}` returned no journal entry id; every dispatch must produce one entry"
-        );
+            // Invariant: every dispatched tool writes exactly one primary
+            // journal entry. Known tools write their typed entry
+            // (FileRead, Glob, PlanUpdated, BacklogRead, CellExec, …); the
+            // unknown-tool branch writes a generic `ToolCall`. No tool is
+            // allowed to leave the dispatcher entry-less — without an
+            // entry, a tight loop produces zero on-disk trace and is
+            // impossible to debug after the fact. The debug_assert is the
+            // structural enforcement: in dev/test it panics on regression;
+            // in release it's a no-op (the unknown-tool branch is the
+            // exhaustive catch-all). See `design/22-turn-budget.md`.
+            debug_assert!(
+                outcome.entry_id.is_some(),
+                "tool `{tool_name}` returned no journal entry id; every dispatch must produce one entry"
+            );
 
-        // Doom-loop check, keyed on the per-tool fine-grained `doom_key`
-        // plus the outcome class. Catches identical-streaks (5 in a row
-        // with the same key) and alternating cycles (ABAB, ABCABC, …).
-        // No tool exemptions.
-        let (key, tag) = doom_key_for_outcome(
-            &tool_name,
-            &outcome.doom_key,
-            &outcome.content,
-            outcome.is_error,
-        );
-        match doom.observe(&key) {
-            DoomCheck::Continue => {}
-            DoomCheck::Tripped { repeats } => {
-                state
-                    .append(EntryKind::DoomLoop {
-                        tool: tool_name.clone(),
-                        repeats,
-                        key: key.clone(),
-                    })
-                    .await?;
-                state
-                    .append(EntryKind::UserIntent {
-                        text: format!(
-                            "[repetition guard: {repeats} consecutive calls with the same outcome ({tag}) for `{key}`. Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
-                        ),
-                    })
-                    .await?;
-                doom.reset();
+            // Doom-loop check, keyed on the per-tool fine-grained `doom_key`
+            // plus the outcome class. Catches identical-streaks (5 in a row
+            // with the same key) and alternating cycles (ABAB, ABCABC, …).
+            // No tool exemptions.
+            let (key, tag) = doom_key_for_outcome(
+                &tool_name,
+                &outcome.doom_key,
+                &outcome.content,
+                outcome.is_error,
+            );
+            match doom.observe(&key) {
+                DoomCheck::Continue => {}
+                DoomCheck::Tripped { repeats } => {
+                    state
+                        .append(EntryKind::DoomLoop {
+                            tool: tool_name.clone(),
+                            repeats,
+                            key: key.clone(),
+                        })
+                        .await?;
+                    state
+                        .append(EntryKind::UserIntent {
+                            text: format!(
+                                "[repetition guard: {repeats} consecutive calls with the same outcome ({tag}) for `{key}`. Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                            ),
+                        })
+                        .await?;
+                    doom.reset();
+                }
+                DoomCheck::Cycle { pattern_len } => {
+                    state
+                        .append(EntryKind::DoomLoop {
+                            tool: tool_name.clone(),
+                            repeats: pattern_len as u32 * 2,
+                            key: key.clone(),
+                        })
+                        .await?;
+                    state
+                        .append(EntryKind::UserIntent {
+                            text: format!(
+                                "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes (latest: `{key}`). You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
+                            ),
+                        })
+                        .await?;
+                    doom.reset();
+                }
             }
-            DoomCheck::Cycle { pattern_len } => {
-                state
-                    .append(EntryKind::DoomLoop {
-                        tool: tool_name.clone(),
-                        repeats: pattern_len as u32 * 2,
-                        key: key.clone(),
-                    })
-                    .await?;
-                state
-                    .append(EntryKind::UserIntent {
-                        text: format!(
-                            "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes (latest: `{key}`). You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
-                        ),
-                    })
-                    .await?;
-                doom.reset();
+            // Record an in-memory trace so the next iteration can rebuild
+            // the tool_use+tool_result pair.
+            if let Some(entry_id) = outcome.entry_id.clone() {
+                traces.push(ToolCallTrace {
+                    entry_id,
+                    tool_use_id: tool_id.clone(),
+                    tool_name: tool_name.clone(),
+                    tool_input: tool_input.clone(),
+                    tool_result_xml: outcome.content.clone(),
+                    is_error: outcome.is_error,
+                });
             }
-        }
-        // For lossy-summary tools (read/glob/grep), record an in-memory
-        // trace so the next iteration can rebuild the tool_use+tool_result
-        // pair. cell_run leaves entry_id None because the CellExec entry
-        // on disk is self-contained.
-        if let Some(entry_id) = outcome.entry_id.clone() {
-            traces.push(ToolCallTrace {
-                entry_id,
-                tool_use_id: tool_id.clone(),
-                tool_name: tool_name.clone(),
-                tool_input: tool_input.clone(),
-                tool_result_xml: outcome.content.clone(),
-                is_error: outcome.is_error,
-            });
         }
     }
 
