@@ -123,6 +123,11 @@ pub struct App {
     /// True until the initial `Subscribed` event arrives (so the
     /// status bar can show `replaying…`).
     pub replaying: bool,
+    /// Entry ids already applied. Subscribe replays the journal and the
+    /// broadcast redelivers anything appended in between, so the same
+    /// entry can arrive twice; without dedupe the transcript shows
+    /// duplicate rows and `running_cells` double-pushes.
+    pub seen_entry_ids: std::collections::HashSet<String>,
 }
 
 impl Default for App {
@@ -145,6 +150,7 @@ impl Default for App {
             last_ctrl_c_at: None,
             should_quit: false,
             replaying: true,
+            seen_entry_ids: Default::default(),
         }
     }
 }
@@ -387,6 +393,10 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
 }
 
 fn apply_entry(app: &mut App, entry: &Entry) {
+    // Replay + broadcast can deliver the same entry twice; apply once.
+    if !app.seen_entry_ids.insert(entry.id.clone()) {
+        return;
+    }
     match &entry.kind {
         EntryKind::AgentText { .. } => {
             // The streamed agent text is now finalized; drop the live
@@ -638,6 +648,23 @@ mod tests {
             },
         );
         assert!(!app.snapshot.cell_running, "script end clears cell status");
+    }
+
+    #[test]
+    fn duplicate_entries_are_applied_once() {
+        // Subscribe replays the journal and the broadcast can redeliver
+        // an entry appended in between; the reducer must dedupe by id.
+        let mut app = App::default();
+        let e = entry(EntryKind::CellStarted {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "1+1".into(),
+        });
+        let ev = Event::JournalEntry { entry: Box::new(e) };
+        apply_event(&mut app, &ev);
+        apply_event(&mut app, &ev);
+        assert_eq!(app.entries.len(), 1, "duplicate transcript row");
+        assert_eq!(app.running_cells.len(), 1, "double-pushed running cell");
     }
 
     #[test]
