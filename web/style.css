@@ -580,6 +580,31 @@ body.drawer-open main { padding-right: 14px; }
   text-align: right;
 }
 
+.skill-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.skill-row:hover {
+  background: var(--code-bg);
+}
+.skill-row .name {
+  flex: 1;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skill-row .count {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+}
+
 .overview-empty {
   color: var(--muted);
   font-style: italic;

@@ -119,6 +119,8 @@ let debugCallCount = 0;
 // reads have their own counter.
 const filesTouched = new Map();
 const toolCounts = new Map();
+// Skills loaded via the `skill` tool: name -> { count, lastEntryId }.
+const skillsLoaded = new Map();
 const metrics = {
   tokensIn: 0,
   tokensOut: 0,
@@ -1492,6 +1494,14 @@ const recordMetrics = (entry) => {
       if (entry.decision === "deny") metrics.approvalsDenied += 1;
       else metrics.approvalsAllowed += 1;
       break;
+    case "skill_loaded": {
+      const prev = skillsLoaded.get(entry.name) || { count: 0 };
+      skillsLoaded.set(entry.name, {
+        count: prev.count + 1,
+        lastEntryId: entry.id,
+      });
+      break;
+    }
   }
 };
 
@@ -1600,6 +1610,48 @@ const refreshOverview = () => {
     }
   }
   overviewBodyEl.appendChild(filesSection);
+
+  // Skills loaded.
+  const skillsSection = document.createElement("div");
+  skillsSection.className = "overview-section";
+  const sh = document.createElement("h4");
+  sh.textContent = `skills (${skillsLoaded.size})`;
+  skillsSection.appendChild(sh);
+  if (skillsLoaded.size === 0) {
+    const empty = document.createElement("div");
+    empty.className = "overview-empty";
+    empty.textContent = "no skills loaded yet";
+    skillsSection.appendChild(empty);
+  } else {
+    const sorted = Array.from(skillsLoaded.entries()).sort((a, b) =>
+      b[1].lastEntryId.localeCompare(a[1].lastEntryId),
+    );
+    for (const [name, info] of sorted) {
+      const row = document.createElement("div");
+      row.className = "skill-row";
+      row.title = name;
+      row.addEventListener("click", () => {
+        const target = document.getElementById(entryCardId(info.lastEntryId));
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("flash");
+          setTimeout(() => target.classList.remove("flash"), 1200);
+        }
+      });
+      const nameEl = document.createElement("span");
+      nameEl.className = "name";
+      nameEl.textContent = name;
+      row.appendChild(nameEl);
+      if (info.count > 1) {
+        const c = document.createElement("span");
+        c.className = "count";
+        c.textContent = `×${info.count}`;
+        row.appendChild(c);
+      }
+      skillsSection.appendChild(row);
+    }
+  }
+  overviewBodyEl.appendChild(skillsSection);
 
   // Tools.
   const toolsSection = document.createElement("div");
