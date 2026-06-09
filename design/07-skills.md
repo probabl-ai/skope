@@ -97,31 +97,43 @@ Skills are discovered from these locations, in order:
 
 Later sources override earlier ones (same `name` → most specific wins).
 
-## Built-in skill set (v0 plan)
+## Built-in skill set (v0)
 
-Reanchored from skills-poc2 around skore:
+Three consolidated skills, ported from skills-poc + skills-poc2,
+each a short *router* `SKILL.md` over a rich `references/` set
+(progressive disclosure — only the references the agent actually
+needs are pulled into context).
 
-**Lifecycle**
-- `audit-data` — produce `data/README.md`
-- `build-ml-pipeline` — declare a skrub DataOps pipeline
-- `evaluate-ml-pipeline` — run `skore.evaluate`
-- `trace-experiment` — capture report + update `plan/PLAN.md`
+- **`ml-pipeline`** — declare the pipeline as a skrub DataOps graph,
+  pick the right estimator and encoder, place the X marker correctly,
+  avoid leakage, write the smoke test. Merges skills-poc's
+  `sklearn-models` + `sklearn-common-pitfalls` + `skrub-encoders`
+  with skills-poc2's `build-ml-pipeline` + `smoke-test-ml-pipeline`.
+- **`ml-evaluation`** — `skore.evaluate()`, CV splitter choice,
+  `report.diagnose()`, threshold tuning, calibration, the read-only
+  audit pattern (`audit/NN_*.py` + in-process runner), and the
+  iterate-from-audit-digest sourcing flow. Merges skills-poc's
+  `skore-evaluation` with skills-poc2's `evaluate-ml-pipeline` +
+  `audit-ml-pipeline` + `iterate-from-skore`.
+- **`ml-workspace`** — workspace layout (`src/<pkg>/`,
+  `experiments/`, `journal/`, `audit/`, `tests/smoke/`, `reports/`,
+  `scratch/`), four-way stem pairing, design-note-first iteration
+  discipline, ruff + numpydoc style. Merges skills-poc2's
+  `organize-ml-workspace` + `iterate-ml-experiment` +
+  `python-code-style`.
 
-**Iteration**
-- `iterate-ml-experiment` — drive the propose→approve→record loop
-- `iterate-from-diagnostic` — source next experiment from skore diagnosis
-- `iterate-from-methodology` — audit splitter/leakage/baseline
-- `iterate-from-literature` — find papers/blogs
-- `iterate-from-user` — talk to the user
+**Intentionally not shipped as built-ins:**
 
-**Workspace / tooling**
-- `organize-ml-workspace` — scaffold src/, experiments/, plan/, reports/
-- `python-code-style` — ruff lint + format
+- `iterate-from-user` — original mechanism relied on `WebFetch`;
+  too lossy as a "user pastes content" fallback. Drop in
+  `.agent/skills/` if needed.
+- `python-env-manager` — skope owns the env (`design/09`); the
+  skill's pixi/uv/poetry detection content would actively mislead.
+- `data-science-python-stack` — informational taxonomy. Load-bearing
+  opinions live in `ml-pipeline` already.
 
-**API references**
-- `skore-api` — generated from skore source
-- `skrub-api` — public API index
-- `sklearn-api` — public API index
+The `example` placeholder skill stays in `src/skills/builtin/` to
+keep the embed/loader path under test.
 
 ## Permission gating
 

@@ -266,6 +266,33 @@ mod tests {
     }
 
     #[test]
+    fn discovers_all_v0_builtins() {
+        // The v0 catalogue per design/07-skills.md: three consolidated
+        // ML skills + the `example` placeholder. All must load as
+        // `SkillSource::Builtin` with non-empty descriptions and zero
+        // discovery warnings.
+        let (skills, warnings) = discover(None, None, true);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        for expected in ["example", "ml-pipeline", "ml-evaluation", "ml-workspace"] {
+            let s = skills
+                .iter()
+                .find(|s| s.name == expected)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing built-in `{expected}`; got: {:?}",
+                        skills.iter().map(|s| &s.name).collect::<Vec<_>>()
+                    )
+                });
+            assert!(matches!(s.source, SkillSource::Builtin));
+            assert!(
+                !s.description.is_empty(),
+                "{expected} has empty description"
+            );
+            assert!(!s.body.is_empty(), "{expected} has empty body");
+        }
+    }
+
+    #[test]
     fn builtins_can_be_disabled() {
         let ws = tmp_dir();
         write_skill(&ws, "fox", "workspace fox");
