@@ -442,6 +442,16 @@ fn apply_entry(app: &mut App, entry: &Entry) {
         EntryKind::AgentTurn { .. } => {
             app.snapshot.agent_running = false;
         }
+        // A run can also end without an AgentTurn: a failed journal
+        // append aborts the loop and the daemon journals an agent-sourced
+        // Error instead. Without this the status line shows
+        // "agent: running" until the next run.
+        EntryKind::Error { source, .. } if source.as_deref() == Some("agent") => {
+            app.snapshot.agent_running = false;
+        }
+        EntryKind::TurnBudgetExhausted { .. } => {
+            app.snapshot.agent_running = false;
+        }
         _ => {}
     }
     app.entries.push(entry.clone());
@@ -665,6 +675,35 @@ mod tests {
         apply_event(&mut app, &ev);
         assert_eq!(app.entries.len(), 1, "duplicate transcript row");
         assert_eq!(app.running_cells.len(), 1, "double-pushed running cell");
+    }
+
+    #[test]
+    fn agent_sourced_error_clears_agent_running() {
+        let mut app = App::default();
+        app.mark_agent_started();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::Error {
+                    message: "agent run failed: boom".into(),
+                    source: Some("agent".into()),
+                })),
+            },
+        );
+        assert!(!app.snapshot.agent_running, "stuck on agent: running");
+
+        // Non-agent errors must not clear the flag.
+        app.mark_agent_started();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::Error {
+                    message: "kernel hiccup".into(),
+                    source: Some("kernel".into()),
+                })),
+            },
+        );
+        assert!(app.snapshot.agent_running);
     }
 
     #[test]
