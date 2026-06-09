@@ -72,18 +72,19 @@ struct CloseTracker {
     /// far. Tracks fd1-seen and fd2-seen independently; both bits must
     /// be set for the Done envelope to be released.
     closed: std::collections::HashMap<String, CloseBits>,
+    /// Set when the fd 1 / fd 2 driver exits (EOF or read error). No
+    /// more close-barriers can ever arrive on that stream, so a parked
+    /// `Done` must stop waiting for it — otherwise a kernel that dies
+    /// mid-cell (SIGKILL, crash) leaves the protocol driver, and with
+    /// it daemon shutdown, hung forever.
+    stdout_eof: bool,
+    stderr_eof: bool,
 }
 
 #[derive(Default, Clone, Copy)]
 struct CloseBits {
     stdout: bool,
     stderr: bool,
-}
-
-impl CloseBits {
-    fn both(self) -> bool {
-        self.stdout && self.stderr
-    }
 }
 
 type Tracker = Arc<Mutex<CloseTracker>>;
@@ -377,7 +378,8 @@ async fn protocol_driver(
 }
 
 /// Block until the close-barrier for `cell_id` has been observed on
-/// both fd 1 and fd 2, then remove the bookkeeping entry.
+/// both fd 1 and fd 2 (or the corresponding driver has exited and can
+/// never deliver one), then remove the bookkeeping entry.
 async fn wait_for_close(tracker: &Tracker, notify: &CloseNotify, cell_id: &str) {
     loop {
         let notified = notify.notified();
@@ -387,11 +389,12 @@ async fn wait_for_close(tracker: &Tracker, notify: &CloseNotify, cell_id: &str) 
         notified.as_mut().enable();
         {
             let mut st = tracker.lock().await;
-            if let Some(bits) = st.closed.get(cell_id).copied() {
-                if bits.both() {
-                    st.closed.remove(cell_id);
-                    return;
-                }
+            let bits = st.closed.get(cell_id).copied().unwrap_or_default();
+            let stdout_done = bits.stdout || st.stdout_eof;
+            let stderr_done = bits.stderr || st.stderr_eof;
+            if stdout_done && stderr_done {
+                st.closed.remove(cell_id);
+                return;
             }
         }
         notified.await;
@@ -478,6 +481,17 @@ async fn output_driver<R>(
             }
         }
     }
+    // This stream can never deliver another close-barrier. Record that
+    // and wake any parked `Done` wait so a dead kernel doesn't hang the
+    // protocol driver.
+    {
+        let mut st = tracker.lock().await;
+        match kind {
+            OutKind::Stdout => st.stdout_eof = true,
+            OutKind::Stderr => st.stderr_eof = true,
+        }
+    }
+    close_notify.notify_waiters();
 }
 
 async fn handle_barrier(
@@ -527,6 +541,54 @@ mod tests {
 
     fn maybe_python() -> Option<PythonPath> {
         find_python().ok()
+    }
+
+    #[tokio::test]
+    async fn wait_for_close_returns_when_both_output_drivers_hit_eof() {
+        // Simulate a kernel that died mid-cell: no close-barriers were
+        // ever observed, but both output drivers exited. The parked
+        // Done must be released instead of hanging forever.
+        let tracker: Tracker = Arc::new(Mutex::new(CloseTracker::default()));
+        let notify: CloseNotify = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = tracker.lock().await;
+            st.stdout_eof = true;
+            st.stderr_eof = true;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_close(&tracker, &notify, "cell-x"),
+        )
+        .await
+        .expect("wait_for_close must not hang after driver EOF");
+    }
+
+    #[tokio::test]
+    async fn wait_for_close_mixes_barrier_and_eof() {
+        // fd 1 saw the close-barrier; fd 2's driver died without one.
+        let tracker: Tracker = Arc::new(Mutex::new(CloseTracker::default()));
+        let notify: CloseNotify = Arc::new(tokio::sync::Notify::new());
+        {
+            let mut st = tracker.lock().await;
+            st.closed.insert(
+                "cell-y".into(),
+                CloseBits {
+                    stdout: true,
+                    stderr: false,
+                },
+            );
+            st.stderr_eof = true;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_close(&tracker, &notify, "cell-y"),
+        )
+        .await
+        .expect("wait_for_close must not hang when the missing stream hit EOF");
+        assert!(
+            !tracker.lock().await.closed.contains_key("cell-y"),
+            "bookkeeping entry must be removed"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
