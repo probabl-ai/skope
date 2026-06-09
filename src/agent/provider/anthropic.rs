@@ -193,6 +193,7 @@ impl Provider for AnthropicProvider {
         let mut current_tool: Option<PartialTool> = None;
         let mut input_tokens: Option<u32> = None;
         let mut output_tokens: Option<u32> = None;
+        let mut done_sent = false;
 
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| {
@@ -230,13 +231,18 @@ impl Provider for AnthropicProvider {
                         &mut current_tool,
                         &mut input_tokens,
                         &mut output_tokens,
+                        &mut done_sent,
                     )
                     .await?;
                 }
             }
         }
-        // Emit any straggling done.
-        if !events.is_closed() {
+        // Fallback for streams that never carried a stop_reason. Guarded
+        // by `done_sent` so a normal turn doesn't emit a second Done —
+        // the run loop accumulates token counts from every Done, so a
+        // duplicate would double-count usage and clobber the real
+        // stop_reason with "end_of_stream".
+        if !done_sent && !events.is_closed() {
             let _ = events
                 .send(ProviderEvent::Done {
                     stop_reason: "end_of_stream".into(),
@@ -262,6 +268,7 @@ async fn handle_sse_data(
     current_tool: &mut Option<PartialTool>,
     input_tokens: &mut Option<u32>,
     output_tokens: &mut Option<u32>,
+    done_sent: &mut bool,
 ) -> Result<(), ProviderError> {
     let value: serde_json::Value = match serde_json::from_str(data) {
         Ok(v) => v,
@@ -398,6 +405,7 @@ async fn handle_sse_data(
                         output_tokens: *output_tokens,
                     })
                     .await;
+                *done_sent = true;
             }
         }
         "message_stop" => {
@@ -450,13 +458,14 @@ mod tests {
         let mut tool: Option<PartialTool> = None;
         let mut it = None;
         let mut ot = None;
+        let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"plan"}}"#,
-            &tx, &mut tool, &mut it, &mut ot,
+            &tx, &mut tool, &mut it, &mut ot, &mut ds,
         ).await.unwrap();
         handle_sse_data(
             r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"action\":"}}"#,
-            &tx, &mut tool, &mut it, &mut ot,
+            &tx, &mut tool, &mut it, &mut ot, &mut ds,
         ).await.unwrap();
         let err = handle_sse_data(
             r#"{"type":"content_block_stop"}"#,
@@ -464,6 +473,7 @@ mod tests {
             &mut tool,
             &mut it,
             &mut ot,
+            &mut ds,
         )
         .await
         .expect_err("stop with truncated json must error");
@@ -478,12 +488,14 @@ mod tests {
         let mut tool: Option<PartialTool> = None;
         let mut it = None;
         let mut ot = None;
+        let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"plan"}}"#,
             &tx,
             &mut tool,
             &mut it,
             &mut ot,
+            &mut ds,
         )
         .await
         .unwrap();
@@ -493,6 +505,7 @@ mod tests {
             &mut tool,
             &mut it,
             &mut ot,
+            &mut ds,
         )
         .await
         .expect_err("missing id must error");
@@ -508,9 +521,10 @@ mod tests {
         let mut tool: Option<PartialTool> = None;
         let mut it = None;
         let mut ot = None;
+        let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_z","name":"finish"}}"#,
-            &tx, &mut tool, &mut it, &mut ot,
+            &tx, &mut tool, &mut it, &mut ot, &mut ds,
         ).await.unwrap();
         handle_sse_data(
             r#"{"type":"content_block_stop"}"#,
@@ -518,6 +532,7 @@ mod tests {
             &mut tool,
             &mut it,
             &mut ot,
+            &mut ds,
         )
         .await
         .unwrap();
@@ -526,6 +541,36 @@ mod tests {
                 assert_eq!(id, "toolu_z");
                 assert_eq!(name, "finish");
                 assert_eq!(input, serde_json::json!({}));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn message_delta_done_sets_done_sent_and_carries_stop_reason() {
+        // Regression: the caller's stream-end fallback must not emit a
+        // second Done after message_delta already delivered one — the
+        // run loop accumulates tokens from every Done, so a duplicate
+        // double-counts usage and clobbers the real stop_reason.
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tool: Option<PartialTool> = None;
+        let mut it = Some(7u32);
+        let mut ot = None;
+        let mut ds = false;
+        handle_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}"#,
+            &tx, &mut tool, &mut it, &mut ot, &mut ds,
+        ).await.unwrap();
+        assert!(ds, "done_sent must be set after message_delta's Done");
+        match rx.try_recv().expect("expected Done") {
+            ProviderEvent::Done {
+                stop_reason,
+                input_tokens,
+                output_tokens,
+            } => {
+                assert_eq!(stop_reason, "tool_use");
+                assert_eq!(input_tokens, Some(7));
+                assert_eq!(output_tokens, Some(42));
             }
             other => panic!("unexpected: {other:?}"),
         }
