@@ -118,16 +118,14 @@ impl Snapshots {
     /// entry that records this step. Safe to skip — the manifest stays
     /// readable without it; this is purely cross-referencing.
     pub fn attach_entry_id(&self, step_id: &str, entry_id: &str) -> Result<()> {
-        let manifest_path = self.root.join(step_id).join(".manifest.json");
+        let step_dir = self.root.join(step_id);
+        let manifest_path = step_dir.join(".manifest.json");
         let bytes = std::fs::read(&manifest_path)
             .with_context(|| format!("read {}", manifest_path.display()))?;
         let mut manifest: SnapshotManifest = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse {}", manifest_path.display()))?;
         manifest.entry_id = Some(entry_id.to_string());
-        let pretty = serde_json::to_vec_pretty(&manifest).context("serialize manifest")?;
-        std::fs::write(&manifest_path, pretty)
-            .with_context(|| format!("write {}", manifest_path.display()))?;
-        Ok(())
+        write_manifest(&step_dir, &manifest)
     }
 
     /// Read a manifest by step id. Used by future revert support.
@@ -168,10 +166,17 @@ impl Snapshots {
     }
 }
 
+/// Write the manifest atomically (temp + rename), matching the
+/// discipline used by every other on-disk writer. `attach_entry_id`
+/// rewrites an existing manifest of an otherwise-valid snapshot; a
+/// crash mid-write must not corrupt it.
 fn write_manifest(step_dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
     let path = step_dir.join(".manifest.json");
+    let tmp = step_dir.join(".manifest.json.tmp");
     let pretty = serde_json::to_vec_pretty(manifest).context("serialize manifest")?;
-    std::fs::write(&path, pretty).with_context(|| format!("write {}", path.display()))?;
+    std::fs::write(&tmp, pretty).with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
     Ok(())
 }
 
