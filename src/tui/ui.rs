@@ -43,11 +43,17 @@ impl Terminal {
         out.flush().ok();
 
         // Best-effort panic hook: restore terminal before bubbling.
-        let old = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = restore_terminal();
-            old(info);
-        }));
+        // Installed once — `enter` runs again after every `$EDITOR`
+        // round-trip, and wrapping the previous hook each time would
+        // stack an ever-growing chain of hooks.
+        static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        PANIC_HOOK.call_once(|| {
+            let old = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = restore_terminal();
+                old(info);
+            }));
+        });
 
         Ok(Self {
             no_color,
@@ -60,6 +66,14 @@ impl Terminal {
         self.no_color
     }
 
+    /// Whether the terminal is currently in raw/alt-screen mode. False
+    /// after `leave()` (e.g. when re-entry after `$EDITOR` failed);
+    /// painting in that state would spray ANSI codes over a cooked
+    /// terminal.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn leave(&mut self) -> Result<()> {
         if !self.active {
             return Ok(());
@@ -68,7 +82,7 @@ impl Terminal {
         restore_terminal()
     }
 
-    pub fn paint(&self, app: &App) -> Result<()> {
+    pub fn paint(&self, app: &mut App) -> Result<()> {
         let (cols, rows) = size().context("read terminal size")?;
         let cols = cols.max(20) as usize;
         let rows = rows.max(5) as usize;
@@ -104,6 +118,10 @@ impl Terminal {
         let transcript_rows = rows.saturating_sub(4);
         let lines = build_transcript(app, safe_cols);
         let total = lines.len();
+        // Clamp the scroll offset to the real transcript height so
+        // overshooting PageUp presses don't bank "credit" the user must
+        // page back through before the view moves again.
+        app.scroll_offset = app.scroll_offset.min(total.saturating_sub(transcript_rows));
         let end = total.saturating_sub(app.scroll_offset);
         let start = end.saturating_sub(transcript_rows);
         for (i, row) in (2..(2 + transcript_rows as u16)).enumerate() {

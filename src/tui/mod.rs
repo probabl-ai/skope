@@ -132,7 +132,7 @@ fn resolve_sock(workspace: &std::path::Path, sock: &std::path::Path) -> PathBuf 
 
 async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
     use crate::transport::proto::{Event, Op, PlanApprovalAction};
-    use crossterm::event::{Event as TEvent, EventStream};
+    use crossterm::event::{Event as TEvent, EventStream, KeyEventKind};
     use futures_util::StreamExt;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -151,7 +151,7 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
     let mut term = Terminal::enter(no_color).context("enter terminal")?;
     let mut app = App::default();
     app.snapshot.autonomy = "L2".into();
-    term.paint(&app).ok();
+    term.paint(&mut app).ok();
 
     let mut input_events = EventStream::new();
 
@@ -185,10 +185,15 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                     app.snapshot.footer_note = Some("plan unchanged".into());
                 }
                 Err(e) => {
+                    if !term.is_active() {
+                        // Raw mode could not be restored; the TUI cannot
+                        // keep painting. Exit cleanly with the cause.
+                        break Err(e.context("editor left the terminal unusable"));
+                    }
                     app.snapshot.footer_note = Some(format!("editor failed: {e}"));
                 }
             }
-            term.paint(&app).ok();
+            term.paint(&mut app).ok();
             continue;
         }
 
@@ -200,7 +205,7 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                     Some(Err(e)) => break Err(e.into()),
                     None => {
                         app.snapshot.footer_note = Some("disconnected".into());
-                        term.paint(&app).ok();
+                        term.paint(&mut app).ok();
                         // brief pause so the user sees the banner
                         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
                         break Ok(());
@@ -220,7 +225,7 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                         app.snapshot.footer_note = Some(format!("bad event: {e}"));
                     }
                 }
-                term.paint(&app).ok();
+                term.paint(&mut app).ok();
             }
             // Keyboard / resize.
             key = input_events.next() => {
@@ -228,13 +233,20 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                     Some(Ok(e)) => e,
                     Some(Err(e)) => {
                         app.snapshot.footer_note = Some(format!("input error: {e}"));
-                        term.paint(&app).ok();
+                        term.paint(&mut app).ok();
                         continue;
                     }
                     None => break Ok(()),
                 };
                 match event {
                     TEvent::Key(k) => {
+                        // Terminals speaking the kitty keyboard protocol
+                        // also report key releases; treating those as
+                        // presses inserts every keystroke twice. Repeat
+                        // stays in so held keys (arrows, backspace) work.
+                        if k.kind == KeyEventKind::Release {
+                            continue;
+                        }
                         let action = input::dispatch(&mut app, k);
                         match action {
                             Action::None => {}
@@ -361,10 +373,10 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                                 app.snapshot.footer_note = Some(input::help_text().into());
                             }
                         }
-                        term.paint(&app).ok();
+                        term.paint(&mut app).ok();
                     }
                     TEvent::Resize(_, _) => {
-                        term.paint(&app).ok();
+                        term.paint(&mut app).ok();
                     }
                     TEvent::Mouse(_) | TEvent::Paste(_) | TEvent::FocusGained | TEvent::FocusLost => {}
                 }
@@ -426,9 +438,16 @@ async fn run_editor(term: &mut crate::tui::ui::Terminal, seed: String) -> Result
     .await
     .context("join editor task")?;
 
-    // Re-enter the TUI regardless of how the editor exited.
-    if let Ok(t) = crate::tui::ui::Terminal::enter(no_color) {
-        *term = t;
+    // Re-enter the TUI regardless of how the editor exited. If raw mode
+    // cannot be restored, surface the error — the caller checks
+    // `term.is_active()` and bails instead of painting ANSI garbage
+    // over a cooked terminal.
+    match crate::tui::ui::Terminal::enter(no_color) {
+        Ok(t) => *term = t,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e).context("re-enter TUI after editor");
+        }
     }
 
     let status = status.context("spawn editor")?;
