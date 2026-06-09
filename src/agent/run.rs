@@ -438,7 +438,7 @@ async fn run_agent_inner(
             // via the next iteration's build_messages.
             debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
             let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
-                Ok(o) => o,
+                Ok(o) => Some(o),
                 Err(e) => {
                     warn!(error = %e, "tool dispatch failed");
                     tool_errors = tool_errors.saturating_add(1);
@@ -448,10 +448,10 @@ async fn run_agent_inner(
                             source: Some("agent".into()),
                         })
                         .await?;
-                    continue;
+                    None
                 }
             };
-            if outcome.is_error {
+            if outcome.as_ref().is_some_and(|o| o.is_error) {
                 tool_errors = tool_errors.saturating_add(1);
             }
 
@@ -466,20 +466,20 @@ async fn run_agent_inner(
             // in release it's a no-op (the unknown-tool branch is the
             // exhaustive catch-all). See `design/22-turn-budget.md`.
             debug_assert!(
-                outcome.entry_id.is_some(),
+                outcome.as_ref().is_none_or(|o| o.entry_id.is_some()),
                 "tool `{tool_name}` returned no journal entry id; every dispatch must produce one entry"
             );
 
             // Doom-loop check, keyed on the per-tool fine-grained `doom_key`
             // plus the outcome class. Catches identical-streaks (5 in a row
             // with the same key) and alternating cycles (ABAB, ABCABC, …).
-            // No tool exemptions.
-            let (key, tag) = doom_key_for_outcome(
-                &tool_name,
-                &outcome.doom_key,
-                &outcome.content,
-                outcome.is_error,
-            );
+            // No tool exemptions — dispatch-level failures are observed
+            // too, otherwise a tool failing identically before producing
+            // an outcome spins invisibly until the turn budget runs out.
+            let (key, tag) = match &outcome {
+                Some(o) => doom_key_for_outcome(&tool_name, &o.doom_key, &o.content, o.is_error),
+                None => (format!("{tool_name}::dispatch::error"), "error"),
+            };
             match doom.observe(&key) {
                 DoomCheck::Continue => {}
                 DoomCheck::Tripped { repeats } => {
@@ -518,16 +518,19 @@ async fn run_agent_inner(
                 }
             }
             // Record an in-memory trace so the next iteration can rebuild
-            // the tool_use+tool_result pair.
-            if let Some(entry_id) = outcome.entry_id.clone() {
-                traces.push(ToolCallTrace {
-                    entry_id,
-                    tool_use_id: tool_id.clone(),
-                    tool_name: tool_name.clone(),
-                    tool_input: tool_input.clone(),
-                    tool_result_xml: outcome.content.clone(),
-                    is_error: outcome.is_error,
-                });
+            // the tool_use+tool_result pair. Dispatch failures have no
+            // outcome (the Error journal entry carries the trace).
+            if let Some(o) = outcome {
+                if let Some(entry_id) = o.entry_id.clone() {
+                    traces.push(ToolCallTrace {
+                        entry_id,
+                        tool_use_id: tool_id.clone(),
+                        tool_name: tool_name.clone(),
+                        tool_input: tool_input.clone(),
+                        tool_result_xml: o.content.clone(),
+                        is_error: o.is_error,
+                    });
+                }
             }
         }
     }
