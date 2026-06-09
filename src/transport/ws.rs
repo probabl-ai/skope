@@ -48,8 +48,11 @@ where
             }
         };
 
+        // No `biased`: under sustained broadcast/live traffic (agent
+        // streaming) a biased poll order would starve inbound ops —
+        // including AgentCancel, the one op the user needs exactly when
+        // output is heaviest. Random polling keeps every arm live.
         tokio::select! {
-            biased;
             broadcast_msg = next_broadcast => {
                 match broadcast_msg {
                     Some(Ok(entry)) => {
