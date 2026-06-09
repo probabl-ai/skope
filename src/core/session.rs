@@ -1270,20 +1270,33 @@ impl SessionHandle {
                     continue;
                 }
                 Err(RecvError::Closed) => {
-                    // Supervisor died before emitting Done. Flush
-                    // pending live chunks and record an abort.
+                    // Supervisor died before emitting Done. Clear the
+                    // cancel slot before the fallible append so an
+                    // append error can't leave a stale handle for
+                    // cancel_script to signal at a dead pid.
+                    {
+                        let mut slot = self.inner.current_script.lock().await;
+                        *slot = None;
+                    }
+                    // Flush pending live chunks and record an abort.
                     self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
                     self.append(EntryKind::ScriptAborted {
                         script_id: script_id.clone(),
                         reason: "supervisor channel closed".into(),
                     })
                     .await?;
-                    let mut slot = self.inner.current_script.lock().await;
-                    *slot = None;
                     return Ok(None);
                 }
             }
         };
+
+        // Terminal envelope received: the script can no longer be
+        // cancelled. Clear the slot before the fallible work below so
+        // an error path can't leave a stale handle behind.
+        {
+            let mut slot = self.inner.current_script.lock().await;
+            *slot = None;
+        }
 
         // Drain remaining coalescer buffers post-Done so the UI sees the
         // last bytes before the finalized script_exec card.
@@ -1336,10 +1349,6 @@ impl SessionHandle {
                 envelope: Box::new(envelope.clone()),
             })
             .await?;
-        {
-            let mut slot = self.inner.current_script.lock().await;
-            *slot = None;
-        }
         Ok(Some(ScriptRunResult {
             envelope,
             entry_id: entry.id,
