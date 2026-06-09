@@ -92,6 +92,7 @@ impl BoundedAccumulator {
         // elided. Trim only on a `\n` boundary to keep the marker neat.
         let bytes = rest.as_bytes();
         self.tail.extend(bytes.iter().copied());
+        let mut trimmed_mid_line = false;
         while self.tail.len() > half {
             let popped = self.tail.pop_front();
             match popped {
@@ -99,14 +100,19 @@ impl BoundedAccumulator {
                     self.elided_bytes += 1;
                     if b == b'\n' {
                         self.elided_lines += 1;
+                        trimmed_mid_line = false;
+                    } else {
+                        trimmed_mid_line = true;
                     }
                 }
                 None => break,
             }
         }
         // Align the tail start to the next `\n` so the spliced output
-        // never starts mid-line.
-        if self.elided_bytes > 0 {
+        // never starts mid-line — but only when THIS push's trim left it
+        // mid-line. A sticky "ever elided" check here used to shave one
+        // line off the tail on every subsequent push.
+        if trimmed_mid_line {
             while let Some(&first) = self.tail.front() {
                 if first == b'\n' {
                     self.tail.pop_front();
@@ -1502,6 +1508,29 @@ mod tests {
             out.contains("bytes /") && out.contains("lines elided"),
             "marker should report both counts: {out}"
         );
+    }
+
+    #[test]
+    fn bounded_accumulator_tail_is_stable_after_first_elision() {
+        // Regression: a sticky "ever elided" check made every push after
+        // the first overflow re-align the tail to the next newline, even
+        // when that push trimmed nothing — eroding the tail one line per
+        // push and inflating the elided counters.
+        let mut acc = BoundedAccumulator::new(20); // half = 10
+        acc.push("0123456789"); // fills the head exactly
+        acc.push("AAAA\nBBBB\n"); // tail at capacity, no elision yet
+        acc.push("CCCC\n"); // overflow: trims "AAAA\n", ends on `\n`
+        assert_eq!(acc.elided_bytes, 5);
+        acc.push("x\n"); // overflow: trims "BB" mid-line, aligns "BB\n"
+        assert_eq!(acc.elided_bytes, 10);
+        // This push fits in the tail budget; nothing may be elided.
+        acc.push("yz\n");
+        assert_eq!(
+            acc.elided_bytes, 10,
+            "in-budget push after elision must not erode the tail"
+        );
+        let out = acc.finalize();
+        assert!(out.ends_with("CCCC\nx\nyz\n"), "tail eroded: {out:?}");
     }
 
     #[test]
