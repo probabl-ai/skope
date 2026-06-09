@@ -61,12 +61,13 @@ impl ChatGptProvider {
 
     /// Acquire current credentials, refreshing if needed. Returns
     /// `(access_token, account_id)` cloned out from under the lock.
+    /// Refresh errors carry their own transient/permanent classification
+    /// (see `ChatGptAuth::refresh_if_needed`).
     async fn current_creds(&self) -> Result<(String, String), ProviderError> {
         let mut guard = self.auth.lock().await;
         guard
             .refresh_if_needed(&self.client, &self.auth_base_url)
-            .await
-            .map_err(|e| ProviderError::Permanent(format!("refresh chatgpt token: {e}")))?;
+            .await?;
         Ok((guard.access_token.clone(), guard.account_id.clone()))
     }
 }
@@ -138,11 +139,13 @@ impl Provider for ChatGptProvider {
         // max_output_tokens, intermittent transient timeouts — and the
         // daemon kept reporting the agent disabled while real prompts
         // worked fine. The only meaningful boot check is "is the OAuth
-        // token usable"; current_creds() proves that via refresh_if_needed
-        // and maps refresh errors to ProviderError::Permanent, which
-        // routes correctly through run_provider_validation's Permanent
-        // arm. Bad model / account / backend state surfaces on the user's
-        // first prompt, same place official Codex surfaces it.
+        // token usable"; current_creds() proves that via refresh_if_needed,
+        // whose errors carry transient/permanent classification: a
+        // definitive token rejection disables the agent via
+        // run_provider_validation's Permanent arm, while a network blip
+        // is inconclusive and keeps the provider configured. Bad model /
+        // account / backend state surfaces on the user's first prompt,
+        // same place official Codex surfaces it.
         self.current_creds().await?;
         Ok(())
     }
@@ -483,7 +486,13 @@ async fn handle_sse_data(
                 .and_then(|m| m.as_str())
                 .unwrap_or("response.failed");
             warn!(error = %msg, "chatgpt response failed");
-            *stop_reason = Some("failed".into());
+            // Surface as an error so the retry layer fires and, past its
+            // attempts, the run loop journals a visible provider error.
+            // Returning Ok here would make a failed response look like a
+            // completed turn and the agent would silently stop mid-task.
+            return Err(ProviderError::Transient(format!(
+                "chatgpt response failed: {msg}"
+            )));
         }
         _ => {
             // Other events (response.created, response.in_progress,
@@ -670,6 +679,36 @@ mod tests {
                 assert_eq!(input, serde_json::json!({"action": "list"}));
             }
             other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_failed_surfaces_as_provider_error() {
+        // Regression: response.failed used to be swallowed (Ok with
+        // stop_reason="failed"), so a failed response looked like a
+        // completed turn and the retry layer never fired.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools = HashMap::new();
+        let mut order = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        let mut done = false;
+        let err = handle_sse_data(
+            r#"{"type":"response.failed","error":{"message":"rate limited"}}"#,
+            &tx,
+            &mut tools,
+            &mut order,
+            &mut it,
+            &mut ot,
+            &mut sr,
+            &mut done,
+        )
+        .await
+        .expect_err("response.failed must surface as an error");
+        match err {
+            ProviderError::Transient(msg) => assert!(msg.contains("rate limited"), "{msg}"),
+            other => panic!("expected Transient, got {other:?}"),
         }
     }
 

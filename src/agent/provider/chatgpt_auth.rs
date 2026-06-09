@@ -30,6 +30,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tracing::info;
 
+use crate::agent::provider::ProviderError;
 use crate::config::{self, ProviderKind};
 
 /// OAuth client id baked into the open-source Codex CLI. Public value;
@@ -115,7 +116,17 @@ impl ChatGptAuth {
 
     /// Refresh the access token if it expires within the refresh window.
     /// Persists the new bundle to disk on success.
-    pub async fn refresh_if_needed(&mut self, client: &Client, auth_base_url: &str) -> Result<()> {
+    ///
+    /// Errors are classified at the source: network failures, 5xx, 429,
+    /// and unparseable responses are `Transient` (a blip must not
+    /// disable the agent for the whole session); a definitive rejection
+    /// from the token endpoint (e.g. revoked refresh token) is
+    /// `Permanent`.
+    pub async fn refresh_if_needed(
+        &mut self,
+        client: &Client,
+        auth_base_url: &str,
+    ) -> Result<(), ProviderError> {
         if !self.needs_refresh() {
             return Ok(());
         }
@@ -132,7 +143,11 @@ impl ChatGptAuth {
         }
     }
 
-    async fn refresh_now(&mut self, client: &Client, auth_base_url: &str) -> Result<()> {
+    async fn refresh_now(
+        &mut self,
+        client: &Client,
+        auth_base_url: &str,
+    ) -> Result<(), ProviderError> {
         let url = format!("{}/oauth/token", auth_base_url.trim_end_matches('/'));
         let resp = client
             .post(&url)
@@ -144,14 +159,21 @@ impl ChatGptAuth {
             ])
             .send()
             .await
-            .context("token refresh request")?;
+            .map_err(|e| ProviderError::Transient(format!("token refresh request: {e}")))?;
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            bail!("token refresh failed: HTTP {status}: {body}");
+        if status.is_server_error() || status.as_u16() == 429 {
+            return Err(ProviderError::Transient(format!(
+                "token refresh failed: HTTP {status}: {body}"
+            )));
         }
-        let parsed: TokenResponse =
-            serde_json::from_str(&body).context("parse token refresh response")?;
+        if !status.is_success() {
+            return Err(ProviderError::Permanent(format!(
+                "token refresh rejected: HTTP {status}: {body}; run `skope login chatgpt` to re-authenticate"
+            )));
+        }
+        let parsed: TokenResponse = serde_json::from_str(&body)
+            .map_err(|e| ProviderError::Transient(format!("parse token refresh response: {e}")))?;
         if let Some(at) = parsed.access_token {
             self.access_token = at;
         }
@@ -166,7 +188,8 @@ impl ChatGptAuth {
         }
         self.expires_at =
             access_token_expires_at(&self.access_token).unwrap_or_else(|| self.expires_at.clone());
-        self.save()?;
+        self.save()
+            .map_err(|e| ProviderError::Permanent(format!("persist refreshed auth: {e}")))?;
         Ok(())
     }
 }
