@@ -287,16 +287,6 @@ const renderPlanBody = () => {
     html += "</section>";
   }
 
-  if (p.backlog && p.backlog.length) {
-    html += '<section class="plan-backlog"><h3>Backlog</h3><ul>';
-    for (const b of p.backlog) {
-      html += `<li><span class="plan-backlog-id">${escape(b.id)}</span>: <span class="md md-inline">${renderMarkdown(b.item)}</span>`;
-      if (b.source) html += ` <span class="muted">— ${escape(b.source)}</span>`;
-      html += "</li>";
-    }
-    html += "</ul></section>";
-  }
-
   if (currentPlanWarnings && currentPlanWarnings.length) {
     html += '<section class="plan-warnings"><h3>Warnings</h3><ul>';
     for (const w of currentPlanWarnings) {
@@ -846,9 +836,9 @@ const renderPlanEntry = (entry) => {
       case "plan_finished":
         return "plan finished";
       case "backlog_added":
-        return `backlog ${entry.id}`;
+        return `backlog ${entry.payload_id}`;
       case "backlog_dropped":
-        return `backlog ${entry.id} dropped`;
+        return `backlog ${entry.payload_id} dropped`;
       default:
         return entry.type;
     }
@@ -1681,9 +1671,10 @@ const refreshOverview = () => {
 };
 
 // Normalise the wire form { id, ts, kind: { type, ... } } back to the
-// flat shape the renderers expect: { id, ts, type, ... }. We keep the
-// wire nested so inner payload fields (e.g. BacklogAdded.id="B1")
-// don't collide with the envelope's id (the entry ULID).
+// flat shape the renderers expect: { id, ts, type, ... }. The envelope
+// id/ts win: `id` is the entry ULID used for DOM anchors and overview
+// jumps. A payload id (e.g. BacklogAdded.id = "B1") moves to
+// `payload_id` so renderers can still label the card.
 const flattenEntry = (raw) => {
   if (!raw || typeof raw !== "object") return raw;
   const { id, ts, kind } = raw;
@@ -1691,7 +1682,9 @@ const flattenEntry = (raw) => {
     // Legacy or malformed shape — pass through.
     return raw;
   }
-  return { id, ts, ...kind };
+  const flat = { ...kind, id, ts };
+  if ("id" in kind) flat.payload_id = kind.id;
+  return flat;
 };
 
 const renderEntry = (rawEntry) => {
@@ -1867,6 +1860,10 @@ const renderEntry = (rawEntry) => {
     }
     case "cell_aborted": {
       runningCells.delete(entry.cell_id);
+      // If this was the cell we submitted, re-enable the send button —
+      // only cell_exec used to clear it, so an aborted cell wedged the
+      // composer until reconnect.
+      if (activeCellId === entry.cell_id) setRunning({ cell: null });
       refreshRunIndicators();
       entriesEl.appendChild(renderCellAborted(entry));
       setCount(count + 1);
@@ -2101,9 +2098,13 @@ const handleEvent = (ev) => {
       if (drawerOpen && drawerTab === "plan") renderPlanBody();
       if (drawerOpen) updateDrawerSummary();
       // If an approval modal is open and showing the read view, refresh it
-      // so a just-saved edit appears (approval stays pending).
+      // so a just-saved edit appears (approval stays pending). Prefer the
+      // markdown we already hold (the user's saved edit) — the structured
+      // fallback is lossy (drops Result/Refs/Reason) and must not
+      // overwrite it.
       if (activePlanApproval && planModalEditorEl.hidden) {
-        const md = planToMarkdownFallback();
+        const md =
+          lastPlanMarkdown.get(activePlanApproval) || planToMarkdownFallback();
         lastPlanMarkdown.set(activePlanApproval, md);
         showPlanModalReadView(md);
       }
