@@ -125,14 +125,11 @@ pub(crate) fn rate_limit_from_error_value(
         .and_then(|c| c.as_str())
         .or_else(|| err.get("type").and_then(|t| t.as_str()))
         .map(|s| s.to_string());
-    let resets_at = err
-        .get("resets_at")
-        .and_then(|v| v.as_u64())
-        .or_else(|| {
-            err.get("resets_in_seconds")
-                .and_then(|v| v.as_u64())
-                .map(|n| now_unix + n)
-        });
+    let resets_at = err.get("resets_at").and_then(|v| v.as_u64()).or_else(|| {
+        err.get("resets_in_seconds")
+            .and_then(|v| v.as_u64())
+            .map(|n| now_unix + n)
+    });
     if message.is_empty() && kind.is_none() && resets_at.is_none() {
         return None;
     }
@@ -146,10 +143,7 @@ pub(crate) fn rate_limit_from_error_value(
 
 /// `Retry-After`: integer seconds, or an HTTP-date. A date in the past
 /// maps to a zero wait.
-pub(crate) fn parse_retry_after(
-    headers: &HeaderMap,
-    now_unix: u64,
-) -> Option<std::time::Duration> {
+pub(crate) fn parse_retry_after(headers: &HeaderMap, now_unix: u64) -> Option<std::time::Duration> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
     if let Ok(secs) = raw.trim().parse::<u64>() {
         return Some(std::time::Duration::from_secs(secs));
@@ -181,8 +175,9 @@ pub(crate) fn parse_anthropic_reset(headers: &HeaderMap, now_unix: u64) -> Optio
         })
         .filter_map(|(_, value)| {
             let raw = value.to_str().ok()?;
-            let dt = time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                .ok()?;
+            let dt =
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+                    .ok()?;
             let ts = dt.unix_timestamp();
             (ts > 0).then_some(ts as u64)
         })
@@ -303,10 +298,7 @@ mod tests {
             reqwest::header::RETRY_AFTER,
             "Mon, 08 Jun 2026 00:00:00 GMT".parse().unwrap(),
         );
-        assert_eq!(
-            parse_retry_after(&h, NOW),
-            Some(std::time::Duration::ZERO)
-        );
+        assert_eq!(parse_retry_after(&h, NOW), Some(std::time::Duration::ZERO));
     }
 
     #[test]
