@@ -353,7 +353,14 @@ struct Inner {
     writer: Mutex<JournalWriter>,
     broadcast: broadcast::Sender<Entry>,
     live: broadcast::Sender<LiveEvent>,
-    kernel: KernelHandle,
+    /// The session's Python kernel. Behind an `RwLock` so `Op::KernelReset`
+    /// / session switch can swap in a fresh process without rebuilding the
+    /// whole `SessionHandle`. The lock is only ever held long enough to
+    /// clone the (Arc-backed) handle or `mem::replace` it — never across an
+    /// `.await` — so a `std::sync` lock is correct and cheap. Uses the same
+    /// poison-tolerant `unwrap_or_else(|p| p.into_inner())` pattern as the
+    /// other std locks on `Inner`.
+    kernel: std::sync::RwLock<KernelHandle>,
     /// Wrapped in a mutex so the background startup probe can clear the
     /// provider on a permanent error without rebuilding `SessionHandle`.
     /// Reads happen once per `AgentRun`, so an uncontended `std::Mutex`
@@ -432,7 +439,7 @@ impl SessionHandle {
                 writer: Mutex::new(writer),
                 broadcast: tx,
                 live: live_tx,
-                kernel,
+                kernel: std::sync::RwLock::new(kernel),
                 provider: std::sync::Mutex::new(provider),
                 last_provider_status: std::sync::Mutex::new(None),
                 cell_in_flight: AtomicBool::new(false),
@@ -728,8 +735,34 @@ impl SessionHandle {
         }
     }
 
-    pub fn kernel(&self) -> &KernelHandle {
-        &self.inner.kernel
+    /// Clone of the session's current kernel handle. Returns a clone (not a
+    /// borrow) because the kernel lives behind an `RwLock` to support
+    /// in-place reset/switch; `KernelHandle` is `Arc`-backed so the clone is
+    /// cheap. Callers that span a reset deliberately keep talking to the
+    /// generation they captured (see `cell_run`).
+    pub fn kernel(&self) -> KernelHandle {
+        self.inner
+            .kernel
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Swap in a fresh kernel, returning the old handle so the caller can
+    /// shut it down. Used by `Daemon::kernel_reset` / `session_switch`.
+    pub fn replace_kernel(&self, new: KernelHandle) -> KernelHandle {
+        let mut guard = self.inner.kernel.write().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *guard, new)
+    }
+
+    /// True while a cell or script holds the single Python execution slot.
+    pub fn cell_busy(&self) -> bool {
+        self.inner.cell_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// True while an agent run is in flight.
+    pub fn agent_busy(&self) -> bool {
+        self.inner.agent_in_flight.load(Ordering::SeqCst)
     }
 
     pub fn provider(&self) -> Option<Arc<dyn Provider>> {
@@ -869,9 +902,13 @@ impl SessionHandle {
         })
         .await?;
 
-        let mut sub = self.inner.kernel.subscribe();
-        self.inner
-            .kernel
+        // Capture the kernel generation for the whole cell. A reset/switch
+        // mid-cell swaps `inner.kernel`, but this run keeps talking to the
+        // process it started on — which then emits `Exited` (below) so we
+        // finalize promptly rather than waiting out the timeout.
+        let kernel = self.kernel();
+        let mut sub = kernel.subscribe();
+        kernel
             .send(KernelCommand::Run {
                 cell_id: cell_id.clone(),
                 code: code.clone(),
@@ -916,9 +953,7 @@ impl SessionHandle {
                         // may or may not honor Cancel cleanly; that's
                         // a kernel concern, not ours.
                         warn!(cell_id = %cell_id, "cell_run timed out");
-                        let _ = self
-                            .inner
-                            .kernel
+                        let _ = kernel
                             .send(KernelCommand::Cancel {
                                 cell_id: cell_id.clone(),
                             })
@@ -1066,6 +1101,30 @@ impl SessionHandle {
                 }
                 KernelEnvelope::Error { data, .. } => {
                     error_text = Some(data);
+                }
+                KernelEnvelope::Exited => {
+                    // The kernel process is gone (reset/switch/crash). Same
+                    // finalization as the `Closed` arm: flush live bytes and
+                    // record an abort so the in-flight slot is freed at once
+                    // instead of waiting out the cell timeout.
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::CellStdout {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::CellStderr {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    self.append(EntryKind::CellAborted {
+                        cell_id: cell_id.clone(),
+                        reason: "kernel exited".into(),
+                    })
+                    .await?;
+                    return Ok(None);
                 }
                 KernelEnvelope::Done {
                     status,

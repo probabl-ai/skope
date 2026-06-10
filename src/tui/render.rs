@@ -124,6 +124,105 @@ pub fn short_id(id: &str) -> String {
     }
 }
 
+/// Human-readable session label: the slug tail of a `YYYY-MM-DD-HHMMSS-slug`
+/// id (e.g. `calm-river`). Falls back to `short_id` for ids that don't have
+/// the canonical 4-dash shape. `short_id` mangles session ids into
+/// `2026…iver`, so the status line and pickers use this instead.
+pub fn session_label(id: &str) -> String {
+    let dashes = id.bytes().filter(|b| *b == b'-').count();
+    if dashes >= 4 {
+        // slug = everything after the 4th dash (date has 3, time joins with 1).
+        let mut seen = 0;
+        for (i, b) in id.bytes().enumerate() {
+            if b == b'-' {
+                seen += 1;
+                if seen == 4 {
+                    return id[i + 1..].to_string();
+                }
+            }
+        }
+    }
+    short_id(id)
+}
+
+/// Coarse "time ago" for session lists: `now`, `12m`, `18h`, `3d`. Takes an
+/// RFC3339 timestamp and the current time; returns `"—"` on a parse failure.
+pub fn relative_time(rfc3339: &str, now: time::OffsetDateTime) -> String {
+    let Ok(then) =
+        time::OffsetDateTime::parse(rfc3339, &time::format_description::well_known::Rfc3339)
+    else {
+        return "—".to_string();
+    };
+    let secs = (now - then).whole_seconds().max(0);
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// Build the body lines for the session-picker overlay. One line per
+/// session: `▸`/` ` selection marker, slug (bold cyan when selected), a
+/// `●` active marker, then dim relative-time · entry-count · title. The UI
+/// layer handles the window chrome, scrolling, and width clamping.
+pub fn session_picker_lines(
+    picker: &crate::tui::state::SessionPicker,
+    current_id: &str,
+    now: time::OffsetDateTime,
+) -> Vec<Line> {
+    if picker.loading {
+        return vec![Line::from_styled(Style::Dim, "loading…".to_string())];
+    }
+    if picker.sessions.is_empty() {
+        return vec![Line::from_styled(
+            Style::Dim,
+            "no sessions yet — press n to start one".to_string(),
+        )];
+    }
+    let mut out = Vec::with_capacity(picker.sessions.len());
+    for (i, m) in picker.sessions.iter().enumerate() {
+        let selected = i == picker.selected;
+        let active = m.id == current_id;
+        let mut line = Line::default();
+        line.push(Span::styled(
+            if selected { Style::Cyan } else { Style::Dim },
+            if selected { "▸ " } else { "  " },
+        ));
+        let slug = session_label(&m.id);
+        if selected {
+            line.push(Span::styled_bold(Style::Cyan, slug));
+        } else {
+            line.push(Span::plain(slug));
+        }
+        if active {
+            line.push(Span::styled_bold(Style::Green, " ●"));
+        }
+        let when = m
+            .last_active
+            .as_deref()
+            .map(|t| relative_time(t, now))
+            .unwrap_or_else(|| "—".to_string());
+        line.push(Span::styled(
+            Style::Dim,
+            format!("   {when} · {} entries", m.entries),
+        ));
+        match &m.title {
+            Some(t) if !t.is_empty() => {
+                line.push(Span::styled(Style::Dim, format!("   {t}")));
+            }
+            _ => {
+                line.push(Span::styled(Style::Dim, "   (no prompt yet)".to_string()));
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
 /// Render plan markdown into styled lines for the centered plan window.
 /// Light styling only: `#` headings bold-magenta, `**Field:**` labels
 /// bold, everything else plain. No wrapping (the UI wraps to the inner
@@ -661,6 +760,15 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             };
             tagged(&label, Style::Red, String::new(), Some(message))
         }
+        K::KernelRestarted { .. } => tagged(
+            "kernel restarted",
+            Style::Yellow,
+            String::new(),
+            Some(
+                "In-memory state from the previous session is gone. \
+                 Re-run the cells you need, or reload artifacts from disk.",
+            ),
+        ),
         // Unknown / less-interesting variants: short one-liner with the
         // type name. Matches web's `renderGeneric` collapsing behavior.
         other => vec![Line::from_styled(
@@ -768,7 +876,7 @@ pub fn status_line(snapshot: &crate::tui::state::Snapshot, replaying: bool) -> L
     if !snapshot.session_id.is_empty() {
         line.push_styled(
             Style::Dim,
-            format!("session {} · ", short_id(&snapshot.session_id)),
+            format!("session {} · ", session_label(&snapshot.session_id)),
         );
     }
     if snapshot.pid != 0 {
@@ -944,6 +1052,109 @@ mod tests {
 
     fn entry(kind: EntryKind) -> Entry {
         Entry::new(kind).unwrap()
+    }
+
+    #[test]
+    fn session_label_extracts_slug() {
+        assert_eq!(session_label("2026-06-10-091422-calm-river"), "calm-river");
+        // Multi-word slugs keep all trailing segments.
+        assert_eq!(
+            session_label("2026-06-10-091422-bright-fox-2"),
+            "bright-fox-2"
+        );
+        // Non-canonical falls back to short_id (no panic).
+        assert_eq!(session_label("weird"), "weird");
+    }
+
+    #[test]
+    fn relative_time_buckets() {
+        use time::macros::datetime;
+        let now = datetime!(2026-06-10 12:00:00 UTC);
+        assert_eq!(relative_time("2026-06-10T11:59:30Z", now), "now");
+        assert_eq!(relative_time("2026-06-10T11:48:00Z", now), "12m");
+        assert_eq!(relative_time("2026-06-09T18:00:00Z", now), "18h");
+        assert_eq!(relative_time("2026-06-07T12:00:00Z", now), "3d");
+        assert_eq!(relative_time("not-a-time", now), "—");
+    }
+
+    #[test]
+    fn session_picker_lines_marks_selected_and_active() {
+        use crate::fs::session::SessionMeta;
+        use crate::tui::state::SessionPicker;
+        use time::macros::datetime;
+        let now = datetime!(2026-06-10 12:00:00 UTC);
+        let picker = SessionPicker {
+            sessions: vec![
+                SessionMeta {
+                    id: "2026-06-10-091422-calm-river".into(),
+                    last_active: Some("2026-06-10T11:48:00Z".into()),
+                    entries: 87,
+                    title: Some("fit a baseline".into()),
+                },
+                SessionMeta {
+                    id: "2026-06-09-183001-bright-fox".into(),
+                    last_active: None,
+                    entries: 0,
+                    title: None,
+                },
+            ],
+            selected: 0,
+            loading: false,
+        };
+        let lines = session_picker_lines(&picker, "2026-06-09-183001-bright-fox", now);
+        assert_eq!(lines.len(), 2);
+        let first = lines[0].plain_text();
+        assert!(first.starts_with("▸ calm-river"), "{first}");
+        assert!(first.contains("12m"), "{first}");
+        assert!(first.contains("87 entries"), "{first}");
+        assert!(first.contains("fit a baseline"), "{first}");
+        let second = lines[1].plain_text();
+        // The active (current) session is the second row → green ● marker.
+        assert!(second.contains("bright-fox ●"), "{second}");
+        assert!(second.contains("(no prompt yet)"), "{second}");
+    }
+
+    #[test]
+    fn session_picker_lines_loading_and_empty() {
+        use crate::tui::state::SessionPicker;
+        use time::macros::datetime;
+        let now = datetime!(2026-06-10 12:00:00 UTC);
+        let loading = SessionPicker {
+            sessions: Vec::new(),
+            selected: 0,
+            loading: true,
+        };
+        assert_eq!(
+            session_picker_lines(&loading, "x", now)[0].plain_text(),
+            "loading…"
+        );
+        let empty = SessionPicker {
+            sessions: Vec::new(),
+            selected: 0,
+            loading: false,
+        };
+        assert!(session_picker_lines(&empty, "x", now)[0]
+            .plain_text()
+            .contains("no sessions yet"));
+    }
+
+    #[test]
+    fn kernel_restarted_renders_banner() {
+        let lines = format_entry(
+            &entry(EntryKind::KernelRestarted {
+                reason: crate::fs::journal::KernelRestartReason::UserRequested,
+                old_pid: Some(1),
+                new_pid: 2,
+            }),
+            &HashSet::new(),
+        );
+        let joined: String = lines
+            .iter()
+            .map(|l| l.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("[kernel restarted]"), "{joined}");
+        assert!(joined.contains("In-memory state"), "{joined}");
     }
 
     #[test]

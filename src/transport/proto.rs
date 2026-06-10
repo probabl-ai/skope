@@ -25,6 +25,9 @@ impl Op {
             Op::ApprovePlan { .. } => "approve_plan",
             Op::EditPlan { .. } => "edit_plan",
             Op::SetAutonomy { .. } => "set_autonomy",
+            Op::KernelReset => "kernel_reset",
+            Op::SessionList => "session_list",
+            Op::SessionSwitch { .. } => "session_switch",
         }
     }
 }
@@ -96,6 +99,21 @@ pub enum Op {
     EditPlan { request_id: String, content: String },
     /// Change the session autonomy level (`"L2"` or `"L3"`).
     SetAutonomy { level: String },
+    /// Replace the Python kernel with a fresh process, same session. All
+    /// in-memory state is lost. Refused while an agent run is in flight; a
+    /// running cell is interrupted first. See `design/25`.
+    KernelReset,
+    /// Enumerate sessions on disk (newest first) with picker metadata. The
+    /// daemon replies with `Event::SessionList`.
+    SessionList,
+    /// Switch the daemon's active session in place. `session: null` (or
+    /// omitted) creates a fresh session. On success the daemon broadcasts
+    /// `Event::SessionChanged` to every client. Refused while a cell or
+    /// agent run is in flight. See `design/25`.
+    SessionSwitch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
 }
 
 /// A user's terminal response to a pending plan approval.
@@ -142,6 +160,8 @@ impl Event {
             Event::AgentTurnBudgetReset { .. } => "agent_turn_budget_reset",
             Event::AgentTurnBudgetExhausted { .. } => "agent_turn_budget_exhausted",
             Event::Lagged { .. } => "lagged",
+            Event::SessionList { .. } => "session_list",
+            Event::SessionChanged { .. } => "session_changed",
         }
     }
 }
@@ -336,6 +356,18 @@ pub enum Event {
         stream: String,
         skipped: u64,
     },
+    /// Reply to `Op::SessionList`: every session on disk, newest first,
+    /// plus which one is currently active. See `design/25`.
+    SessionList {
+        current: String,
+        sessions: Vec<crate::fs::session::SessionMeta>,
+    },
+    /// The daemon swapped its active session (via `Op::SessionSwitch`).
+    /// Broadcast to every client — each must clear local transcript state
+    /// and re-bootstrap (`hello` + `subscribe`). See `design/25`.
+    SessionChanged {
+        session_id: String,
+    },
 }
 
 /// Transcribe an in-process [`LiveEvent`](crate::core::session::LiveEvent)
@@ -483,11 +515,49 @@ mod tests {
                 request_id: "r3".into(),
                 content: "# Plan\n".into(),
             },
+            Op::KernelReset,
+            Op::SessionList,
+            Op::SessionSwitch { session: None },
+            Op::SessionSwitch {
+                session: Some("2026-06-10-091422-calm-river".into()),
+            },
         ];
         for op in cases {
             let s = serde_json::to_string(&op).unwrap();
             let parsed: Op = serde_json::from_str(&s).unwrap();
             assert_eq!(parsed, op);
+        }
+    }
+
+    #[test]
+    fn session_switch_none_omits_field_on_wire() {
+        let s = serde_json::to_string(&Op::SessionSwitch { session: None }).unwrap();
+        assert_eq!(s, r#"{"op":"session_switch"}"#, "got {s}");
+        // And a payload without the field parses back to None.
+        let parsed: Op = serde_json::from_str(r#"{"op":"session_switch"}"#).unwrap();
+        assert_eq!(parsed, Op::SessionSwitch { session: None });
+    }
+
+    #[test]
+    fn session_events_roundtrip() {
+        let cases: Vec<Event> = vec![
+            Event::SessionChanged {
+                session_id: "2026-06-10-091422-calm-river".into(),
+            },
+            Event::SessionList {
+                current: "2026-06-10-091422-calm-river".into(),
+                sessions: vec![crate::fs::session::SessionMeta {
+                    id: "2026-06-10-091422-calm-river".into(),
+                    last_active: Some("2026-06-10T09:14:22Z".into()),
+                    entries: 87,
+                    title: Some("fit a baseline".into()),
+                }],
+            },
+        ];
+        for ev in cases {
+            let s = serde_json::to_string(&ev).unwrap();
+            let parsed: Event = serde_json::from_str(&s).unwrap();
+            assert_eq!(parsed, ev);
         }
     }
 

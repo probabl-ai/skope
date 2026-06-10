@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
 
-use crate::core::SessionHandle;
+use crate::core::Daemon;
 use crate::transport::ws;
 
 const INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
@@ -50,7 +50,7 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 /// the spawned task forever (trivial localhost resource leak / DoS).
 const HEAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-pub(crate) async fn handle_connection(state: SessionHandle, mut stream: TcpStream) -> Result<()> {
+pub(crate) async fn handle_connection(daemon: Daemon, mut stream: TcpStream) -> Result<()> {
     let req = tokio::time::timeout(HEAD_READ_TIMEOUT, read_request_head(&mut stream))
         .await
         .context("timed out reading request head")??;
@@ -66,7 +66,7 @@ pub(crate) async fn handle_connection(state: SessionHandle, mut stream: TcpStrea
         .await;
     }
     if req.target == "/ws" {
-        return upgrade_websocket(state, stream, req).await;
+        return upgrade_websocket(daemon, stream, req).await;
     }
     if let Some((_, body, ct)) = STATIC_FILES.iter().find(|(p, _, _)| *p == req.target) {
         return write_static(&mut stream, body, ct).await;
@@ -174,11 +174,7 @@ async fn write_simple(
     Ok(())
 }
 
-async fn upgrade_websocket(
-    state: SessionHandle,
-    mut stream: TcpStream,
-    req: Request,
-) -> Result<()> {
+async fn upgrade_websocket(daemon: Daemon, mut stream: TcpStream, req: Request) -> Result<()> {
     let key = match req.header("Sec-WebSocket-Key") {
         Some(k) => k.to_string(),
         None => {
@@ -205,7 +201,7 @@ async fn upgrade_websocket(
     let socket =
         WebSocketStream::from_raw_socket(stream, Role::Server, Some(WebSocketConfig::default()))
             .await;
-    ws::drive(state, socket).await
+    ws::drive(daemon, socket).await
 }
 
 fn ws_accept_key(key: &str) -> String {

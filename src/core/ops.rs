@@ -10,6 +10,7 @@ use tracing::{debug, error, info_span, warn, Instrument};
 use ulid::Ulid;
 
 use crate::core::session::SessionHandle;
+use crate::core::Daemon;
 use crate::fs::journal::{Entry, PermissionDecisionKind};
 use crate::kernel::proto::KernelCommand;
 use crate::permissions::{Autonomy, Decision};
@@ -28,8 +29,13 @@ pub enum OpOutcome {
     },
 }
 
-pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
+pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
     debug!(op = op.name(), "op received");
+    // Resolve the active session per-op so an op that arrives between a
+    // session swap and this connection's control-event wakeup still lands
+    // on the new session.
+    let state = daemon.current();
+    let state = &state;
     match op {
         Op::Hello { client } => {
             if let Some(c) = &client {
@@ -234,6 +240,45 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             }
             OpOutcome::Send(Vec::new())
         }
+        Op::KernelReset => {
+            // Success is observed via the broadcast `kernel_restarted`
+            // journal entry, not a direct reply — one code path for every
+            // client. Only the refusal/failure comes back to the caller.
+            match daemon.kernel_reset().await {
+                Ok(()) => OpOutcome::Send(Vec::new()),
+                Err(e) => OpOutcome::Send(vec![Event::Error {
+                    message: format!("{e}"),
+                    op: Some("kernel_reset".into()),
+                }]),
+            }
+        }
+        Op::SessionList => {
+            let sessions = match daemon.workspace().list_session_meta() {
+                Ok(s) => s,
+                Err(e) => {
+                    return OpOutcome::Send(vec![Event::Error {
+                        message: format!("list sessions: {e}"),
+                        op: Some("session_list".into()),
+                    }]);
+                }
+            };
+            OpOutcome::Send(vec![Event::SessionList {
+                current: state.session_id().to_string(),
+                sessions,
+            }])
+        }
+        Op::SessionSwitch { session } => {
+            // On success the daemon broadcasts `SessionChanged`; the
+            // initiator learns the new id via that same control event, so
+            // no direct reply here. Refusals/failures come back as errors.
+            match daemon.session_switch(session).await {
+                Ok(_) => OpOutcome::Send(Vec::new()),
+                Err(e) => OpOutcome::Send(vec![Event::Error {
+                    message: format!("{e}"),
+                    op: Some("session_switch".into()),
+                }]),
+            }
+        }
     }
 }
 
@@ -290,18 +335,18 @@ mod tests {
     use super::*;
     use crate::fs::daemon::bootstrap;
     use crate::fs::journal::EntryKind;
-    use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::fs::session::{resolve_session, SessionId, WorkspacePaths};
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Gate, PermissionStore};
     use std::env;
     use std::sync::Arc;
     use ulid::Ulid;
 
-    /// Build a SessionHandle with a real kernel. Returns `None` if python
-    /// is missing on the host (the test should skip).
-    async fn tmp_state() -> Option<SessionHandle> {
+    /// Build a `Daemon` (wrapping a real-kernel session) for dispatch tests.
+    /// Returns `None` if python is missing on the host (the test skips).
+    async fn tmp_daemon() -> Option<Daemon> {
         let python = find_python().ok()?;
-        let kernel = KernelHandle::start(python).await.ok()?;
+        let kernel = KernelHandle::start(python.clone()).await.ok()?;
         let mut p = env::temp_dir();
         p.push(format!("skope-ops-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
@@ -312,16 +357,18 @@ mod tests {
         let store = Arc::new(PermissionStore::load(&ws).unwrap());
         let gate = Gate::new(store, Autonomy::default());
         let cfg = Arc::new(crate::config::SkopeConfig::default());
-        Some(SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap())
+        let state =
+            SessionHandle::new(ws.clone(), session, kernel, None, gate, cfg.clone()).unwrap();
+        Some(Daemon::new(ws, python, cfg, state))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn hello_returns_welcome() {
-        let Some(s) = tmp_state().await else {
+        let Some(d) = tmp_daemon().await else {
             return;
         };
         let out = dispatch(
-            &s,
+            &d,
             Op::Hello {
                 client: Some("test".into()),
             },
@@ -330,35 +377,35 @@ mod tests {
         match out {
             OpOutcome::Send(events) => match &events[..] {
                 [Event::Welcome { session_id, .. }] => {
-                    assert_eq!(session_id, &s.session_id().to_string());
+                    assert_eq!(session_id, &d.current().session_id().to_string());
                 }
                 _ => panic!("unexpected events: {events:?}"),
             },
             _ => panic!("expected Send"),
         }
-        s.kernel().shutdown().await.ok();
+        d.current().kernel().shutdown().await.ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ping_returns_pong() {
-        let Some(s) = tmp_state().await else {
+        let Some(d) = tmp_daemon().await else {
             return;
         };
-        let out = dispatch(&s, Op::Ping).await;
+        let out = dispatch(&d, Op::Ping).await;
         match out {
             OpOutcome::Send(events) => assert!(matches!(events[..], [Event::Pong])),
             _ => panic!("expected Send"),
         }
-        s.kernel().shutdown().await.ok();
+        d.current().kernel().shutdown().await.ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn append_writes_entry_and_emits_no_events() {
-        let Some(s) = tmp_state().await else {
+        let Some(d) = tmp_daemon().await else {
             return;
         };
         let out = dispatch(
-            &s,
+            &d,
             Op::Append {
                 entry: Box::new(EntryKind::UserIntent { text: "hi".into() }),
             },
@@ -368,22 +415,23 @@ mod tests {
             OpOutcome::Send(events) => assert!(events.is_empty(), "got {events:?}"),
             _ => panic!("expected Send"),
         }
-        assert_eq!(s.read_all().len(), 1);
-        s.kernel().shutdown().await.ok();
+        assert_eq!(d.current().read_all().len(), 1);
+        d.current().kernel().shutdown().await.ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscribe_replays_existing_entries() {
-        let Some(s) = tmp_state().await else {
+        let Some(d) = tmp_daemon().await else {
             return;
         };
+        let s = d.current();
         s.append(EntryKind::UserIntent { text: "a".into() })
             .await
             .unwrap();
         s.append(EntryKind::AgentText { text: "b".into() })
             .await
             .unwrap();
-        let out = dispatch(&s, Op::Subscribe { from: None }).await;
+        let out = dispatch(&d, Op::Subscribe { from: None }).await;
         match out {
             OpOutcome::Subscribe { replay, ack, .. } => {
                 assert_eq!(replay.len(), 2);
@@ -399,11 +447,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn subscribe_from_unknown_id_errors() {
-        let Some(s) = tmp_state().await else {
+        let Some(d) = tmp_daemon().await else {
             return;
         };
         let out = dispatch(
-            &s,
+            &d,
             Op::Subscribe {
                 from: Some("01NOPE".into()),
             },
@@ -416,6 +464,94 @@ mod tests {
             },
             _ => panic!("expected Send"),
         }
-        s.kernel().shutdown().await.ok();
+        d.current().kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_list_returns_current_and_sessions() {
+        let Some(d) = tmp_daemon().await else {
+            return;
+        };
+        let out = dispatch(&d, Op::SessionList).await;
+        match out {
+            OpOutcome::Send(events) => match &events[..] {
+                [Event::SessionList { current, sessions }] => {
+                    assert_eq!(current, &d.current().session_id().to_string());
+                    assert!(
+                        sessions.iter().any(|m| &m.id == current),
+                        "current session should appear in the list"
+                    );
+                }
+                _ => panic!("unexpected events: {events:?}"),
+            },
+            _ => panic!("expected Send"),
+        }
+        d.current().kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_switch_to_unknown_id_errors() {
+        let Some(d) = tmp_daemon().await else {
+            return;
+        };
+        let out = dispatch(
+            &d,
+            Op::SessionSwitch {
+                session: Some("2026-01-01-000000-nope-nope".into()),
+            },
+        )
+        .await;
+        match out {
+            OpOutcome::Send(events) => match &events[..] {
+                [Event::Error { op, message }] => {
+                    assert_eq!(op.as_deref(), Some("session_switch"));
+                    assert!(message.contains("unknown session"), "got {message}");
+                }
+                _ => panic!("unexpected events: {events:?}"),
+            },
+            _ => panic!("expected Send"),
+        }
+        d.current().kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_switch_creates_new_and_swaps() {
+        let Some(d) = tmp_daemon().await else {
+            return;
+        };
+        let original = d.current().session_id().clone();
+        let mut control = d.subscribe_control();
+        let out = dispatch(&d, Op::SessionSwitch { session: None }).await;
+        assert!(matches!(out, OpOutcome::Send(ref v) if v.is_empty()));
+        // The daemon now points at a different session...
+        assert_ne!(d.current().session_id(), &original);
+        // ...and a SessionChanged control event was broadcast.
+        match control.try_recv() {
+            Ok(crate::core::ControlEvent::SessionChanged { session_id }) => {
+                assert_eq!(session_id, d.current().session_id().to_string());
+            }
+            other => panic!("expected SessionChanged, got {other:?}"),
+        }
+        // Switching back to the original resumes it: a kernel_restarted
+        // banner with reason session_resumed lands in its journal.
+        let _ = resolve_session(d.workspace(), Some(original.as_str())).unwrap();
+        dispatch(
+            &d,
+            Op::SessionSwitch {
+                session: Some(original.as_str().to_string()),
+            },
+        )
+        .await;
+        assert_eq!(d.current().session_id(), &original);
+        let resumed = d
+            .current()
+            .read_all()
+            .into_iter()
+            .any(|e| matches!(e.kind, EntryKind::KernelRestarted { .. }));
+        assert!(
+            resumed,
+            "resumed session should record a kernel_restarted entry"
+        );
+        d.current().kernel().shutdown().await.ok();
     }
 }

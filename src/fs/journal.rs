@@ -81,8 +81,20 @@ impl EntryKind {
             EntryKind::TurnBudgetReset { .. } => "turn_budget_reset",
             EntryKind::TurnBudgetExhausted { .. } => "turn_budget_exhausted",
             EntryKind::BacklogRead { .. } => "backlog_read",
+            EntryKind::KernelRestarted { .. } => "kernel_restarted",
         }
     }
+}
+
+/// Why the session's kernel was replaced. See `design/25`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelRestartReason {
+    /// `Op::KernelReset` — the user asked for a fresh interpreter.
+    UserRequested,
+    /// A session switch resumed this session: its journal shows old cells
+    /// whose in-memory values no longer exist.
+    SessionResumed,
 }
 
 /// Sub-kind of `GitCommit` entries, distinguishing the trigger that
@@ -428,6 +440,18 @@ pub enum EntryKind {
         total_iterations: u32,
         /// Number of soft resets that happened before the final stop.
         resets_used: u32,
+    },
+    /// The session's Python kernel was replaced by a fresh process. All
+    /// in-memory state is gone (design/14, design/25). A journal entry —
+    /// not a live event — so it replays on subscribe and the restart
+    /// banner sits durably between the stale cells and what runs next.
+    KernelRestarted {
+        reason: KernelRestartReason,
+        /// Absent when the previous kernel belonged to an earlier daemon
+        /// run (session resume).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_pid: Option<u32>,
+        new_pid: u32,
     },
 }
 
@@ -904,6 +928,19 @@ mod tests {
                 dropped: 1,
             })
             .unwrap(),
+            Entry::new(EntryKind::KernelRestarted {
+                reason: KernelRestartReason::UserRequested,
+                old_pid: Some(4242),
+                new_pid: 4321,
+            })
+            .unwrap(),
+            // Session resume: old_pid unknown, must stay off the wire.
+            Entry::new(EntryKind::KernelRestarted {
+                reason: KernelRestartReason::SessionResumed,
+                old_pid: None,
+                new_pid: 4321,
+            })
+            .unwrap(),
         ];
 
         for e in &entries {
@@ -940,6 +977,21 @@ mod tests {
         );
         assert!(json.contains("\"kind\":"), "json: {json}");
         assert!(json.contains("\"id\":\"B1\""), "json: {json}");
+    }
+
+    #[test]
+    fn kernel_restarted_wire_shape() {
+        let e = Entry::new(EntryKind::KernelRestarted {
+            reason: KernelRestartReason::SessionResumed,
+            old_pid: None,
+            new_pid: 7,
+        })
+        .unwrap();
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("\"type\":\"kernel_restarted\""), "{json}");
+        assert!(json.contains("\"reason\":\"session_resumed\""), "{json}");
+        // Absent old_pid stays off the wire.
+        assert!(!json.contains("old_pid"), "{json}");
     }
 
     #[test]

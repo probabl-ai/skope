@@ -679,6 +679,33 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 resets_used
             );
         }
+        EntryKind::KernelRestarted {
+            reason,
+            old_pid,
+            new_pid,
+        } => {
+            let reason_str = match reason {
+                crate::fs::journal::KernelRestartReason::UserRequested => "user_requested",
+                crate::fs::journal::KernelRestartReason::SessionResumed => "session_resumed",
+            };
+            let mut tag = format!(
+                "<kernel_restarted id=\"{}\" reason=\"{}\"",
+                escape_attr(&entry.id),
+                reason_str
+            );
+            if let Some(p) = old_pid {
+                let _ = write!(tag, " old_pid=\"{p}\"");
+            }
+            let _ = write!(tag, " new_pid=\"{new_pid}\"");
+            tag.push_str(">\n");
+            out.push_str(&tag);
+            out.push_str(
+                "All in-memory Python state was lost. Variables, imports and functions \
+                 from earlier cells no longer exist; re-run the cells you need or \
+                 reload artifacts from disk.\n",
+            );
+            out.push_str("</kernel_restarted>\n");
+        }
     }
 }
 
@@ -1446,6 +1473,21 @@ mod tests {
         for (kind, name) in cases {
             assert_eq!(kind.type_name(), name);
         }
+    }
+
+    #[test]
+    fn renders_kernel_restarted_with_state_loss_notice() {
+        let e = entry(EntryKind::KernelRestarted {
+            reason: crate::fs::journal::KernelRestartReason::SessionResumed,
+            old_pid: None,
+            new_pid: 4321,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<kernel_restarted"), "{xml}");
+        assert!(xml.contains("reason=\"session_resumed\""), "{xml}");
+        assert!(xml.contains("new_pid=\"4321\""), "{xml}");
+        assert!(!xml.contains("old_pid="), "{xml}");
+        assert!(xml.contains("in-memory Python state was lost"), "{xml}");
     }
 
     #[test]

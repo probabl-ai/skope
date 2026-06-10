@@ -5,6 +5,7 @@
 //! resolves. Each accepted connection is handed off to `transport::ws` (UDS
 //! WebSocket) or `transport::tcp` (HTTP routing + WS upgrade).
 
+pub mod daemon;
 pub mod ops;
 pub mod session;
 
@@ -23,6 +24,7 @@ use crate::kernel::{KernelHandle, PythonPath};
 use crate::permissions::{Autonomy, Gate, PermissionStore};
 use crate::transport::{tcp, ws};
 
+pub use daemon::{ControlEvent, Daemon};
 pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 
 /// Single source of truth for the "agent disabled, here's how to fix it"
@@ -115,6 +117,9 @@ where
     }
 
     info!(python = %python.as_path().display(), "starting python kernel");
+    // Keep a copy of the interpreter path: the Daemon needs it to respawn
+    // kernels on reset / session switch.
+    let python_for_daemon = python.clone();
     let kernel = KernelHandle::start_in(python, Some(workspace.root()))
         .await
         .context("start kernel")?;
@@ -173,6 +178,16 @@ where
         ));
     }
 
+    // Wrap the session so it can be swapped in place (kernel reset /
+    // session switch) without dropping connections. Accept loops and the
+    // WS driver work against the `Daemon`, not a fixed `SessionHandle`.
+    let daemon = Daemon::new(
+        workspace.clone(),
+        python_for_daemon,
+        cfg.clone(),
+        state.clone(),
+    );
+
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
         .await
@@ -191,13 +206,13 @@ where
             }
             accepted = uds.accept() => match accepted {
                 Ok((stream, _addr)) => {
-                    let id = state.next_client_id();
-                    let s = state.clone();
+                    let id = daemon.next_client_id();
+                    let d = daemon.clone();
                     let span = info_span!("client", id = id, transport = "uds");
                     tokio::spawn(async move {
                         match tokio_tungstenite::accept_async(stream).await {
                             Ok(socket) => {
-                                if let Err(e) = ws::drive(s, socket).await {
+                                if let Err(e) = ws::drive(d, socket).await {
                                     warn!(error = %e, "client task ended with error");
                                 }
                             }
@@ -209,11 +224,11 @@ where
             },
             accepted = tcp_listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    let id = state.next_client_id();
-                    let s = state.clone();
+                    let id = daemon.next_client_id();
+                    let d = daemon.clone();
                     let span = info_span!("client", id = id, transport = "tcp", peer = %peer);
                     tokio::spawn(async move {
-                        if let Err(e) = tcp::handle_connection(s, stream).await {
+                        if let Err(e) = tcp::handle_connection(d, stream).await {
                             warn!(error = %e, "tcp task ended with error");
                         }
                     }.instrument(span));
@@ -226,7 +241,9 @@ where
     drop(uds);
     drop(tcp_listener);
     let _ = std::fs::remove_file(&sock);
-    if let Err(e) = kernel.shutdown().await {
+    // Shut down the *current* kernel — the boot-time `kernel` may have been
+    // replaced by a reset or session switch during the daemon's lifetime.
+    if let Err(e) = daemon.current().kernel().shutdown().await {
         warn!(error = %e, "kernel shutdown failed");
     }
     Ok(())

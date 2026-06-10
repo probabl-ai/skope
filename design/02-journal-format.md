@@ -53,6 +53,7 @@ Every entry has the shape `{"id", "ts", "kind": {"type", ...payload}}`. The oute
 | `doom_loop` | Doom-loop detector fired (informational entry) |
 | `tool_call` | Generic tool invocation (read, glob, grep, etc.) |
 | `error` | Loop-level error (LLM failure, kernel crash, etc.) |
+| `kernel_restarted` | Fresh kernel replaced the old one (user reset or session resume); in-memory state is gone — see design/25 |
 
 `cell_exec` and `file_authored` are the two structural events. Everything else is narrative.
 

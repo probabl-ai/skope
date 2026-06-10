@@ -70,6 +70,31 @@ impl LockFile {
         }
     }
 
+    /// Rewrite the lock's `session_id` after an in-daemon session switch,
+    /// preserving pid/sock/started_at. If the lock vanished or is
+    /// unparseable (external interference), rebuild it from the daemon's
+    /// own pid and the canonical socket path. See `design/25`.
+    pub fn update_session(paths: &WorkspacePaths, session_id: &str) -> Result<()> {
+        let lock = match Self::read(paths) {
+            Ok(Some(mut existing)) => {
+                existing.session_id = session_id.to_string();
+                existing
+            }
+            Ok(None) | Err(_) => {
+                let started_at = time::OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .context("format started_at")?;
+                LockFile {
+                    pid: std::process::id(),
+                    sock: Self::sock_path(paths),
+                    session_id: session_id.to_string(),
+                    started_at,
+                }
+            }
+        };
+        lock.write(paths)
+    }
+
     /// Remove the lock file if present. Used on graceful shutdown.
     pub fn remove(paths: &WorkspacePaths) -> Result<()> {
         let path = Self::path(paths);
@@ -201,6 +226,31 @@ mod tests {
         assert_eq!(sock, ws.daemon_dir().join("sock"));
         let lock = LockFile::read(&ws).unwrap().unwrap();
         assert_eq!(lock.pid, std::process::id());
+    }
+
+    #[test]
+    fn update_session_rewrites_id_and_preserves_identity() {
+        let ws = tmp_workspace();
+        bootstrap(&ws).unwrap();
+        let sock = acquire(&ws, "2026-05-24-143012-bright-fox").unwrap();
+
+        LockFile::update_session(&ws, "2026-06-10-091422-calm-river").unwrap();
+        let lock = LockFile::read(&ws).unwrap().unwrap();
+        assert_eq!(lock.session_id, "2026-06-10-091422-calm-river");
+        assert_eq!(lock.pid, std::process::id());
+        assert_eq!(lock.sock, sock);
+    }
+
+    #[test]
+    fn update_session_rebuilds_missing_lock() {
+        let ws = tmp_workspace();
+        bootstrap(&ws).unwrap();
+        // No lock on disk at all — e.g. removed externally.
+        LockFile::update_session(&ws, "2026-06-10-091422-calm-river").unwrap();
+        let lock = LockFile::read(&ws).unwrap().unwrap();
+        assert_eq!(lock.session_id, "2026-06-10-091422-calm-river");
+        assert_eq!(lock.pid, std::process::id());
+        assert_eq!(lock.sock, LockFile::sock_path(&ws));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use skope::agent::{AnthropicProvider, ChatGptProvider, OpenAiProvider, Provider}
 use skope::config::{self, ProviderKind, SkopeConfig};
 use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
-use skope::fs::session::{SessionId, WorkspacePaths};
+use skope::fs::session::WorkspacePaths;
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
 use skope::tui::{self, SpawnOptions, TuiArgs};
@@ -269,14 +269,8 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     info!(workspace = %paths.root().display(), "bootstrapping workspace");
     bootstrap(&paths)?;
 
-    let session = match args.session {
-        Some(raw) => SessionId::parse(&raw)
-            .context("invalid --session id (expected YYYY-MM-DD-HHMMSS-<slug>)")?,
-        None => SessionId::new_now()?,
-    };
-    // Ensure the per-session directory exists.
-    std::fs::create_dir_all(paths.session_dir(&session))
-        .with_context(|| format!("create session dir for {session}"))?;
+    let session = skope::fs::session::resolve_session(&paths, args.session.as_deref())
+        .context("resolve daemon session")?;
     info!(session = %session, "session ready");
 
     let sock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;

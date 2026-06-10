@@ -375,6 +375,13 @@ async fn protocol_driver(
             }
         }
     }
+    // The kernel is gone. Publish a synthetic `Exited` so a `cell_run`
+    // blocked on the envelope channel finalizes immediately instead of
+    // waiting out the cell timeout. The in-flight run holds a clone of
+    // the handle (hence the sender), so `RecvError::Closed` never fires
+    // on its own. Best-effort: no subscribers during a clean shutdown is
+    // fine.
+    let _ = out.send(KernelEnvelope::Exited);
 }
 
 /// Block until the close-barrier for `cell_id` has been observed on
@@ -589,6 +596,28 @@ mod tests {
             !tracker.lock().await.closed.contains_key("cell-y"),
             "bookkeeping entry must be removed"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_publishes_exited_envelope() {
+        // A subscriber holding a receiver must observe `Exited` when the
+        // kernel goes away — this is what lets an in-flight cell_run
+        // finalize instead of waiting out the cell timeout.
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        let kernel = KernelHandle::start(python).await.expect("kernel start");
+        let mut sub = kernel.subscribe();
+        kernel.shutdown().await.unwrap();
+        let mut saw_exited = false;
+        // Drain whatever is buffered; the final envelope must be `Exited`.
+        while let Ok(ev) = sub.try_recv() {
+            if matches!(ev, KernelEnvelope::Exited) {
+                saw_exited = true;
+            }
+        }
+        assert!(saw_exited, "expected an Exited envelope after shutdown");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -219,7 +219,51 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                 };
                 match serde_json::from_str::<Event>(&text) {
                     Ok(event) => {
+                        // Resolve a pending `/session <query>` against a fresh
+                        // list (needs to *send* a switch, so it can't live in
+                        // the pure reducer).
+                        if let Event::SessionList { sessions, .. } = &event {
+                            if let Some(q) = app.pending_session_query.take() {
+                                use state::SessionQueryResult as R;
+                                match state::resolve_session_query(sessions, &q) {
+                                    R::One(id) if id == app.snapshot.session_id => {
+                                        app.snapshot.footer_note =
+                                            Some(format!("already on {}", crate::tui::render::session_label(&id)));
+                                    }
+                                    R::One(id) => {
+                                        let _ = send(
+                                            &mut conn,
+                                            &Op::SessionSwitch { session: Some(id) },
+                                        )
+                                        .await;
+                                    }
+                                    R::None => {
+                                        app.snapshot.footer_note = Some(format!(
+                                            "no session matches `{q}` — try /sessions"
+                                        ));
+                                    }
+                                    R::Many(n) => {
+                                        app.snapshot.footer_note = Some(format!(
+                                            "`{q}` matches {n} sessions — try /sessions"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        let was_switch = matches!(event, Event::SessionChanged { .. });
                         state::apply_event(&mut app, &event);
+                        // A session swap is a soft reconnect: re-bootstrap the
+                        // new session's view (fresh welcome + full replay).
+                        if was_switch {
+                            let _ = send(
+                                &mut conn,
+                                &Op::Hello {
+                                    client: Some("tui".into()),
+                                },
+                            )
+                            .await;
+                            let _ = send(&mut conn, &Op::Subscribe { from: None }).await;
+                        }
                     }
                     Err(e) => {
                         app.snapshot.footer_note = Some(format!("bad event: {e}"));
@@ -371,6 +415,42 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                             }
                             Action::PrintHelp => {
                                 app.snapshot.footer_note = Some(input::help_text().into());
+                            }
+                            Action::OpenSessionPicker => {
+                                app.session_picker = Some(state::SessionPicker {
+                                    sessions: Vec::new(),
+                                    selected: 0,
+                                    loading: true,
+                                });
+                                let _ = send(&mut conn, &Op::SessionList).await;
+                            }
+                            Action::ResolveSessionQuery(query) => {
+                                // Defer until the list arrives (resolved in the
+                                // WS branch above).
+                                app.pending_session_query = Some(query);
+                                let _ = send(&mut conn, &Op::SessionList).await;
+                            }
+                            Action::SwitchSession(session) => {
+                                app.snapshot.footer_note = Some(match &session {
+                                    Some(_) => "switching…".into(),
+                                    None => "creating new session…".into(),
+                                });
+                                let _ = send(&mut conn, &Op::SessionSwitch { session }).await;
+                            }
+                            Action::KernelReset => {
+                                app.snapshot.footer_note = Some("resetting kernel…".into());
+                                let _ = send(&mut conn, &Op::KernelReset).await;
+                            }
+                            Action::ClearTranscript => {
+                                // Local view only; the journal is untouched and
+                                // the dedupe set is kept so a broadcast
+                                // redelivery doesn't resurrect rows.
+                                app.entries.clear();
+                                app.scroll_offset = 0;
+                                app.snapshot.footer_note = Some("transcript cleared".into());
+                            }
+                            Action::ForceRedraw => {
+                                app.force_clear = true;
                             }
                         }
                         term.paint(&mut app).ok();

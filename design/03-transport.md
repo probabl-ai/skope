@@ -52,6 +52,11 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 {"op": "autonomy", "level": "L2"}                    // change autonomy
 {"op": "subscribe", "from": null}                    // replay full journal on connect
 {"op": "subscribe", "from": "01J..."}                // replay from a known entry id
+// Sessions + kernel reset (see design/25).
+{"op": "kernel_reset"}                               // fresh interpreter, same session
+{"op": "session_list"}                               // enumerate sessions on disk
+{"op": "session_switch", "session": null}            // create + switch to a fresh session
+{"op": "session_switch", "session": "2026-06-10-091422-calm-river"}
 ```
 
 ### Server → client
@@ -65,6 +70,10 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 {"event": "kernel_state",       "state": "idle" | "running" | "stalled"}
 {"event": "loop_state",         "state": "idle" | "thinking" | "tool" | "waiting_approval"}
 {"event": "error",              "where": "loop"|"kernel"|"daemon", "message": "..."}
+// Sessions (see design/25). session_changed is broadcast to every client;
+// recipients clear local state and re-send hello + subscribe.
+{"event": "session_list",       "current": "2026-…", "sessions": [{"id": "…", "last_active": "…", "entries": 87, "title": "…"}]}
+{"event": "session_changed",    "session_id": "2026-…-calm-river"}
 ```
 
 That's the whole protocol. Everything that happens in the agent appears as a `journal_entry` event with the matching JSONL entry as payload.

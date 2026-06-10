@@ -1,0 +1,130 @@
+# Sessions and kernel reset
+
+Session selection and Python state reset, exposed to every client over the
+existing WebSocket protocol. Before this, the session was fixed at daemon
+startup (`--session`) and the only way to get a fresh interpreter was to
+restart the daemon.
+
+## Model
+
+**One daemon, one active session, switched in place.** The daemon keeps a
+single active session per workspace (unchanged), but can swap it at runtime:
+tear down the current `SessionHandle`, build a new one (fresh journal writer,
+broadcast channels, plan/backlog stores, fresh kernel), and tell every
+connected client to re-bootstrap. Clients are never disconnected — the web UI
+is served by this same daemon, so a daemon restart would kill the page that
+asked for the switch.
+
+A switch moves **all** connected clients together. Per-client sessions
+(daemon hosting several live kernels) is explicitly out of scope for v0.
+
+## Wire protocol additions
+
+Client → server:
+
+```jsonc
+{"op": "kernel_reset"}                       // fresh interpreter, same session
+{"op": "session_list"}                       // enumerate sessions on disk
+{"op": "session_switch", "session": null}    // create + switch to a fresh session
+{"op": "session_switch", "session": "2026-06-10-091422-calm-river"}
+```
+
+Server → client:
+
+```jsonc
+{"event": "session_list", "current": "2026-…", "sessions": [
+  {"id": "2026-…-calm-river", "last_active": "2026-06-10T09:14:22Z",
+   "entries": 87, "title": "fit a baseline on june.csv"}
+]}
+{"event": "session_changed", "session_id": "2026-…-calm-river"}
+```
+
+`session_list` metadata is computed cheaply: one `stat` of `journal.jsonl`
+for `last_active` (mtime), a line count for `entries`, and a bounded
+head-scan (first 16 KiB) for `title` — the first `user_intent` text,
+truncated. No full journal parses.
+
+`session_changed` is broadcast to **every** connection, including the
+initiator (one code path for all clients). On receiving it a client must:
+
+1. Clear all transcript-derived state (entries, dedupe set, streaming
+   buffers, running flags, pending permission cards, plan/backlog caches).
+2. Re-send `hello` — the fresh `welcome` carries the new session's id, plan
+   and backlog.
+3. Re-send `subscribe {from: null}` — full replay of the new journal.
+
+This is exactly the connect-time bootstrap, so clients treat
+`session_changed` as a soft reconnect.
+
+## Journal addition
+
+```jsonc
+{"type": "kernel_restarted", "reason": "user_requested" | "session_resumed",
+ "old_pid": 4242, "new_pid": 4321}
+```
+
+A journal entry, **not** a live event: it replays on subscribe, so the
+restart banner is durable and correctly positioned between the stale cells
+and whatever runs next. Clients render it as the design/14 banner:
+
+> Kernel restarted. In-memory state from the previous session is gone.
+> Re-run cells you need, or load artifacts from disk.
+
+`reason: session_resumed` is appended when a switch resumes an existing
+session — its journal shows old cells whose in-memory values no longer
+exist, so the same banner applies (`old_pid` is omitted; the previous kernel
+belonged to a different daemon run).
+
+## Busy policies
+
+- **`kernel_reset`** — refused while an **agent run** is in flight (yanking
+  the namespace mid-loop produces a cascade of confusing tool failures;
+  "cancel the agent first" is the simplest safe contract). A running **cell**
+  does not block reset: the kernel is interrupted (SIGINT, same as
+  `cell_cancel`), the cell finalizes, then the kernel is swapped. Reset
+  doubles as "unstick my kernel".
+- **`session_switch`** — refused while an agent run **or** a cell is in
+  flight. Refusals come back as `{"event":"error","op":"session_switch"}`.
+
+## Daemon mechanics
+
+`core::daemon::Daemon` wraps the swappable `SessionHandle`:
+
+- `current: RwLock<SessionHandle>` — ops resolve the handle per-op, so an op
+  racing a swap always lands on the new session.
+- a daemon-scoped control broadcast carrying `SessionChanged` — per-session
+  broadcast channels stay as they are (replay correctness pairs a receiver
+  with one journal); each WS connection listens on the control channel,
+  re-fetches `current()`, drops its journal receiver, and forwards
+  `session_changed` to its client.
+- a `lifecycle` mutex serializing reset/switch against each other.
+
+Both reset and switch **spawn the new kernel first**: if the spawn fails the
+old session/kernel is untouched and the op is cleanly retryable.
+
+Switch details: autonomy level carries over; session-scoped permission
+allows are reset (fresh `PermissionStore`, persisted "always" rules
+survive); pending permission prompts are structurally excluded by the
+agent-busy refusal and defensively cancelled (auto-deny into the old
+journal); the lock file's `session_id` is rewritten (best-effort — pid and
+sock are what discovery actually uses).
+
+## Kernel death signal
+
+`KernelEnvelope::Exited` — a synthetic, host-side envelope emitted by the
+protocol driver when the kernel's protocol pipe hits EOF or errors. Never
+sent by the Python side.
+
+This exists because an in-flight `cell_run` holds a clone of the kernel
+handle, which keeps the envelope broadcast sender alive — so a kernel death
+mid-cell never surfaced as `RecvError::Closed` and the cell pinned the
+execution slot until `cell_timeout_s`. `Exited` finalizes such cells
+deterministically (`cell_aborted`, reason "kernel exited"), covering
+reset-kill, switch-kill, and spontaneous kernel crashes with one mechanism.
+
+## Known cosmetic effects
+
+- `status.clients` counts journal-broadcast receivers on the *current*
+  session, so it dips right after a switch until clients resubscribe.
+- A brief double-kernel overlap (<1 s) exists during spawn-first; one idle
+  python interpreter for the duration of the swap.

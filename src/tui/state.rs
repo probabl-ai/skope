@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use crate::fs::journal::{Entry, EntryKind, PermissionDecisionKind};
+use crate::fs::session::SessionMeta;
 use crate::transport::proto::Event;
 
 /// Top-level UI mode.
@@ -63,6 +64,57 @@ pub struct PlanOverlay {
     pub scroll: usize,
 }
 
+/// A centered session-picker window (opened via `/sessions`). Mirrors the
+/// `PlanOverlay` overlay pattern: an `Option` on `App`, a key-capture
+/// branch in `input::dispatch`, and a pure renderer in `render`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionPicker {
+    /// Sessions newest-first, as delivered by `Event::SessionList`.
+    pub sessions: Vec<SessionMeta>,
+    /// Highlighted row.
+    pub selected: usize,
+    /// True until the `Event::SessionList` reply arrives.
+    pub loading: bool,
+}
+
+/// An armed destructive confirmation awaiting the next keypress (footer
+/// `y/N` prompt), mirroring the double-Ctrl-C-to-quit pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingConfirm {
+    /// `/reset` — `y` fires `Op::KernelReset`, anything else cancels.
+    KernelReset,
+}
+
+/// Outcome of resolving a `/session <query>` against the session list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionQueryResult {
+    /// Exactly one match — switch to this id.
+    One(String),
+    /// No session matched the query.
+    None,
+    /// More than one session matched (ambiguous).
+    Many(usize),
+}
+
+/// Resolve a `/session <query>` against the known sessions by
+/// case-insensitive substring (subsumes prefix and slug matching). An
+/// exact id match wins outright even if it is also a substring of others.
+pub fn resolve_session_query(sessions: &[SessionMeta], query: &str) -> SessionQueryResult {
+    let q = query.to_lowercase();
+    if let Some(exact) = sessions.iter().find(|m| m.id.to_lowercase() == q) {
+        return SessionQueryResult::One(exact.id.clone());
+    }
+    let matches: Vec<&SessionMeta> = sessions
+        .iter()
+        .filter(|m| m.id.to_lowercase().contains(&q))
+        .collect();
+    match matches.as_slice() {
+        [] => SessionQueryResult::None,
+        [one] => SessionQueryResult::One(one.id.clone()),
+        many => SessionQueryResult::Many(many.len()),
+    }
+}
+
 /// Snapshot of session state we mirror locally for the status line and
 /// `/plan`, `/backlog`, `/status` slash commands.
 #[derive(Debug, Clone, Default)]
@@ -112,6 +164,14 @@ pub struct App {
     pub pending_permission: Option<PendingPermission>,
     /// Centered plan window (approval or viewer), drawn over everything.
     pub plan_overlay: Option<PlanOverlay>,
+    /// Centered session picker (opened via `/sessions`), drawn over
+    /// everything (plan overlay wins if both are somehow open).
+    pub session_picker: Option<SessionPicker>,
+    /// Set by `/session <query>`: resolved when the next `SessionList`
+    /// reply arrives, then switched to (or a footer note on miss/ambiguity).
+    pub pending_session_query: Option<String>,
+    /// Armed destructive confirm (footer `y/N`), e.g. `/reset`.
+    pub confirm: Option<PendingConfirm>,
     /// Set when the user pressed Edit: the event loop opens `$EDITOR`
     /// outside the input-stream poll (so stdin can be handed to the
     /// editor). `(request_id, seed_markdown)`.
@@ -124,6 +184,9 @@ pub struct App {
     pub last_ctrl_c_at: Option<std::time::Instant>,
     /// True once the user has asked to quit; the event loop reads it.
     pub should_quit: bool,
+    /// Set by Ctrl-L: the next `paint` does a full `Clear(All)` to recover
+    /// from terminal corruption by stray background output.
+    pub force_clear: bool,
     /// True until the initial `Subscribed` event arrives (so the
     /// status bar can show `replaying…`).
     pub replaying: bool,
@@ -148,11 +211,15 @@ impl Default for App {
             expanded: Default::default(),
             pending_permission: None,
             plan_overlay: None,
+            session_picker: None,
+            pending_session_query: None,
+            confirm: None,
             pending_editor: None,
             composer: Composer::default(),
             scroll_offset: 0,
             last_ctrl_c_at: None,
             should_quit: false,
+            force_clear: false,
             replaying: true,
             seen_entry_ids: Default::default(),
         }
@@ -398,6 +465,22 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             // re-Subscribe with `from: last_entry_id` to catch up.
             app.snapshot.footer_note = Some(format!("[lagged on {stream} ({skipped} skipped)]"));
         }
+        Event::SessionList { sessions, .. } => {
+            // Fill an open picker. The `/session <query>` flow resolves the
+            // list in the event loop (it needs to *send* a switch), so when
+            // no picker is open this is a no-op here.
+            if let Some(picker) = app.session_picker.as_mut() {
+                picker.sessions = sessions.clone();
+                picker.loading = false;
+                picker.selected = sessions
+                    .iter()
+                    .position(|m| m.id == app.snapshot.session_id)
+                    .unwrap_or(0);
+            }
+        }
+        Event::SessionChanged { session_id } => {
+            app.reset_for_session(session_id);
+        }
     }
     true
 }
@@ -462,6 +545,17 @@ fn apply_entry(app: &mut App, entry: &Entry) {
         EntryKind::TurnBudgetExhausted { .. } => {
             app.snapshot.agent_running = false;
         }
+        EntryKind::KernelRestarted { .. } => {
+            // A fresh kernel killed any in-flight cell. Clear running-cell
+            // state and live buffers so the transcript doesn't keep drawing
+            // a phantom streaming card (defensive — the daemon also journals
+            // cell_aborted for an interrupted cell).
+            app.running_cells.clear();
+            app.running_scripts.clear();
+            app.cell_stdout.clear();
+            app.cell_stderr.clear();
+            app.snapshot.cell_running = false;
+        }
         _ => {}
     }
     app.entries.push(entry.clone());
@@ -480,6 +574,40 @@ impl App {
 
     pub fn mark_cell_started(&mut self) {
         self.snapshot.cell_running = true;
+    }
+
+    /// Reset all transcript-derived state for a session switch. The event
+    /// loop follows this with a fresh `hello` + `subscribe`, so the new
+    /// session's journal repaints from scratch. Deliberately keeps the
+    /// composer draft, mode, and autonomy (replay corrects autonomy), and
+    /// the daemon-level agent-disabled/notice banners.
+    pub fn reset_for_session(&mut self, session_id: &str) {
+        self.entries.clear();
+        self.seen_entry_ids.clear();
+        self.last_entry_id = None;
+        self.streaming_agent = None;
+        self.cell_stdout.clear();
+        self.cell_stderr.clear();
+        self.running_cells.clear();
+        self.running_scripts.clear();
+        self.expanded.clear();
+        self.pending_permission = None;
+        self.plan_overlay = None;
+        self.session_picker = None;
+        self.pending_session_query = None;
+        self.confirm = None;
+        self.pending_editor = None;
+        self.scroll_offset = 0;
+        self.snapshot.plan = None;
+        self.snapshot.backlog = None;
+        self.snapshot.agent_running = false;
+        self.snapshot.cell_running = false;
+        self.snapshot.session_id = session_id.to_string();
+        self.replaying = true;
+        self.snapshot.footer_note = Some(format!(
+            "switched to {}",
+            crate::tui::render::session_label(session_id)
+        ));
     }
 
     /// Pretty-print the pending permission decision shorthand.
@@ -735,6 +863,150 @@ mod tests {
         let taken = c.take();
         assert_eq!(taken, "Helo");
         assert!(c.is_empty());
+    }
+
+    fn meta(id: &str, title: Option<&str>) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            last_active: None,
+            entries: 0,
+            title: title.map(|s| s.into()),
+        }
+    }
+
+    #[test]
+    fn session_list_fills_open_picker_and_marks_current() {
+        let mut app = App::default();
+        app.snapshot.session_id = "2026-06-09-090000-bright-fox".into();
+        app.session_picker = Some(SessionPicker {
+            sessions: Vec::new(),
+            selected: 0,
+            loading: true,
+        });
+        apply_event(
+            &mut app,
+            &Event::SessionList {
+                current: "2026-06-09-090000-bright-fox".into(),
+                sessions: vec![
+                    meta("2026-06-10-100000-calm-river", Some("new")),
+                    meta("2026-06-09-090000-bright-fox", Some("old")),
+                ],
+            },
+        );
+        let p = app.session_picker.as_ref().unwrap();
+        assert!(!p.loading);
+        assert_eq!(p.sessions.len(), 2);
+        // selected points at the active session (index 1).
+        assert_eq!(p.selected, 1);
+    }
+
+    #[test]
+    fn session_list_with_picker_closed_is_noop() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::SessionList {
+                current: "x".into(),
+                sessions: vec![meta("2026-06-10-100000-calm-river", None)],
+            },
+        );
+        assert!(app.session_picker.is_none());
+    }
+
+    #[test]
+    fn session_changed_clears_transcript_streams_and_pending() {
+        let mut app = App::default();
+        // Seed a bunch of state that a switch must wipe.
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::CellStarted {
+                    cell_id: "c1".into(),
+                    language: "python".into(),
+                    code: "1+1".into(),
+                })),
+            },
+        );
+        app.streaming_agent = Some("partial".into());
+        app.pending_permission = Some(PendingPermission {
+            request_id: "r1".into(),
+            tool: "x".into(),
+            scope: "y".into(),
+            rationale: None,
+            plan: false,
+            plan_markdown: None,
+        });
+        app.scroll_offset = 9;
+
+        apply_event(
+            &mut app,
+            &Event::SessionChanged {
+                session_id: "2026-06-10-100000-calm-river".into(),
+            },
+        );
+        assert!(app.entries.is_empty());
+        assert!(app.seen_entry_ids.is_empty());
+        assert!(app.running_cells.is_empty());
+        assert!(app.streaming_agent.is_none());
+        assert!(app.pending_permission.is_none());
+        assert_eq!(app.scroll_offset, 0);
+        assert!(app.replaying);
+        assert_eq!(app.snapshot.session_id, "2026-06-10-100000-calm-river");
+    }
+
+    #[test]
+    fn kernel_restarted_clears_running_cells() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::CellStarted {
+                    cell_id: "c1".into(),
+                    language: "python".into(),
+                    code: "x=1".into(),
+                })),
+            },
+        );
+        assert!(app.snapshot.cell_running);
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::KernelRestarted {
+                    reason: crate::fs::journal::KernelRestartReason::UserRequested,
+                    old_pid: Some(1),
+                    new_pid: 2,
+                })),
+            },
+        );
+        assert!(!app.snapshot.cell_running);
+        assert!(app.running_cells.is_empty());
+    }
+
+    #[test]
+    fn resolve_session_query_one_none_many() {
+        let sessions = vec![
+            meta("2026-06-10-100000-calm-river", None),
+            meta("2026-06-09-090000-bright-fox", None),
+            meta("2026-06-08-080000-calm-ember", None),
+        ];
+        assert_eq!(
+            resolve_session_query(&sessions, "river"),
+            SessionQueryResult::One("2026-06-10-100000-calm-river".into())
+        );
+        assert_eq!(
+            resolve_session_query(&sessions, "nope"),
+            SessionQueryResult::None
+        );
+        // "calm" matches two.
+        assert_eq!(
+            resolve_session_query(&sessions, "calm"),
+            SessionQueryResult::Many(2)
+        );
+        // Exact id wins even though it's also a substring of nothing else.
+        assert_eq!(
+            resolve_session_query(&sessions, "2026-06-09-090000-bright-fox"),
+            SessionQueryResult::One("2026-06-09-090000-bright-fox".into())
+        );
     }
 
     #[test]
