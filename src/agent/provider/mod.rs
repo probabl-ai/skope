@@ -175,7 +175,9 @@ impl RateLimitInfo {
     fn human_message_at(&self, now_unix: u64) -> String {
         let label = match self.kind.as_deref() {
             Some("usage_limit_reached") => "usage limit reached",
-            Some("insufficient_quota") => "usage quota exhausted (billing) — check your provider plan",
+            Some("insufficient_quota") => {
+                "usage quota exhausted (billing) — check your provider plan"
+            }
             _ => "rate limited",
         };
         if let Some(at) = self.resets_at.filter(|at| *at > now_unix) {
@@ -356,7 +358,10 @@ mod tests {
             ..Default::default()
         };
         let msg = rl.human_message_at(NOW);
-        assert!(msg.starts_with("usage limit reached — resets 2026-07-09"), "{msg}");
+        assert!(
+            msg.starts_with("usage limit reached — resets 2026-07-09"),
+            "{msg}"
+        );
         assert!(msg.contains("UTC (in 29d"), "{msg}");
     }
 

@@ -707,7 +707,11 @@ async fn stream_with_retry(
                     RateLimitRetry::Unknown if attempt < MAX_BACKOFF_ATTEMPTS => {
                         // 429 with no timing info: normal backoff.
                         let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
-                        warn!(attempt, ?delay, "provider rate-limited (no reset info); backing off");
+                        warn!(
+                            attempt,
+                            ?delay,
+                            "provider rate-limited (no reset info); backing off"
+                        );
                         tokio::select! {
                             biased;
                             _ = &mut cancelled => return Err(ProviderError::Cancelled),
@@ -745,9 +749,7 @@ mod tests {
         MessageBlock, Role,
     };
     use crate::agent::doom::{DoomCheck, DoomLoopDetector};
-    use crate::agent::provider::{
-        Provider, ProviderError, ProviderEvent, RateLimitInfo, ToolSpec,
-    };
+    use crate::agent::provider::{Provider, ProviderError, ProviderEvent, RateLimitInfo, ToolSpec};
     use crate::core::SessionHandle;
     use crate::fs::daemon::bootstrap;
     use crate::fs::session::{SessionId, WorkspacePaths};

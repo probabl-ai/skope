@@ -82,8 +82,21 @@ impl Daemon {
             .await
             .unwrap();
         });
-        // Wait briefly for the listeners to bind + kernel to come up.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Wait until both listeners accept connections; a fixed sleep
+        // flakes on slow CI runners.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let uds_up = UnixStream::connect(&sock).await.is_ok();
+            let tcp_up = TcpStream::connect(tcp_addr).await.is_ok();
+            if uds_up && tcp_up {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "daemon listeners did not come up within 10s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
 
         Self {
             paths,

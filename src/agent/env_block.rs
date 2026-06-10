@@ -35,6 +35,15 @@ const ENV_HIDDEN_DIRS: &[&str] = &[".agent", ".claude"];
 /// busy workspaces; overflow is summarised as `... (N more)`.
 const MAX_ENTRIES: usize = 30;
 
+/// Human-readable name of the OS the daemon runs on.
+fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
+
 /// Build the `<env>` XML block for `root`. Reads the top-level
 /// directory listing once; never recurses. On any I/O error the
 /// block degrades gracefully to root + platform only.
@@ -44,7 +53,9 @@ pub fn render_env_block(root: &Path) -> String {
     out.push_str("  Workspace root: ");
     out.push_str(&root.display().to_string());
     out.push('\n');
-    out.push_str("  Platform: macOS\n");
+    out.push_str("  Platform: ");
+    out.push_str(platform_name());
+    out.push('\n');
     out.push('\n');
     out.push_str("  Top level:\n");
 
@@ -285,7 +296,7 @@ mod tests {
         let out = render_env_block(&root);
         assert!(out.contains("Workspace root:"));
         assert!(out.contains(&root.display().to_string()));
-        assert!(out.contains("Platform: macOS"));
+        assert!(out.contains(&format!("Platform: {}\n", platform_name())));
     }
 
     #[test]
