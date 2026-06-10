@@ -10,6 +10,24 @@ skope tui                  # on PATH
 uvx skope tui              # zero-install trial
 ```
 
+## Closed source: wheel-only, no sdist
+
+skope is **closed source**. That constrains the channel in two ways:
+
+- **No sdist, ever.** An sdist is the full source tree in a tarball; uploading
+  one to PyPI publishes the codebase. Only binary wheels leave the repo.
+- **No source fallback.** On a platform without a wheel, `pip install skope`
+  fails with "no matching distribution" instead of silently trying to build
+  from source. That hard failure is the correct behavior here.
+
+The wheel itself contains exactly two things: the compiled `skope` binary
+(under `*.data/scripts/`, so it lands on PATH) and metadata. The metadata is
+public surface — `pyproject.toml` points `readme` at `README.pypi.md` (a short
+public-facing page, no links into the private repo) and declares a proprietary
+license. Note the binary is still world-downloadable once published, and
+embedded assets (web SPA, system prompt) can be extracted from it; closed
+source is a licensing stance, not a secrecy mechanism.
+
 ## Why a wheel works cleanly
 
 skope is a **single self-contained binary**. The web SPA, vendored JS, and the
@@ -55,15 +73,43 @@ A root `pyproject.toml` is build-time metadata for skope itself. It does not
 affect a user's workspace, which skope detects independently (design 09). The
 only overlap is dogfooding skope inside this repo; treat that as a dev edge case.
 
-## Release pipeline
+## Release pipeline: build-only for now
 
-`.github/workflows/release.yml` builds with `PyO3/maturin-action` on tag push
-(`v*`) and publishes to PyPI via trusted publishing (OIDC, no stored token):
+`.github/workflows/release.yml` builds wheels with `PyO3/maturin-action` on tag
+push (`v*`) or manual dispatch, and uploads them as **workflow artifacts**.
+Nothing is published anywhere — publishing to PyPI is a deliberate, separate
+step for later.
 
-- **macOS** `universal2` wheel (arm64 + x86_64) — v0 is macOS-only by design.
-- **sdist** — lets anyone with a Rust toolchain `pip install` from source on
-  platforms we don't yet ship wheels for.
+- **macOS** `universal2` wheel (arm64 + x86_64).
+- **Linux** `manylinux` wheels for `x86_64` and `aarch64`. Cross-compile risk is
+  low: reqwest uses rustls (no OpenSSL) and maturin-action's images carry the C
+  cross-toolchains that the vendored `libgit2`/`zlib` builds need.
 
-Add manylinux + Windows wheel jobs when the macOS-only constraint lifts. Other
-channels (Homebrew tap, conda-forge) can come later as secondary distribution;
-the PyPI wheel is the primary, Python-native path.
+### Enabling publishing later
+
+When the team decides to publish: claim the `skope` name on PyPI, configure a
+PyPI **trusted publisher** (OIDC) for this repo plus a `pypi` GitHub
+Environment, and append this job to `release.yml`:
+
+```yaml
+  publish:
+    name: Publish to PyPI
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    environment: pypi
+    permissions:
+      # Trusted publishing (OIDC) — no API token stored in secrets.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+```
+
+Windows wheels and other channels (Homebrew tap, conda-forge) can come later as
+secondary distribution; the PyPI wheel stays the primary, Python-native path.

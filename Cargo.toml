@@ -3,7 +3,8 @@ name = "skope"
 version = "0.0.1"
 edition = "2021"
 description = "LLM-native sandboxed notebook with a plan-first agent."
-license = "MIT OR Apache-2.0"
+# Closed source — no SPDX license; Python wheel metadata declares Proprietary
+# (see pyproject.toml).
 publish = false
 
 [lib]

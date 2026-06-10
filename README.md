@@ -16,7 +16,9 @@ Landlock + seccomp confinement on Linux is the production target
 ## Install
 
 skope ships as a PyPI wheel — a self-contained binary, no Rust toolchain
-needed:
+needed. **Not published yet**: the `release` workflow builds the wheels as CI
+artifacts only; until the first PyPI release, install from source below. The
+target UX:
 
 ```sh
 uv tool install skope     # or: pipx install skope / pip install skope
