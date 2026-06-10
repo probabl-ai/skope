@@ -8,7 +8,8 @@
 //! `assets/`) are referenced from the body and loaded on demand via the
 //! normal `read` tool — they are not enumerated at activation time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,5 +64,58 @@ impl SkillWarning {
             scope: scope.into(),
             message: message.into(),
         }
+    }
+}
+
+/// Log each distinct `(scope, message)` warning once per process.
+/// Discovery re-runs every agent turn by design (so hand-edited skills
+/// land mid-session); without dedup the same frontmatter warnings flood
+/// the log on every iteration. Keyed by content: if a skill is edited
+/// and its warning changes, the new text logs once again.
+pub fn log_warnings_once(warnings: &[SkillWarning]) {
+    static SEEN: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    for w in filter_unseen(&mut seen, warnings) {
+        tracing::warn!(scope = %w.scope, "skill discovery: {}", w.message);
+    }
+}
+
+fn filter_unseen<'a>(
+    seen: &mut BTreeSet<(String, String)>,
+    warnings: &'a [SkillWarning],
+) -> Vec<&'a SkillWarning> {
+    warnings
+        .iter()
+        .filter(|w| seen.insert((w.scope.clone(), w.message.clone())))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_unseen_dedupes_repeat_passes() {
+        let warnings = vec![
+            SkillWarning::new("frontmatter:a", "too long"),
+            SkillWarning::new("frontmatter:b", "too long"),
+        ];
+        let mut seen = BTreeSet::new();
+        assert_eq!(filter_unseen(&mut seen, &warnings).len(), 2);
+        // Second discovery pass with the same warnings: nothing new.
+        assert!(filter_unseen(&mut seen, &warnings).is_empty());
+        // A changed message for a known scope logs again.
+        let changed = vec![SkillWarning::new("frontmatter:a", "missing `description`")];
+        assert_eq!(filter_unseen(&mut seen, &changed).len(), 1);
+    }
+
+    #[test]
+    fn filter_unseen_dedupes_within_one_pass() {
+        let warnings = vec![
+            SkillWarning::new("frontmatter:a", "too long"),
+            SkillWarning::new("frontmatter:a", "too long"),
+        ];
+        let mut seen = BTreeSet::new();
+        assert_eq!(filter_unseen(&mut seen, &warnings).len(), 1);
     }
 }

@@ -13,4 +13,4 @@ mod parse;
 mod types;
 
 pub use discover::{discover, discover_for_session};
-pub use types::{Skill, SkillSource, SkillWarning};
+pub use types::{log_warnings_once, Skill, SkillSource, SkillWarning};

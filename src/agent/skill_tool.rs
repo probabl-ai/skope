@@ -67,9 +67,7 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
 
     let (skills, warnings) =
         discover_for_session(state.workspace(), state.config().skills.enable_builtins());
-    for w in &warnings {
-        tracing::warn!(scope = %w.scope, "skill discovery: {}", w.message);
-    }
+    crate::skills::log_warnings_once(&warnings);
     let Some(skill) = skills.into_iter().find(|s| s.name == name) else {
         return Ok(ToolOutcome::err(
             ToolError::UnknownSkill { name: name.clone() },
