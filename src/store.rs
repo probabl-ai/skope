@@ -169,7 +169,9 @@ impl<D: MarkdownDoc> MarkdownStore<D> {
     }
 
     fn disk_mtime(&self) -> Option<SystemTime> {
-        fs::metadata(&self.path).ok().and_then(|m| m.modified().ok())
+        fs::metadata(&self.path)
+            .ok()
+            .and_then(|m| m.modified().ok())
     }
 
     fn write_atomic(&self, body: &str) -> Result<(), StoreError> {

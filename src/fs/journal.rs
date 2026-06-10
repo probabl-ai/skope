@@ -970,8 +970,13 @@ mod tests {
         let dir = tmpdir();
         let path = dir.join("journal.jsonl");
         let w = JournalWriter::open(&path).unwrap();
-        w.append(&Entry::new(EntryKind::AgentText { text: "first".into() }).unwrap())
-            .unwrap();
+        w.append(
+            &Entry::new(EntryKind::AgentText {
+                text: "first".into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(
             raw.ends_with('\n'),

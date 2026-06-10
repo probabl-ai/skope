@@ -199,11 +199,7 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 approval_label(*decision)
             );
         }
-        EntryKind::DoomLoop {
-            tool,
-            repeats,
-            key,
-        } => {
+        EntryKind::DoomLoop { tool, repeats, key } => {
             if key.is_empty() {
                 let _ = writeln!(
                     out,

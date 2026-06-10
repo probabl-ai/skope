@@ -34,6 +34,7 @@ pub fn registry() -> Vec<ToolSpec> {
     vec![
         crate::agent::plan_tool::spec(),
         crate::agent::backlog_tool::spec(),
+        crate::agent::skill_tool::spec(),
         ToolSpec {
             name: "cell_run".into(),
             description: "Run a Python cell in the user's Python session. The kernel is persistent: variables and imports survive across calls. Returns stdout, stderr, the value of the last expression (preview + structured introspection), and the cell's duration. Set require_approval=true if you want the user to confirm this specific cell before running.".into(),
@@ -204,6 +205,12 @@ pub enum ToolError {
         kind: GitCommitKind,
         message: String,
     },
+
+    #[error("unknown skill: {name}")]
+    UnknownSkill { name: String },
+
+    #[error("skill load denied: {name}")]
+    SkillBlocked { name: String },
 }
 
 impl ToolError {
@@ -235,6 +242,8 @@ impl ToolError {
             ToolError::InvalidPlanTransition { .. } => "invalid-plan-transition",
             ToolError::NoActivePlan => "no-active-plan",
             ToolError::GitCommitFailed { .. } => "git-commit-failed",
+            ToolError::UnknownSkill { .. } => "unknown-skill",
+            ToolError::SkillBlocked { .. } => "skill-blocked",
         }
     }
 
@@ -350,6 +359,7 @@ pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result
     let mut outcome = match name {
         "plan" => crate::agent::plan_tool::dispatch(state, input).await?,
         "backlog" => crate::agent::backlog_tool::dispatch(state, input).await?,
+        "skill" => crate::agent::skill_tool::dispatch(state, input).await?,
         "cell_run" => kernel::run_cell_tool(state, input).await?,
         "script_run" => kernel::run_script_tool(state, input).await?,
         "read" => files::run_read_tool(state, input).await?,
@@ -397,7 +407,10 @@ pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result
     Ok(outcome)
 }
 
-pub(super) fn parse<T: for<'de> Deserialize<'de>>(input: Value, tool: &str) -> Result<T, ToolError> {
+pub(super) fn parse<T: for<'de> Deserialize<'de>>(
+    input: Value,
+    tool: &str,
+) -> Result<T, ToolError> {
     serde_json::from_value::<T>(input).map_err(|e| ToolError::BadInput {
         message: format!("{tool}: {e}"),
     })

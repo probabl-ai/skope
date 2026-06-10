@@ -139,6 +139,16 @@ fn push_item(backlog: &mut Backlog, warnings: &mut Vec<BacklogWarning>, mut buf:
             format!("missing `B<N>:` prefix; auto-assigned `{id}`"),
         ));
         buf.id = id;
+    } else if backlog.items.iter().any(|i| i.id == buf.id) {
+        // Duplicate explicit id (hand-edited file, or a collision with
+        // an earlier auto-assigned id). Reassign so `item_mut(id)`
+        // lookups and drop-by-id stay unambiguous.
+        let id = backlog.next_id();
+        warnings.push(BacklogWarning::new(
+            format!("item:{}", buf.id),
+            format!("duplicate id `{}`; reassigned `{id}`", buf.id),
+        ));
+        buf.id = id;
     }
     if buf.item.is_empty() {
         warnings.push(BacklogWarning::new(
@@ -218,6 +228,26 @@ mod tests {
 "#;
         let res = parse(src);
         assert!(res.warnings.iter().any(|w| w.message.contains("reason")));
+    }
+
+    #[test]
+    fn duplicate_ids_are_reassigned_with_a_warning() {
+        // Hand-edited file with B1 twice; lookups by id must stay
+        // unambiguous, so the second one is reassigned.
+        let src = r#"# Backlog
+## Open
+- B1: first
+- B1: second
+"#;
+        let res = parse(src);
+        assert_eq!(res.backlog.items.len(), 2);
+        assert_eq!(res.backlog.items[0].id, "B1");
+        assert_eq!(res.backlog.items[1].id, "B2");
+        assert!(
+            res.warnings.iter().any(|w| w.message.contains("duplicate")),
+            "{:?}",
+            res.warnings
+        );
     }
 
     #[test]

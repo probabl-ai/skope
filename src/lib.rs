@@ -15,6 +15,7 @@ pub mod kernel;
 pub mod permissions;
 pub mod plans;
 pub mod scripts;
+pub mod skills;
 pub mod snapshots;
 pub mod store;
 pub mod transport;

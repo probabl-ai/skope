@@ -200,6 +200,71 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_default_plan() {
+        // The `—` placeholders the writer emits for empty goal (and the
+        // synthetic Finished/Active/Progress lines) must clean back to
+        // an identical default plan, warning-free.
+        let md = render(&Plan::default());
+        let res = parse(&md);
+        assert!(res.warnings.is_empty(), "{:?}", res.warnings);
+        assert_eq!(res.plan, Plan::default());
+    }
+
+    #[test]
+    fn round_trips_finish_summary_containing_em_dash() {
+        // The parser used to assume a `<ts> — <summary>` form the writer
+        // never produced and truncated everything left of the em-dash.
+        let plan = Plan {
+            goal: "baseline".into(),
+            finished: true,
+            finish_summary: "shipped — slowly but surely".into(),
+            ..Default::default()
+        };
+        let res = parse(&render(&plan));
+        assert_eq!(res.plan.finish_summary, "shipped — slowly but surely");
+    }
+
+    #[test]
+    fn round_trips_finished_plan_with_empty_summary() {
+        let plan = Plan {
+            goal: "baseline".into(),
+            finished: true,
+            ..Default::default()
+        };
+        let res = parse(&render(&plan));
+        assert!(res.plan.finished, "Finished key presence must set flag");
+        assert_eq!(res.plan.finish_summary, "", "`—` placeholder must clean");
+    }
+
+    #[test]
+    fn bold_prose_inside_a_field_value_stays_in_the_value() {
+        // A model writing `**Note:** …` inside a multi-line method used
+        // to start a bogus new field, silently dropping the text on the
+        // next save.
+        let plan = Plan {
+            goal: "baseline".into(),
+            steps: vec![PlanStep {
+                id: "01_a".into(),
+                status: StepStatus::Planned,
+                question: "q".into(),
+                method: "fit the model\n**Note:** scale features first".into(),
+                risks: "none".into(),
+                result: String::new(),
+                refs: Vec::new(),
+                reason: String::new(),
+                commit_sha: String::new(),
+                sync_commit_sha: String::new(),
+            }],
+            ..Default::default()
+        };
+        let res = parse(&render(&plan));
+        assert_eq!(
+            res.plan.steps[0].method,
+            "fit the model\n**Note:** scale features first"
+        );
+    }
+
+    #[test]
     fn empty_plan_renders_without_panic() {
         let plan = Plan::default();
         let md = render(&plan);

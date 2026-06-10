@@ -113,6 +113,23 @@ impl WorkspacePaths {
         self.root.join("backlog.md")
     }
 
+    /// Workspace-scoped skills directory. Prefers `<root>/.agent/skills`
+    /// (agentskills.io convention); falls back to `<root>/.claude/skills`
+    /// when only the Claude Code layout is present. Returns `None` when
+    /// neither exists — discovery treats the workspace as having no
+    /// local skills. See `design/07-skills.md`.
+    pub fn skills_dir(&self) -> Option<PathBuf> {
+        let agent = self.root.join(".agent");
+        if agent.is_dir() {
+            return Some(agent.join("skills"));
+        }
+        let claude = self.root.join(".claude");
+        if claude.is_dir() {
+            return Some(claude.join("skills"));
+        }
+        None
+    }
+
     /// Enumerate existing sessions under `.skope/sessions/`, newest first.
     /// Only directories whose names parse as a [`SessionId`] are returned;
     /// stray files and malformed names are skipped. Yields an empty vec
@@ -192,6 +209,40 @@ mod tests {
         // backlog.md remains at the workspace root — it ships in git
         // diffs alongside source.
         assert_eq!(ws.backlog_file(), PathBuf::from("/tmp/ws/backlog.md"));
+    }
+
+    fn tmp_workspace() -> WorkspacePaths {
+        let p = std::env::temp_dir().join(format!("skope-skills-dir-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        WorkspacePaths::new(p)
+    }
+
+    #[test]
+    fn skills_dir_returns_none_when_neither_present() {
+        let ws = tmp_workspace();
+        assert_eq!(ws.skills_dir(), None);
+    }
+
+    #[test]
+    fn skills_dir_prefers_dot_agent() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(ws.root().join(".agent")).unwrap();
+        std::fs::create_dir_all(ws.root().join(".claude")).unwrap();
+        assert_eq!(ws.skills_dir(), Some(ws.root().join(".agent/skills")));
+    }
+
+    #[test]
+    fn skills_dir_falls_back_to_dot_claude() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(ws.root().join(".claude")).unwrap();
+        assert_eq!(ws.skills_dir(), Some(ws.root().join(".claude/skills")));
+    }
+
+    #[test]
+    fn skills_dir_uses_dot_agent_when_only_dot_agent_present() {
+        let ws = tmp_workspace();
+        std::fs::create_dir_all(ws.root().join(".agent")).unwrap();
+        assert_eq!(ws.skills_dir(), Some(ws.root().join(".agent/skills")));
     }
 
     #[test]

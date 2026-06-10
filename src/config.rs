@@ -111,6 +111,26 @@ pub struct ProviderConfig {
     pub auth_base_url: Option<String>,
 }
 
+/// Skills discovery settings.
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(default)]
+pub struct SkillsSettings {
+    /// Master switch for built-in skills bundled into the binary.
+    /// Default = true. Set to false to expose only workspace + user
+    /// skills (useful when a workspace ships its own canonical set and
+    /// the bundled placeholders only add noise).
+    pub enable_builtins: Option<bool>,
+}
+
+impl SkillsSettings {
+    pub fn enable_builtins(&self) -> bool {
+        self.enable_builtins
+            .unwrap_or(DEFAULT_SKILLS_ENABLE_BUILTINS)
+    }
+}
+
+pub const DEFAULT_SKILLS_ENABLE_BUILTINS: bool = true;
+
 /// Agent / execution settings. All fields optional so an empty block (or
 /// a partial one) keeps today's hardcoded defaults.
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -169,6 +189,8 @@ pub struct SkopeConfig {
     /// Default = true.
     pub git_integration: Option<bool>,
     pub agent: AgentSettings,
+    /// Skills discovery settings. See `SkillsSettings`.
+    pub skills: SkillsSettings,
 }
 
 impl SkopeConfig {
@@ -185,8 +207,8 @@ impl SkopeConfig {
                     .with_context(|| format!("read {}", path.display()))
             }
         };
-        let cfg: Self = serde_json::from_str(&raw)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let cfg: Self =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         Ok(cfg)
     }
 
@@ -295,9 +317,15 @@ mod tests {
 
     #[test]
     fn parse_known_provider_ids() {
-        assert_eq!(ProviderKind::parse("anthropic").unwrap(), ProviderKind::Anthropic);
+        assert_eq!(
+            ProviderKind::parse("anthropic").unwrap(),
+            ProviderKind::Anthropic
+        );
         assert_eq!(ProviderKind::parse("openai").unwrap(), ProviderKind::OpenAi);
-        assert_eq!(ProviderKind::parse("chatgpt").unwrap(), ProviderKind::ChatGpt);
+        assert_eq!(
+            ProviderKind::parse("chatgpt").unwrap(),
+            ProviderKind::ChatGpt
+        );
         assert!(ProviderKind::parse("bogus").is_err());
     }
 
@@ -314,6 +342,18 @@ mod tests {
         assert!(cfg.providers.is_empty());
         std::env::remove_var("SKOPE_HOME");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skills_settings_round_trip() {
+        // Disabled in the file → accessor returns false; absent → true.
+        let off: SkopeConfig =
+            serde_json::from_str(r#"{"skills": {"enable_builtins": false}}"#).unwrap();
+        assert!(!off.skills.enable_builtins());
+        let on: SkopeConfig = serde_json::from_str(r#"{"skills": {}}"#).unwrap();
+        assert!(on.skills.enable_builtins());
+        let bare: SkopeConfig = serde_json::from_str("{}").unwrap();
+        assert!(bare.skills.enable_builtins());
     }
 
     #[test]

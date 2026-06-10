@@ -43,11 +43,17 @@ impl Terminal {
         out.flush().ok();
 
         // Best-effort panic hook: restore terminal before bubbling.
-        let old = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let _ = restore_terminal();
-            old(info);
-        }));
+        // Installed once — `enter` runs again after every `$EDITOR`
+        // round-trip, and wrapping the previous hook each time would
+        // stack an ever-growing chain of hooks.
+        static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+        PANIC_HOOK.call_once(|| {
+            let old = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                let _ = restore_terminal();
+                old(info);
+            }));
+        });
 
         Ok(Self {
             no_color,
@@ -60,6 +66,14 @@ impl Terminal {
         self.no_color
     }
 
+    /// Whether the terminal is currently in raw/alt-screen mode. False
+    /// after `leave()` (e.g. when re-entry after `$EDITOR` failed);
+    /// painting in that state would spray ANSI codes over a cooked
+    /// terminal.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
     pub fn leave(&mut self) -> Result<()> {
         if !self.active {
             return Ok(());
@@ -68,7 +82,7 @@ impl Terminal {
         restore_terminal()
     }
 
-    pub fn paint(&self, app: &App) -> Result<()> {
+    pub fn paint(&self, app: &mut App) -> Result<()> {
         let (cols, rows) = size().context("read terminal size")?;
         let cols = cols.max(20) as usize;
         let rows = rows.max(5) as usize;
@@ -104,6 +118,10 @@ impl Terminal {
         let transcript_rows = rows.saturating_sub(4);
         let lines = build_transcript(app, safe_cols);
         let total = lines.len();
+        // Clamp the scroll offset to the real transcript height so
+        // overshooting PageUp presses don't bank "credit" the user must
+        // page back through before the view moves again.
+        app.scroll_offset = app.scroll_offset.min(total.saturating_sub(transcript_rows));
         let end = total.saturating_sub(app.scroll_offset);
         let start = end.saturating_sub(transcript_rows);
         for (i, row) in (2..(2 + transcript_rows as u16)).enumerate() {
@@ -114,16 +132,45 @@ impl Terminal {
             }
         }
 
-        // 4) bottom separator (rows - 2)
+        // 4) bottom separator (rows - 2). When the agent is disabled or
+        // rate-limited we commandeer this row for a banner — same
+        // coordinates, no layout shift, but impossible to miss while
+        // typing. Red disabled state wins over the yellow notice.
         let sep_row = (rows - 2) as u16;
         out.queue(MoveTo(0, sep_row)).ok();
         out.queue(Clear(ClearType::CurrentLine)).ok();
-        if !self.no_color {
-            out.queue(SetForegroundColor(Color::DarkGrey)).ok();
-        }
-        out.queue(Print(&sep)).ok();
-        if !self.no_color {
-            out.queue(ResetColor).ok();
+        let banner = if let Some(reason) = &app.snapshot.agent_disabled {
+            Some((Color::DarkRed, format!(" ✕ agent disabled — {reason} ")))
+        } else {
+            app.snapshot
+                .agent_notice
+                .as_ref()
+                .map(|notice| (Color::DarkYellow, format!(" ⚠ {notice} ")))
+        };
+        if let Some((color, label)) = banner {
+            if !self.no_color {
+                out.queue(SetForegroundColor(color)).ok();
+                out.queue(SetAttribute(Attribute::Bold)).ok();
+            }
+            let label_w = label.chars().count();
+            let dash_total = safe_cols.saturating_sub(label_w);
+            let left = dash_total / 2;
+            let right = dash_total - left;
+            out.queue(Print(&"━".repeat(left))).ok();
+            out.queue(Print(&label)).ok();
+            out.queue(Print(&"━".repeat(right))).ok();
+            if !self.no_color {
+                out.queue(SetAttribute(Attribute::Reset)).ok();
+                out.queue(ResetColor).ok();
+            }
+        } else {
+            if !self.no_color {
+                out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+            }
+            out.queue(Print(&sep)).ok();
+            if !self.no_color {
+                out.queue(ResetColor).ok();
+            }
         }
 
         // 5) input row (rows - 1)
@@ -594,7 +641,10 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         paint_line(&mut out, &l, 80, false).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(!s.contains("\x1b[1m"), "colored span should not be bold: {s:?}");
+        assert!(
+            !s.contains("\x1b[1m"),
+            "colored span should not be bold: {s:?}"
+        );
         // DarkCyan = normal ANSI slot 6 (not bright slot 14).
         assert!(s.contains("\x1b[38;5;6m"), "missing dark-cyan fg: {s:?}");
     }
@@ -609,7 +659,10 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         paint_line(&mut out, &l, 80, false).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("\x1b[1m"), "default bold span should emit bold: {s:?}");
+        assert!(
+            s.contains("\x1b[1m"),
+            "default bold span should emit bold: {s:?}"
+        );
     }
 
     #[test]

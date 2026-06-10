@@ -128,7 +128,7 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
         Op::AgentRun { prompt } => {
             let Some(provider) = state.provider() else {
                 return OpOutcome::Send(vec![Event::Error {
-                    message: "agent disabled: no provider configured".into(),
+                    message: format!("agent disabled — {}", crate::core::AGENT_DISABLED_HINT),
                     op: Some("agent_run".into()),
                 }]);
             };
@@ -143,6 +143,17 @@ pub async fn dispatch(state: &SessionHandle, op: Op) -> OpOutcome {
             tokio::spawn(async move {
                 if let Err(e) = crate::agent::run_agent(s.clone(), cfg, prompt, cancel).await {
                     error!(error = %e, "agent run failed");
+                    // Best-effort: without a journal entry the run dies
+                    // invisibly and clients show "agent: running" forever.
+                    if let Err(append_err) = s
+                        .append(crate::fs::journal::EntryKind::Error {
+                            message: format!("agent run failed: {e}"),
+                            source: Some("agent".into()),
+                        })
+                        .await
+                    {
+                        error!(error = %append_err, "failed to journal agent run failure");
+                    }
                 }
                 s.release_agent().await;
             });
