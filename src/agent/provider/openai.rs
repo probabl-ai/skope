@@ -47,7 +47,9 @@ impl OpenAiProvider {
 #[derive(Debug, Serialize)]
 struct Request<'a> {
     model: &'a str,
-    max_tokens: u32,
+    /// `max_tokens` is deprecated on Chat Completions and rejected by
+    /// o-series / newer models; `max_completion_tokens` works on all.
+    max_completion_tokens: u32,
     stream: bool,
     stream_options: StreamOptions,
     messages: Vec<WireMessage>,
@@ -110,7 +112,7 @@ impl Provider for OpenAiProvider {
     async fn validate(&self) -> Result<(), ProviderError> {
         let body = serde_json::json!({
             "model": self.model,
-            "max_tokens": 1,
+            "max_completion_tokens": 1,
             "stream": false,
             "messages": [{ "role": "user", "content": "ping" }],
         });
@@ -139,8 +141,9 @@ impl Provider for OpenAiProvider {
         if status.is_success() {
             return Ok(());
         }
+        let headers = resp.headers().clone();
         let body_text = resp.text().await.unwrap_or_default();
-        Err(classify_validate_status(status, &body_text))
+        Err(classify_validate_status(status, &headers, &body_text))
     }
 
     async fn stream(
@@ -164,9 +167,11 @@ impl Provider for OpenAiProvider {
             .collect();
         let body = Request {
             model: &self.model,
-            max_tokens: self.max_tokens,
+            max_completion_tokens: self.max_tokens,
             stream: true,
-            stream_options: StreamOptions { include_usage: true },
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
             messages: wire_messages,
             tools: wire_tools,
         };
@@ -184,8 +189,9 @@ impl Provider for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(classify_http_status(status, &body));
+            return Err(classify_http_status(status, &headers, &body));
         }
 
         let mut stream = resp.bytes_stream();
@@ -221,7 +227,9 @@ impl Provider for OpenAiProvider {
                         continue;
                     }
                 };
-                let Some(data) = sse_data(block) else { continue };
+                let Some(data) = sse_data(block) else {
+                    continue;
+                };
                 let trimmed = data.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -358,14 +366,18 @@ async fn handle_sse_data(
             .and_then(|t| t.as_u64())
             .map(|t| t as u32);
     }
-    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else { return Ok(()) };
+    let Some(choice) = value.get("choices").and_then(|c| c.get(0)) else {
+        return Ok(());
+    };
     if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
         *stop_reason = Some(reason.to_string());
         // finish_reason ends the assistant message; flush any accumulated
         // tool calls so the agent loop sees them before we send Done.
         flush_tools(tools, events).await?;
     }
-    let Some(delta) = choice.get("delta") else { return Ok(()) };
+    let Some(delta) = choice.get("delta") else {
+        return Ok(());
+    };
     if let Some(text) = delta.get("content").and_then(|c| c.as_str()) {
         if !text.is_empty() {
             let _ = events
@@ -428,8 +440,12 @@ fn build_wire_messages(system: &str, messages: Vec<Message>) -> Vec<WireMessage>
 fn translate_user(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
     // OpenAI's Chat Completions schema mixes user-text and tool-result on
     // different role values: text rides on `role: "user"`, each
-    // tool-result emits its own `role: "tool"` message. Flush text
-    // before any tool-result so journal ordering is preserved.
+    // tool-result emits its own `role: "tool"` message. The API requires
+    // every `role:"tool"` message to directly follow the assistant
+    // message carrying the matching tool_calls, so tool results are
+    // emitted first (in order) and any user text after them — flushing
+    // text first would wedge a user message between the assistant turn
+    // and its tool results and get rejected with a 400.
     let mut text_buf = String::new();
     for block in blocks {
         match block {
@@ -444,14 +460,6 @@ fn translate_user(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
                 content,
                 ..
             } => {
-                if !text_buf.is_empty() {
-                    out.push(WireMessage {
-                        role: "user",
-                        content: Some(std::mem::take(&mut text_buf)),
-                        tool_call_id: None,
-                        tool_calls: Vec::new(),
-                    });
-                }
                 out.push(WireMessage {
                     role: "tool",
                     content: Some(content),
@@ -508,7 +516,11 @@ fn translate_assistant(blocks: Vec<MessageBlock>, out: &mut Vec<WireMessage>) {
     }
     out.push(WireMessage {
         role: "assistant",
-        content: if text_buf.is_empty() { None } else { Some(text_buf) },
+        content: if text_buf.is_empty() {
+            None
+        } else {
+            Some(text_buf)
+        },
         tool_call_id: None,
         tool_calls,
     });
@@ -575,11 +587,16 @@ mod tests {
     }
 
     #[test]
-    fn user_text_then_tool_result_emits_two_messages_in_order() {
+    fn user_tool_result_is_emitted_before_user_text() {
+        // role:"tool" messages must directly follow the assistant message
+        // carrying the matching tool_calls; user text in the same journal
+        // turn (e.g. a doom-loop corrective injection) goes after.
         let msgs = vec![Message {
             role: Role::User,
             content: vec![
-                MessageBlock::Text { text: "do it".into() },
+                MessageBlock::Text {
+                    text: "do it".into(),
+                },
                 MessageBlock::ToolResult {
                     tool_use_id: "call_1".into(),
                     content: "<ok/>".into(),
@@ -589,8 +606,9 @@ mod tests {
         }];
         let wire = build_wire_messages("", msgs);
         assert_eq!(wire.len(), 2);
-        assert_eq!(wire[0].role, "user");
-        assert_eq!(wire[1].role, "tool");
+        assert_eq!(wire[0].role, "tool");
+        assert_eq!(wire[1].role, "user");
+        assert_eq!(wire[1].content.as_deref(), Some("do it"));
     }
 
     #[tokio::test]
@@ -614,8 +632,14 @@ mod tests {
         // finish_reason flushes tools.
         handle_sse_data(
             r#"{"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#,
-            &tx, &mut tools, &mut input_tokens, &mut output_tokens, &mut stop_reason,
-        ).await.unwrap();
+            &tx,
+            &mut tools,
+            &mut input_tokens,
+            &mut output_tokens,
+            &mut stop_reason,
+        )
+        .await
+        .unwrap();
 
         let ev = rx.try_recv().expect("expected one ToolUse event");
         match ev {

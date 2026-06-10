@@ -8,7 +8,10 @@ Design docs live in [`design/`](design/README.md). Contribution rules live in
 
 ## Status
 
-v0, walking skeleton. macOS dev only.
+v0, walking skeleton. Builds and tests on macOS and Linux (CI covers both).
+No sandbox yet on either platform — the kernel runs as a plain subprocess;
+Landlock + seccomp confinement on Linux is the production target
+(see `design/core-ideas.md`).
 
 ## Install
 
@@ -30,6 +33,8 @@ with `--python /path/to/python`. See [design/25-packaging.md](design/25-packagin
 ## Requirements (development)
 
 - Rust **stable** (pinned in `rust-toolchain.toml`)
+- A C compiler (`libgit2`/`zlib` are built from vendored sources)
+- `python3` on `PATH` at runtime (or pass `--python`)
 - [`just`](https://github.com/casey/just) for repo recipes
 
 ## Quickstart (from source)

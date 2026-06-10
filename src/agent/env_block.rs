@@ -24,9 +24,25 @@ use crate::files::paths::is_blocked_read;
 /// this is purely a steering hint to the model.
 const ENV_HIDDEN_FILES: &[&str] = &["backlog.md"];
 
+/// Top-level directories the model reaches through a structured tool
+/// rather than via direct globbing. Steering hint only — direct reads
+/// still resolve. `.agent/` and `.claude/` hold the workspace skills
+/// tree (see `design/07-skills.md`); the `<available_skills>` block
+/// is the canonical surface for those.
+const ENV_HIDDEN_DIRS: &[&str] = &[".agent", ".claude"];
+
 /// Hard cap on top-level entries listed. Keeps the block bounded on
 /// busy workspaces; overflow is summarised as `... (N more)`.
 const MAX_ENTRIES: usize = 30;
+
+/// Human-readable name of the OS the daemon runs on.
+fn platform_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    }
+}
 
 /// Build the `<env>` XML block for `root`. Reads the top-level
 /// directory listing once; never recurses. On any I/O error the
@@ -37,7 +53,9 @@ pub fn render_env_block(root: &Path) -> String {
     out.push_str("  Workspace root: ");
     out.push_str(&root.display().to_string());
     out.push('\n');
-    out.push_str("  Platform: macOS\n");
+    out.push_str("  Platform: ");
+    out.push_str(platform_name());
+    out.push('\n');
     out.push('\n');
     out.push_str("  Top level:\n");
 
@@ -141,6 +159,9 @@ fn read_top_level(root: &Path) -> Vec<String> {
         if !is_dir && ENV_HIDDEN_FILES.contains(&name.as_str()) {
             continue;
         }
+        if is_dir && ENV_HIDDEN_DIRS.contains(&name.as_str()) {
+            continue;
+        }
         if is_dir {
             entries.push(format!("{name}/"));
         } else {
@@ -221,6 +242,18 @@ mod tests {
     }
 
     #[test]
+    fn hides_agent_and_claude_dirs_from_env_listing() {
+        let root = tmp_workspace();
+        std::fs::create_dir_all(root.join(".agent/skills/foo")).unwrap();
+        std::fs::create_dir_all(root.join(".claude/skills/bar")).unwrap();
+        std::fs::write(root.join("README.md"), "").unwrap();
+        let out = render_env_block(&root);
+        assert!(out.contains("README.md"), "got: {out}");
+        assert!(!out.contains(".agent/"), "got: {out}");
+        assert!(!out.contains(".claude/"), "got: {out}");
+    }
+
+    #[test]
     fn hides_backlog_md_from_env_listing() {
         let root = tmp_workspace();
         std::fs::write(root.join("backlog.md"), "# Backlog\n").unwrap();
@@ -263,7 +296,7 @@ mod tests {
         let out = render_env_block(&root);
         assert!(out.contains("Workspace root:"));
         assert!(out.contains(&root.display().to_string()));
-        assert!(out.contains("Platform: macOS"));
+        assert!(out.contains(&format!("Platform: {}\n", platform_name())));
     }
 
     #[test]

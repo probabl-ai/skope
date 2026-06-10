@@ -10,9 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{
-    classify_file_err, parse, require_active_plan, run_gated, xml_escape, ToolOutcome,
-};
+use super::{classify_file_err, parse, require_active_plan, run_gated, xml_escape, ToolOutcome};
 use crate::core::SessionHandle;
 use crate::files::{create, delete, edit, glob, grep, movefile, read};
 use crate::fs::journal::EntryKind;

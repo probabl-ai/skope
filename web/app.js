@@ -119,6 +119,8 @@ let debugCallCount = 0;
 // reads have their own counter.
 const filesTouched = new Map();
 const toolCounts = new Map();
+// Skills loaded via the `skill` tool: name -> { count, lastEntryId }.
+const skillsLoaded = new Map();
 const metrics = {
   tokensIn: 0,
   tokensOut: 0,
@@ -283,16 +285,6 @@ const renderPlanBody = () => {
       html += "</article>";
     }
     html += "</section>";
-  }
-
-  if (p.backlog && p.backlog.length) {
-    html += '<section class="plan-backlog"><h3>Backlog</h3><ul>';
-    for (const b of p.backlog) {
-      html += `<li><span class="plan-backlog-id">${escape(b.id)}</span>: <span class="md md-inline">${renderMarkdown(b.item)}</span>`;
-      if (b.source) html += ` <span class="muted">— ${escape(b.source)}</span>`;
-      html += "</li>";
-    }
-    html += "</ul></section>";
   }
 
   if (currentPlanWarnings && currentPlanWarnings.length) {
@@ -572,14 +564,52 @@ const setRunning = ({ cell, agent }) => {
 const refreshRunIndicators = () => {
   const agentOn = agentRunningInferred || agentRunning;
   const cellOn = runningCells.size > 0 || runningScripts.size > 0 || !!activeCellId;
-  agentStatusEl.classList.toggle("running", agentOn);
+  const disabled = !!agentDisabledReason;
+  agentStatusEl.classList.toggle("running", agentOn && !disabled);
+  agentStatusEl.classList.toggle("disabled", disabled);
   cellStatusEl.classList.toggle("running", cellOn);
-  agentStatusEl.querySelector('[data-role="state"]').textContent = agentOn
+  agentStatusEl.querySelector('[data-role="state"]').textContent = disabled
+    ? "disabled"
+    : agentOn
     ? "running"
     : "idle";
   cellStatusEl.querySelector('[data-role="state"]').textContent = cellOn
     ? "running"
     : "idle";
+};
+
+let agentDisabledReason = null;
+let agentNotice = null;
+const agentDisabledBannerEl = document.getElementById("agent-disabled-banner");
+const agentBannerBadgeEl = document.getElementById("agent-banner-badge");
+const agentDisabledReasonEl = document.getElementById("agent-disabled-reason");
+// One footer banner, two severities: red "agent disabled" (provider
+// nulled, runs fail fast) wins over the yellow rate-limit notice (agent
+// still configured, last run refused).
+const refreshBanner = () => {
+  if (agentDisabledReason) {
+    agentDisabledBannerEl.classList.remove("warn");
+    agentBannerBadgeEl.textContent = "agent disabled";
+    agentDisabledReasonEl.textContent = agentDisabledReason;
+    agentDisabledBannerEl.hidden = false;
+  } else if (agentNotice) {
+    agentDisabledBannerEl.classList.add("warn");
+    agentBannerBadgeEl.textContent = "rate limited";
+    agentDisabledReasonEl.textContent = agentNotice;
+    agentDisabledBannerEl.hidden = false;
+  } else {
+    agentDisabledBannerEl.hidden = true;
+    agentDisabledReasonEl.textContent = "";
+  }
+};
+const setAgentDisabled = (reason) => {
+  agentDisabledReason = reason || null;
+  refreshBanner();
+  refreshRunIndicators();
+};
+const setAgentNotice = (msg) => {
+  agentNotice = msg || null;
+  refreshBanner();
 };
 
 const send = (op) => {
@@ -825,9 +855,9 @@ const renderPlanEntry = (entry) => {
       case "plan_finished":
         return "plan finished";
       case "backlog_added":
-        return `backlog ${entry.id}`;
+        return `backlog ${entry.payload_id}`;
       case "backlog_dropped":
-        return `backlog ${entry.id} dropped`;
+        return `backlog ${entry.payload_id} dropped`;
       default:
         return entry.type;
     }
@@ -1473,6 +1503,14 @@ const recordMetrics = (entry) => {
       if (entry.decision === "deny") metrics.approvalsDenied += 1;
       else metrics.approvalsAllowed += 1;
       break;
+    case "skill_loaded": {
+      const prev = skillsLoaded.get(entry.name) || { count: 0 };
+      skillsLoaded.set(entry.name, {
+        count: prev.count + 1,
+        lastEntryId: entry.id,
+      });
+      break;
+    }
   }
 };
 
@@ -1582,6 +1620,48 @@ const refreshOverview = () => {
   }
   overviewBodyEl.appendChild(filesSection);
 
+  // Skills loaded.
+  const skillsSection = document.createElement("div");
+  skillsSection.className = "overview-section";
+  const sh = document.createElement("h4");
+  sh.textContent = `skills (${skillsLoaded.size})`;
+  skillsSection.appendChild(sh);
+  if (skillsLoaded.size === 0) {
+    const empty = document.createElement("div");
+    empty.className = "overview-empty";
+    empty.textContent = "no skills loaded yet";
+    skillsSection.appendChild(empty);
+  } else {
+    const sorted = Array.from(skillsLoaded.entries()).sort((a, b) =>
+      b[1].lastEntryId.localeCompare(a[1].lastEntryId),
+    );
+    for (const [name, info] of sorted) {
+      const row = document.createElement("div");
+      row.className = "skill-row";
+      row.title = name;
+      row.addEventListener("click", () => {
+        const target = document.getElementById(entryCardId(info.lastEntryId));
+        if (target) {
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
+          target.classList.add("flash");
+          setTimeout(() => target.classList.remove("flash"), 1200);
+        }
+      });
+      const nameEl = document.createElement("span");
+      nameEl.className = "name";
+      nameEl.textContent = name;
+      row.appendChild(nameEl);
+      if (info.count > 1) {
+        const c = document.createElement("span");
+        c.className = "count";
+        c.textContent = `×${info.count}`;
+        row.appendChild(c);
+      }
+      skillsSection.appendChild(row);
+    }
+  }
+  overviewBodyEl.appendChild(skillsSection);
+
   // Tools.
   const toolsSection = document.createElement("div");
   toolsSection.className = "overview-section";
@@ -1610,9 +1690,10 @@ const refreshOverview = () => {
 };
 
 // Normalise the wire form { id, ts, kind: { type, ... } } back to the
-// flat shape the renderers expect: { id, ts, type, ... }. We keep the
-// wire nested so inner payload fields (e.g. BacklogAdded.id="B1")
-// don't collide with the envelope's id (the entry ULID).
+// flat shape the renderers expect: { id, ts, type, ... }. The envelope
+// id/ts win: `id` is the entry ULID used for DOM anchors and overview
+// jumps. A payload id (e.g. BacklogAdded.id = "B1") moves to
+// `payload_id` so renderers can still label the card.
 const flattenEntry = (raw) => {
   if (!raw || typeof raw !== "object") return raw;
   const { id, ts, kind } = raw;
@@ -1620,7 +1701,9 @@ const flattenEntry = (raw) => {
     // Legacy or malformed shape — pass through.
     return raw;
   }
-  return { id, ts, ...kind };
+  const flat = { ...kind, id, ts };
+  if ("id" in kind) flat.payload_id = kind.id;
+  return flat;
 };
 
 const renderEntry = (rawEntry) => {
@@ -1796,6 +1879,10 @@ const renderEntry = (rawEntry) => {
     }
     case "cell_aborted": {
       runningCells.delete(entry.cell_id);
+      // If this was the cell we submitted, re-enable the send button —
+      // only cell_exec used to clear it, so an aborted cell wedged the
+      // composer until reconnect.
+      if (activeCellId === entry.cell_id) setRunning({ cell: null });
       refreshRunIndicators();
       entriesEl.appendChild(renderCellAborted(entry));
       setCount(count + 1);
@@ -2030,9 +2117,13 @@ const handleEvent = (ev) => {
       if (drawerOpen && drawerTab === "plan") renderPlanBody();
       if (drawerOpen) updateDrawerSummary();
       // If an approval modal is open and showing the read view, refresh it
-      // so a just-saved edit appears (approval stays pending).
+      // so a just-saved edit appears (approval stays pending). Prefer the
+      // markdown we already hold (the user's saved edit) — the structured
+      // fallback is lossy (drops Result/Refs/Reason) and must not
+      // overwrite it.
       if (activePlanApproval && planModalEditorEl.hidden) {
-        const md = planToMarkdownFallback();
+        const md =
+          lastPlanMarkdown.get(activePlanApproval) || planToMarkdownFallback();
         lastPlanMarkdown.set(activePlanApproval, md);
         showPlanModalReadView(md);
       }
@@ -2045,6 +2136,22 @@ const handleEvent = (ev) => {
       if (drawerOpen) updateDrawerSummary();
       break;
     case "subscribed":
+      break;
+    case "agent_provider_status": {
+      // Banner only when the daemon has actually disabled the agent —
+      // either no creds at boot or a Permanent probe error. Transient
+      // probe failures (timeout / 5xx / 429) leave the provider alive and
+      // `disabled=false`; showing "agent disabled" when prompts still
+      // work is a lie. Daemon owns the reason string
+      // (src/core/mod.rs::AGENT_DISABLED_HINT).
+      const reason = ev.disabled ? ev.error || "agent disabled" : null;
+      setAgentDisabled(reason);
+      break;
+    }
+    case "agent_rate_limited":
+      // Transcript card arrives via the journal `error` entry; this is
+      // the persistent footer notice until the user tries again.
+      setAgentNotice(ev.message || "rate limited");
       break;
     case "error":
       console.warn("server error:", ev);
@@ -2096,6 +2203,9 @@ const submit = () => {
     send({ op: "cell_run", cell_id: cellId, language: "python", code: text });
   } else {
     setRunning({ agent: true });
+    // A new prompt is the user saying "try again" — drop the
+    // rate-limit notice from the previous run.
+    setAgentNotice(null);
     send({ op: "agent_run", prompt: text });
   }
   input.value = "";

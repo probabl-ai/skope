@@ -79,7 +79,11 @@ async fn pending_approval_resolves_via_op() {
     assert!(saw_l2);
 
     // ApprovePermission for an unknown id is a silent no-op — verify
-    // the connection keeps working.
+    // the connection keeps working. Broadcast entries (e.g. the second
+    // AutonomyChanged journal write) may interleave ahead of the Pong:
+    // the select loop makes no ordering promise between broadcast and
+    // op responses, so skip non-Pong events instead of asserting on
+    // arrival order.
     send_op(
         &mut a,
         &Op::ApprovePermission {
@@ -89,11 +93,19 @@ async fn pending_approval_resolves_via_op() {
     )
     .await;
     send_op(&mut a, &Op::Ping).await;
-    match timeout(Duration::from_secs(2), next_event(&mut a)).await {
-        Ok(Event::Pong) => {}
-        Ok(other) => panic!("expected Pong, got {other:?}"),
-        Err(_) => panic!("timeout waiting for Pong"),
+    let mut saw_pong = false;
+    for _ in 0..8 {
+        match timeout(Duration::from_secs(2), next_event(&mut a)).await {
+            Ok(Event::Pong) => {
+                saw_pong = true;
+                break;
+            }
+            Ok(Event::JournalEntry { .. }) | Ok(Event::AutonomyChanged { .. }) => {}
+            Ok(other) => panic!("expected Pong, got {other:?}"),
+            Err(_) => panic!("timeout waiting for Pong"),
+        }
     }
+    assert!(saw_pong, "no Pong after ApprovePermission no-op");
 
     daemon.shutdown().await;
 }

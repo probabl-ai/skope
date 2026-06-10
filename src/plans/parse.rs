@@ -93,6 +93,7 @@ fn split_sections(src: &str) -> std::collections::BTreeMap<String, String> {
 }
 
 fn parse_status(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
+    let mut saw_goal = false;
     for raw in body.lines() {
         let line = raw.trim();
         let Some(rest) = line.strip_prefix("- ") else {
@@ -104,16 +105,22 @@ fn parse_status(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
         let key = key.trim().trim_matches('*').trim().to_ascii_lowercase();
         let val = val.trim().to_string();
         match key.as_str() {
-            "goal" => plan.goal = val,
+            "goal" => {
+                // `—` is the render placeholder for an empty goal; clean
+                // it so the round-trip restores the empty string.
+                plan.goal = clean_field(&val);
+                saw_goal = true;
+            }
             "created" => plan.created_at = val,
             "approved" => plan.approved_at = val,
             "finished" => {
-                // "Finished: <ts> — <summary>" OR just "Finished: <summary>".
-                plan.finished = !val.is_empty();
-                plan.finish_summary = match val.split_once(" — ") {
-                    Some((_, summary)) => summary.trim().to_string(),
-                    None => val,
-                };
+                // The writer only emits `- Finished: <summary or —>` for
+                // finished plans, so the key's presence is the flag. The
+                // value is the summary verbatim (no `ts — summary` form;
+                // splitting on ` — ` here used to truncate summaries
+                // that legitimately contain an em-dash).
+                plan.finished = true;
+                plan.finish_summary = clean_field(&val);
             }
             "active step" | "progress" => {
                 // Derived fields; ignored on read so they stay in sync
@@ -125,7 +132,7 @@ fn parse_status(body: &str, plan: &mut Plan, warnings: &mut Vec<PlanWarning>) {
             )),
         }
     }
-    if plan.goal.is_empty() {
+    if !saw_goal {
         warnings.push(PlanWarning::new("status", "missing `Goal:` line"));
     }
 }
@@ -212,10 +219,9 @@ impl StepBuf {
                 "reason" => reason = value,
                 "commit" => commit_sha = value,
                 "sync" => sync_commit_sha = value,
-                other => warnings.push(PlanWarning::new(
-                    format!("step:{}", self.id),
-                    format!("ignored unknown field `{other}`"),
-                )),
+                // extract_fields only emits STEP_FIELD_KEYS; unknown bold
+                // lines stay inside the surrounding field's value.
+                _ => {}
             }
         }
 
@@ -271,8 +277,17 @@ impl StepBuf {
     }
 }
 
-/// Find `**Key:** value` lines (value may span multiple lines until the
-/// next bold field). Returns lowercase keys.
+/// The step fields the writer emits. Only these start a new field in
+/// `extract_fields`; any other `**Word:** …` line is treated as content
+/// of the field above it, so bold prose inside a multi-line value (a
+/// model writing `**Note:** be careful`) no longer splits the document
+/// and silently drops data on the next save.
+const STEP_FIELD_KEYS: [&str; 8] = [
+    "question", "method", "risks", "result", "refs", "reason", "commit", "sync",
+];
+
+/// Find `**Key:** value` lines for known keys (value may span multiple
+/// lines until the next known bold field). Returns lowercase keys.
 fn extract_fields(body: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
@@ -280,7 +295,8 @@ fn extract_fields(body: &str) -> Vec<(String, String)> {
         let trimmed = line.trim_start();
         let new_field = trimmed
             .strip_prefix("**")
-            .and_then(|s| s.find(":**").map(|i| (&s[..i], &s[i + 3..])));
+            .and_then(|s| s.find(":**").map(|i| (&s[..i], &s[i + 3..])))
+            .filter(|(key, _)| STEP_FIELD_KEYS.contains(&key.trim().to_ascii_lowercase().as_str()));
         if let Some((key, val)) = new_field {
             if let Some((k, v)) = current.take() {
                 out.push((k, v));
@@ -423,10 +439,13 @@ mod tests {
 
     #[test]
     fn parses_finished_line() {
+        // The whole value is the summary, verbatim — including em-dashes.
+        // (An older grammar assumed `<ts> — <summary>` and truncated
+        // summaries containing ` — `; the writer never emits that form.)
         let src = r#"# Plan
 ## Status
 - Goal: x
-- Finished: 2026-05-25T13:00:00Z — baseline done, AUC 0.82
+- Finished: baseline done — AUC 0.82
 ## Steps
 ### 01_a — done
 **Question:** q
@@ -436,6 +455,6 @@ mod tests {
 "#;
         let res = parse(src);
         assert!(res.plan.finished);
-        assert_eq!(res.plan.finish_summary, "baseline done, AUC 0.82");
+        assert_eq!(res.plan.finish_summary, "baseline done — AUC 0.82");
     }
 }

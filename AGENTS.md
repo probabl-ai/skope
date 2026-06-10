@@ -21,9 +21,10 @@ actually diverge from this one.
 - Stack and dependency versions live in `Cargo.toml`, `Cargo.lock`, and
   `package.json` — do not duplicate them in docs.
 - Do not add features that aren't in a design doc.
-- Target platform for v0 is **macOS dev only**; Linux production hardening
-  comes later. Do not add Linux-only code paths to the hot path without a
-  macOS fallback.
+- v0 targets **macOS and Linux dev**; CI runs on both and must stay green.
+  Linux is the production target (sandbox hardening comes later — see
+  `design/core-ideas.md`). Do not add Linux-only code paths to the hot path
+  without a macOS fallback.
 - Rust toolchain is **stable**; do not require nightly features.
 
 ## Rust

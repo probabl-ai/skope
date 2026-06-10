@@ -92,6 +92,7 @@ impl BoundedAccumulator {
         // elided. Trim only on a `\n` boundary to keep the marker neat.
         let bytes = rest.as_bytes();
         self.tail.extend(bytes.iter().copied());
+        let mut trimmed_mid_line = false;
         while self.tail.len() > half {
             let popped = self.tail.pop_front();
             match popped {
@@ -99,14 +100,19 @@ impl BoundedAccumulator {
                     self.elided_bytes += 1;
                     if b == b'\n' {
                         self.elided_lines += 1;
+                        trimmed_mid_line = false;
+                    } else {
+                        trimmed_mid_line = true;
                     }
                 }
                 None => break,
             }
         }
         // Align the tail start to the next `\n` so the spliced output
-        // never starts mid-line.
-        if self.elided_bytes > 0 {
+        // never starts mid-line — but only when THIS push's trim left it
+        // mid-line. A sticky "ever elided" check here used to shave one
+        // line off the tail on every subsequent push.
+        if trimmed_mid_line {
             while let Some(&first) = self.tail.front() {
                 if first == b'\n' {
                     self.tail.pop_front();
@@ -307,8 +313,25 @@ pub enum LiveEvent {
     AgentProviderStatus {
         configured: bool,
         ok: bool,
+        /// True when the daemon has nulled out the provider and any
+        /// `AgentRun` will fail — either no creds at boot, or a Permanent
+        /// validation error. Transient probe failures leave `disabled=false`
+        /// because the provider stays alive and stream() works.
+        disabled: bool,
         model: String,
         error: Option<String>,
+    },
+    /// The agent run stopped because the provider's rate or usage limit
+    /// won't lift soon. Ephemeral notice for a banner; the agent-sourced
+    /// journal `Error` entry is the durable record. Deliberately NOT
+    /// cached for late subscribers (unlike `AgentProviderStatus`) — the
+    /// journal replay carries the transcript card, and a stale "rate
+    /// limited" banner after the reset would be a lie.
+    AgentRateLimited {
+        message: String,
+        /// Unix seconds when the provider says the limit resets.
+        resets_at: Option<u64>,
+        retry_after_secs: Option<u64>,
     },
     /// The agent loop hit its per-window iteration cap and soft-reset.
     /// See `design/22-turn-budget.md`.
@@ -614,6 +637,13 @@ impl SessionHandle {
                             actor: "auto".into(),
                         })
                         .await?;
+                        // Mirror the resolved path: without this, every
+                        // connected UI keeps showing the stale approval
+                        // card after the prompt is cancelled.
+                        self.emit_live(LiveEvent::PermissionResolved {
+                            request_id,
+                            decision: PermissionDecisionKind::Deny,
+                        });
                         return Ok(PermissionOutcome::Denied {
                             reason: "approval cancelled".into(),
                         });
@@ -1143,7 +1173,7 @@ impl SessionHandle {
             .map_err(|e| anyhow::anyhow!("find python: {e}"))?;
         let workspace_root = self.inner.workspace.root().to_path_buf();
 
-        let handle =
+        let (handle, mut sub) =
             ScriptHandle::spawn(&python, &workspace_root, path.clone(), args.clone()).await?;
         let script_id = handle.script_id().to_string();
 
@@ -1154,7 +1184,6 @@ impl SessionHandle {
         })
         .await?;
 
-        let mut sub = handle.subscribe();
         {
             let mut slot = self.inner.current_script.lock().await;
             *slot = Some(handle.clone());
@@ -1194,12 +1223,21 @@ impl SessionHandle {
                     std::future::pending::<()>().await;
                 }
             };
-            let timeout_fut = tokio::time::sleep_until(timeout_at.into());
-            let cancel_fut = async {
-                if let Some(n) = &cancel_notify {
-                    n.notified().await;
-                } else {
+            // One-shot arms: after the timeout (or cancel) has fired
+            // once and shutdown escalation has run, go pending instead
+            // of re-firing on every loop iteration. The `Done` envelope
+            // from the wait driver — or `Closed` once the drivers exit —
+            // terminates the loop.
+            let timeout_fut = async {
+                if timed_out {
                     std::future::pending::<()>().await;
+                }
+                tokio::time::sleep_until(timeout_at.into()).await;
+            };
+            let cancel_fut = async {
+                match &cancel_notify {
+                    Some(n) if !aborted => n.notified().await,
+                    _ => std::future::pending::<()>().await,
                 }
             };
 
@@ -1244,20 +1282,33 @@ impl SessionHandle {
                     continue;
                 }
                 Err(RecvError::Closed) => {
-                    // Supervisor died before emitting Done. Flush
-                    // pending live chunks and record an abort.
+                    // Supervisor died before emitting Done. Clear the
+                    // cancel slot before the fallible append so an
+                    // append error can't leave a stale handle for
+                    // cancel_script to signal at a dead pid.
+                    {
+                        let mut slot = self.inner.current_script.lock().await;
+                        *slot = None;
+                    }
+                    // Flush pending live chunks and record an abort.
                     self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
                     self.append(EntryKind::ScriptAborted {
                         script_id: script_id.clone(),
                         reason: "supervisor channel closed".into(),
                     })
                     .await?;
-                    let mut slot = self.inner.current_script.lock().await;
-                    *slot = None;
                     return Ok(None);
                 }
             }
         };
+
+        // Terminal envelope received: the script can no longer be
+        // cancelled. Clear the slot before the fallible work below so
+        // an error path can't leave a stale handle behind.
+        {
+            let mut slot = self.inner.current_script.lock().await;
+            *slot = None;
+        }
 
         // Drain remaining coalescer buffers post-Done so the UI sees the
         // last bytes before the finalized script_exec card.
@@ -1310,10 +1361,6 @@ impl SessionHandle {
                 envelope: Box::new(envelope.clone()),
             })
             .await?;
-        {
-            let mut slot = self.inner.current_script.lock().await;
-            *slot = None;
-        }
         Ok(Some(ScriptRunResult {
             envelope,
             entry_id: entry.id,
@@ -1489,6 +1536,29 @@ mod tests {
             out.contains("bytes /") && out.contains("lines elided"),
             "marker should report both counts: {out}"
         );
+    }
+
+    #[test]
+    fn bounded_accumulator_tail_is_stable_after_first_elision() {
+        // Regression: a sticky "ever elided" check made every push after
+        // the first overflow re-align the tail to the next newline, even
+        // when that push trimmed nothing — eroding the tail one line per
+        // push and inflating the elided counters.
+        let mut acc = BoundedAccumulator::new(20); // half = 10
+        acc.push("0123456789"); // fills the head exactly
+        acc.push("AAAA\nBBBB\n"); // tail at capacity, no elision yet
+        acc.push("CCCC\n"); // overflow: trims "AAAA\n", ends on `\n`
+        assert_eq!(acc.elided_bytes, 5);
+        acc.push("x\n"); // overflow: trims "BB" mid-line, aligns "BB\n"
+        assert_eq!(acc.elided_bytes, 10);
+        // This push fits in the tail budget; nothing may be elided.
+        acc.push("yz\n");
+        assert_eq!(
+            acc.elided_bytes, 10,
+            "in-budget push after elision must not erode the tail"
+        );
+        let out = acc.finalize();
+        assert!(out.ends_with("CCCC\nx\nyz\n"), "tail eroded: {out:?}");
     }
 
     #[test]

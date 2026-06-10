@@ -76,6 +76,15 @@ pub struct Snapshot {
     pub agent_running: bool,
     pub cell_running: bool,
     pub footer_note: Option<String>,
+    /// Set when the agent provider is unavailable (no credentials, or the
+    /// startup probe failed). Surfaced as a persistent red banner above the
+    /// composer and an indicator in the status line, so a `/run` attempt
+    /// never silently no-ops.
+    pub agent_disabled: Option<String>,
+    /// Transient yellow notice (provider rate/usage limit). Unlike
+    /// `agent_disabled` the agent is still configured — the user may
+    /// switch model or wait for the reset. Cleared on the next prompt.
+    pub agent_notice: Option<String>,
 }
 
 /// In-memory state for the TUI.
@@ -118,6 +127,11 @@ pub struct App {
     /// True until the initial `Subscribed` event arrives (so the
     /// status bar can show `replaying…`).
     pub replaying: bool,
+    /// Entry ids already applied. Subscribe replays the journal and the
+    /// broadcast redelivers anything appended in between, so the same
+    /// entry can arrive twice; without dedupe the transcript shows
+    /// duplicate rows and `running_cells` double-pushes.
+    pub seen_entry_ids: std::collections::HashSet<String>,
 }
 
 impl Default for App {
@@ -140,6 +154,7 @@ impl Default for App {
             last_ctrl_c_at: None,
             should_quit: false,
             replaying: true,
+            seen_entry_ids: Default::default(),
         }
     }
 }
@@ -352,16 +367,25 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.snapshot.backlog = Some(backlog.clone());
         }
         Event::AgentProviderStatus {
-            configured,
-            ok,
-            error,
-            ..
+            disabled, error, ..
         } => {
-            if *configured && !*ok {
-                app.snapshot.footer_note = error
-                    .clone()
-                    .or_else(|| Some("agent disabled (provider probe failed)".into()));
-            }
+            // Show the "agent disabled" hint only when the daemon actually
+            // nulled the provider (no creds at boot or a Permanent probe
+            // error). Transient probe failures leave `disabled=false` —
+            // the provider is still alive, `AgentRun` still works, and we
+            // don't want a misleading red banner. Daemon owns the
+            // user-facing text via `core::AGENT_DISABLED_HINT`.
+            app.snapshot.agent_disabled = if *disabled {
+                Some(error.clone().unwrap_or_else(|| "agent disabled".into()))
+            } else {
+                None
+            };
+        }
+        Event::AgentRateLimited { message, .. } => {
+            // The journal Error entry carries the transcript card; this
+            // notice keeps the condition visible above the composer
+            // until the user tries again.
+            app.snapshot.agent_notice = Some(message.clone());
         }
         Event::AgentTurnBudgetReset { .. } | Event::AgentTurnBudgetExhausted { .. } => {
             // Surfaced via the corresponding journal entry; nothing
@@ -372,14 +396,17 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             // authoritative; surface a footer note so the user knows
             // the live view may be ahead/behind. A future client can
             // re-Subscribe with `from: last_entry_id` to catch up.
-            app.snapshot.footer_note =
-                Some(format!("[lagged on {stream} ({skipped} skipped)]"));
+            app.snapshot.footer_note = Some(format!("[lagged on {stream} ({skipped} skipped)]"));
         }
     }
     true
 }
 
 fn apply_entry(app: &mut App, entry: &Entry) {
+    // Replay + broadcast can deliver the same entry twice; apply once.
+    if !app.seen_entry_ids.insert(entry.id.clone()) {
+        return;
+    }
     match &entry.kind {
         EntryKind::AgentText { .. } => {
             // The streamed agent text is now finalized; drop the live
@@ -425,6 +452,16 @@ fn apply_entry(app: &mut App, entry: &Entry) {
         EntryKind::AgentTurn { .. } => {
             app.snapshot.agent_running = false;
         }
+        // A run can also end without an AgentTurn: a failed journal
+        // append aborts the loop and the daemon journals an agent-sourced
+        // Error instead. Without this the status line shows
+        // "agent: running" until the next run.
+        EntryKind::Error { source, .. } if source.as_deref() == Some("agent") => {
+            app.snapshot.agent_running = false;
+        }
+        EntryKind::TurnBudgetExhausted { .. } => {
+            app.snapshot.agent_running = false;
+        }
         _ => {}
     }
     app.entries.push(entry.clone());
@@ -436,6 +473,9 @@ impl App {
     /// in-flight (until an `agent_turn` entry says otherwise).
     pub fn mark_agent_started(&mut self) {
         self.snapshot.agent_running = true;
+        // A new prompt is the user saying "try again" — drop any
+        // rate-limit notice from the previous run.
+        self.snapshot.agent_notice = None;
     }
 
     pub fn mark_cell_started(&mut self) {
@@ -631,6 +671,52 @@ mod tests {
             },
         );
         assert!(!app.snapshot.cell_running, "script end clears cell status");
+    }
+
+    #[test]
+    fn duplicate_entries_are_applied_once() {
+        // Subscribe replays the journal and the broadcast can redeliver
+        // an entry appended in between; the reducer must dedupe by id.
+        let mut app = App::default();
+        let e = entry(EntryKind::CellStarted {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "1+1".into(),
+        });
+        let ev = Event::JournalEntry { entry: Box::new(e) };
+        apply_event(&mut app, &ev);
+        apply_event(&mut app, &ev);
+        assert_eq!(app.entries.len(), 1, "duplicate transcript row");
+        assert_eq!(app.running_cells.len(), 1, "double-pushed running cell");
+    }
+
+    #[test]
+    fn agent_sourced_error_clears_agent_running() {
+        let mut app = App::default();
+        app.mark_agent_started();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::Error {
+                    message: "agent run failed: boom".into(),
+                    source: Some("agent".into()),
+                })),
+            },
+        );
+        assert!(!app.snapshot.agent_running, "stuck on agent: running");
+
+        // Non-agent errors must not clear the flag.
+        app.mark_agent_started();
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::Error {
+                    message: "kernel hiccup".into(),
+                    source: Some("kernel".into()),
+                })),
+            },
+        );
+        assert!(app.snapshot.agent_running);
     }
 
     #[test]

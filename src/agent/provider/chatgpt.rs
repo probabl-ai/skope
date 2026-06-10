@@ -21,11 +21,10 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, warn};
 
 use super::chatgpt_auth::ChatGptAuth;
-use super::http::{classify_http_status, classify_send_error, classify_validate_status};
+use super::http::{classify_http_status, classify_send_error};
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
 use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
 
-const VALIDATE_TIMEOUT_SECS: u64 = 10;
 const ORIGINATOR: &str = "codex_cli_rs";
 const OPENAI_BETA: &str = "responses=experimental";
 
@@ -62,12 +61,13 @@ impl ChatGptProvider {
 
     /// Acquire current credentials, refreshing if needed. Returns
     /// `(access_token, account_id)` cloned out from under the lock.
+    /// Refresh errors carry their own transient/permanent classification
+    /// (see `ChatGptAuth::refresh_if_needed`).
     async fn current_creds(&self) -> Result<(String, String), ProviderError> {
         let mut guard = self.auth.lock().await;
         guard
             .refresh_if_needed(&self.client, &self.auth_base_url)
-            .await
-            .map_err(|e| ProviderError::Permanent(format!("refresh chatgpt token: {e}")))?;
+            .await?;
         Ok((guard.access_token.clone(), guard.account_id.clone()))
     }
 }
@@ -133,49 +133,21 @@ impl Provider for ChatGptProvider {
     }
 
     async fn validate(&self) -> Result<(), ProviderError> {
-        let (access_token, account_id) = self.current_creds().await?;
-        let body = serde_json::json!({
-            "model": self.model,
-            "instructions": "",
-            "input": [{
-                "type": "message",
-                "role": "user",
-                "content": [{ "type": "input_text", "text": "ping" }],
-            }],
-            "stream": false,
-            "store": false,
-            "max_output_tokens": 1,
-        });
-
-        let resp = match tokio::time::timeout(
-            std::time::Duration::from_secs(VALIDATE_TIMEOUT_SECS),
-            self.client
-                .post(&self.responses_url)
-                .bearer_auth(&access_token)
-                .header("chatgpt-account-id", &account_id)
-                .header("OpenAI-Beta", OPENAI_BETA)
-                .header("originator", ORIGINATOR)
-                .header("session_id", &self.session_id)
-                .header("content-type", "application/json")
-                .json(&body)
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => return Err(classify_send_error(&e)),
-            Err(_) => {
-                return Err(ProviderError::Transient(format!(
-                    "validate timed out after {VALIDATE_TIMEOUT_SECS}s",
-                )));
-            }
-        };
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-        let body_text = resp.text().await.unwrap_or_default();
-        Err(classify_validate_status(status, &body_text))
+        // The official codex_cli_rs does NOT preflight /responses. Every
+        // attempt we made to mirror that endpoint with a "ping" probe
+        // drifted from stream()'s real request — stream:false,
+        // max_output_tokens, intermittent transient timeouts — and the
+        // daemon kept reporting the agent disabled while real prompts
+        // worked fine. The only meaningful boot check is "is the OAuth
+        // token usable"; current_creds() proves that via refresh_if_needed,
+        // whose errors carry transient/permanent classification: a
+        // definitive token rejection disables the agent via
+        // run_provider_validation's Permanent arm, while a network blip
+        // is inconclusive and keeps the provider configured. Bad model /
+        // account / backend state surfaces on the user's first prompt,
+        // same place official Codex surfaces it.
+        self.current_creds().await?;
+        Ok(())
     }
 
     async fn stream(
@@ -241,8 +213,9 @@ impl Provider for ChatGptProvider {
                 continue;
             }
             if !status.is_success() {
+                let headers = resp.headers().clone();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(classify_http_status(status, &body));
+                return Err(classify_http_status(status, &headers, &body));
             }
 
             return consume_stream(resp, events).await;
@@ -288,7 +261,9 @@ async fn consume_stream(
                     continue;
                 }
             };
-            let Some(data) = sse_data(block) else { continue };
+            let Some(data) = sse_data(block) else {
+                continue;
+            };
             if data.trim().is_empty() {
                 continue;
             }
@@ -357,7 +332,9 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.added" => {
-            let Some(item) = value.get("item") else { return Ok(()) };
+            let Some(item) = value.get("item") else {
+                return Ok(());
+            };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
                 return Ok(());
@@ -393,10 +370,7 @@ async fn handle_sse_data(
             );
         }
         "response.function_call_arguments.delta" => {
-            let item_id = value
-                .get("item_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or("");
+            let item_id = value.get("item_id").and_then(|s| s.as_str()).unwrap_or("");
             if let Some(delta) = value.get("delta").and_then(|d| d.as_str()) {
                 if let Some(t) = tools.get_mut(item_id) {
                     t.args_buf.push_str(delta);
@@ -404,7 +378,9 @@ async fn handle_sse_data(
             }
         }
         "response.output_item.done" => {
-            let Some(item) = value.get("item") else { return Ok(()) };
+            let Some(item) = value.get("item") else {
+                return Ok(());
+            };
             let item_ty = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if item_ty != "function_call" {
                 return Ok(());
@@ -505,13 +481,34 @@ async fn handle_sse_data(
             *done_sent = true;
         }
         "response.failed" | "error" => {
-            let msg = value
-                .get("error")
+            let err = value.get("error");
+            let msg = err
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
                 .unwrap_or("response.failed");
             warn!(error = %msg, "chatgpt response failed");
-            *stop_reason = Some("failed".into());
+            // The backend delivers usage-limit errors inside the SSE
+            // stream after a 200 — same envelope as a 429 body. Surface
+            // those as RateLimited so the retry layer can honor (or
+            // refuse) the advertised reset instead of blind backoff.
+            if let Some(info) = err.and_then(|e| {
+                super::http::rate_limit_from_error_value(e, crate::agent::provider::unix_now())
+            }) {
+                let is_limit = matches!(
+                    info.kind.as_deref(),
+                    Some("usage_limit_reached" | "rate_limit_exceeded" | "insufficient_quota")
+                ) || info.resets_at.is_some();
+                if is_limit {
+                    return Err(ProviderError::RateLimited(info));
+                }
+            }
+            // Surface as an error so the retry layer fires and, past its
+            // attempts, the run loop journals a visible provider error.
+            // Returning Ok here would make a failed response look like a
+            // completed turn and the agent would silently stop mid-task.
+            return Err(ProviderError::Transient(format!(
+                "chatgpt response failed: {msg}"
+            )));
         }
         _ => {
             // Other events (response.created, response.in_progress,
@@ -698,6 +695,69 @@ mod tests {
                 assert_eq!(input, serde_json::json!({"action": "list"}));
             }
             other => panic!("expected ToolUse, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_failed_surfaces_as_provider_error() {
+        // Regression: response.failed used to be swallowed (Ok with
+        // stop_reason="failed"), so a failed response looked like a
+        // completed turn and the retry layer never fired.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools = HashMap::new();
+        let mut order = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        let mut done = false;
+        let err = handle_sse_data(
+            r#"{"type":"response.failed","error":{"message":"rate limited"}}"#,
+            &tx,
+            &mut tools,
+            &mut order,
+            &mut it,
+            &mut ot,
+            &mut sr,
+            &mut done,
+        )
+        .await
+        .expect_err("response.failed must surface as an error");
+        match err {
+            ProviderError::Transient(msg) => assert!(msg.contains("rate limited"), "{msg}"),
+            other => panic!("expected Transient, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_failed_with_usage_limit_surfaces_rate_limited() {
+        // The codex backend can deliver the usage-limit error inside the
+        // SSE stream after a 200; it must carry the reset timing so the
+        // retry loop fails fast instead of backing off blindly.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools = HashMap::new();
+        let mut order = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        let mut done = false;
+        let err = handle_sse_data(
+            r#"{"type":"response.failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":2548164}}"#,
+            &tx,
+            &mut tools,
+            &mut order,
+            &mut it,
+            &mut ot,
+            &mut sr,
+            &mut done,
+        )
+        .await
+        .expect_err("usage limit must surface as an error");
+        match err {
+            ProviderError::RateLimited(info) => {
+                assert_eq!(info.kind.as_deref(), Some("usage_limit_reached"));
+                assert!(info.resets_at.is_some());
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
         }
     }
 

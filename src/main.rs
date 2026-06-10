@@ -318,9 +318,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     // wants a remote daemon, they have to come back with explicit
     // intent — for now we just fail loud at startup.
     if !tcp_bind.ip().is_loopback() {
-        anyhow::bail!(
-            "--http must bind to a loopback address (127.0.0.1 or ::1); got {tcp_bind}",
-        );
+        anyhow::bail!("--http must bind to a loopback address (127.0.0.1 or ::1); got {tcp_bind}",);
     }
     let result = runtime.block_on(async move {
         let shutdown = async {
@@ -437,9 +435,7 @@ fn detect_available_provider() -> Option<ProviderKind> {
 }
 
 fn env_nonempty(name: &str) -> bool {
-    std::env::var(name)
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
+    std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
 }
 
 fn build_anthropic(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
@@ -469,10 +465,10 @@ fn openai_api_key() -> Result<String> {
     }
     let path = config::auth_file(ProviderKind::OpenAi);
     if path.exists() {
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("read {}", path.display()))?;
-        let v: serde_json::Value = serde_json::from_str(&raw)
-            .with_context(|| format!("parse {}", path.display()))?;
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
         if let Some(k) = v.get("api_key").and_then(|s| s.as_str()) {
             if !k.is_empty() {
                 return Ok(k.to_string());
@@ -485,11 +481,7 @@ fn openai_api_key() -> Result<String> {
     );
 }
 
-fn build_chatgpt(
-    model: &str,
-    base_url: &str,
-    cfg: &SkopeConfig,
-) -> Result<Arc<dyn Provider>> {
+fn build_chatgpt(model: &str, base_url: &str, cfg: &SkopeConfig) -> Result<Arc<dyn Provider>> {
     let auth = ChatGptAuth::load().context("load ChatGPT credentials")?;
     let auth_base_url = config::resolve_chatgpt_auth_base_url(None, cfg);
     Ok(Arc::new(

@@ -48,8 +48,11 @@ where
             }
         };
 
+        // No `biased`: under sustained broadcast/live traffic (agent
+        // streaming) a biased poll order would starve inbound ops —
+        // including AgentCancel, the one op the user needs exactly when
+        // output is heaviest. Random polling keeps every arm live.
         tokio::select! {
-            biased;
             broadcast_msg = next_broadcast => {
                 match broadcast_msg {
                     Some(Ok(entry)) => {
@@ -161,10 +164,9 @@ where
             send_event(writer, &ev).await?;
         }
         Message::Ping(p) => {
-            if writer.send(Message::Pong(p)).await.is_err() {
-                // Socket is dead; disconnect instead of looping on it.
-                return Ok(false);
-            }
+            // Pong failure means the socket is dead; disconnect
+            // instead of looping on it.
+            return Ok(writer.send(Message::Pong(p)).await.is_ok());
         }
         Message::Close(_) => {
             debug!("close frame received");
