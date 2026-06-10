@@ -485,6 +485,31 @@ fn note(app: &mut App, msg: &str) -> Action {
     Action::Repaint
 }
 
+/// Every slash command, for `/help` and the live composer hint.
+pub const SLASH_COMMANDS: &[&str] = &[
+    "sessions", "session", "new", "reset", "clear", "status", "plan", "backlog", "auto", "cancel",
+    "show", "allow", "deny", "help", "quit", "exit",
+];
+
+/// Commands whose name starts with what the user has typed after `/`.
+/// Display-only (the composer shows these as a dim hint). Returns empty
+/// once a space is typed — the command word is complete.
+pub fn slash_suggestions(buffer: &str) -> Vec<&'static str> {
+    let Some(rest) = buffer.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if rest.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let rest = rest.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| c.starts_with(&rest))
+        .take(6)
+        .collect()
+}
+
 /// Help text printed by `/help`. Returned by the app loop as a footer
 /// note for now; pretty rendering is a follow-up.
 pub fn help_text() -> &'static str {
@@ -826,5 +851,29 @@ mod tests {
         let mut app = App::default();
         let a = dispatch(&mut app, kc(KeyCode::Char('l'), KeyModifiers::CONTROL));
         assert_eq!(a, Action::ForceRedraw);
+    }
+
+    #[test]
+    fn slash_clear_clears_transcript() {
+        let mut app = App::default();
+        app.composer.insert_str("/clear");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::ClearTranscript);
+    }
+
+    #[test]
+    fn slash_suggestions_prefix_match() {
+        // `/s` matches sessions, session, status, show (in command order).
+        let s = slash_suggestions("/s");
+        assert!(s.contains(&"sessions"));
+        assert!(s.contains(&"session"));
+        assert!(s.contains(&"status"));
+        assert!(s.contains(&"show"));
+        // A full word + space: no suggestions (command is complete).
+        assert!(slash_suggestions("/auto ").is_empty());
+        // Not a slash command at all.
+        assert!(slash_suggestions("hello").is_empty());
+        // Unique prefix.
+        assert_eq!(slash_suggestions("/res"), vec!["reset"]);
     }
 }

@@ -10,7 +10,16 @@
   <body>
     <header>
       <strong>skope</strong>
-      <span id="session">—</span>
+      <div class="session-menu">
+        <button type="button" id="session-btn" class="header-btn session-btn" title="Switch session" aria-haspopup="true" aria-expanded="false">
+          <span id="session">—</span><span class="caret">▾</span>
+        </button>
+        <div id="session-pop" class="session-pop" hidden>
+          <button type="button" id="session-new" class="session-row session-new">+ New session</button>
+          <div class="session-sep"></div>
+          <div id="session-list"></div>
+        </div>
+      </div>
       <span id="status" class="status disconnected">disconnected</span>
       <span id="count">0 entries</span>
       <span id="agent-status" class="run-status">agent: <span class="run-state" data-role="state">idle</span></span>
@@ -19,6 +28,7 @@
         <button type="button" class="autonomy active" data-level="L2" aria-selected="true" title="Default: prompt on dangerous actions">L2</button>
         <button type="button" class="autonomy" data-level="L3" aria-selected="false" title="Yolo: no prompts inside the allow-list">L3</button>
       </span>
+      <button type="button" id="kernel-reset" class="header-btn" title="Restart the Python kernel — in-memory state is lost">⟳ kernel</button>
       <button type="button" id="plan-toggle" class="header-btn" title="Show current session plan">plan</button>
       <button type="button" id="backlog-toggle" class="header-btn" title="Show workspace backlog">backlog</button>
       <button type="button" id="overview-toggle" class="header-btn" title="Show agent overview (files touched, tokens, tools)">overview</button>
@@ -91,6 +101,8 @@
         </div>
       </form>
     </footer>
+
+    <div id="toast" class="toast" hidden></div>
 
     <script src="/vendor/marked.min.js"></script>
     <script src="/vendor/highlight.min.js"></script>

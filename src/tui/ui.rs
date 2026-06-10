@@ -515,7 +515,24 @@ fn paint_composer(
     line.push(Span::styled(prompt_style, prompt));
     line.push(Span::plain(composer.buffer.clone()));
 
-    if let Some(note) = footer_note {
+    // While typing a slash command, show matching commands as a dim hint
+    // on the right (display-only). It takes precedence over the footer note
+    // since the user is mid-command.
+    let suggestions = crate::tui::input::slash_suggestions(&composer.buffer);
+    if !suggestions.is_empty() {
+        let hint = suggestions
+            .iter()
+            .map(|c| format!("/{c}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let used = line.width();
+        let hint_w = hint.chars().count() + 3;
+        if cols > used + hint_w + 4 {
+            let pad = cols.saturating_sub(used + hint_w);
+            line.push(Span::plain(" ".repeat(pad)));
+            line.push(Span::styled(Style::Dim, format!(" · {hint}")));
+        }
+    } else if let Some(note) = footer_note {
         // pad to right side
         let used = line.width();
         let note_w = note.chars().count() + 3; // " · "
@@ -610,6 +627,14 @@ fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
     // Streaming agent placeholder (replaced on `agent_text` arrival).
     if let Some(text) = &app.streaming_agent {
         blocks.push(render::streaming_lines(text));
+    }
+
+    // Fresh, settled session with nothing to show: a quiet hint.
+    if blocks.is_empty() && !app.replaying {
+        blocks.push(vec![Line::from_styled(
+            Style::Dim,
+            "new session — type a prompt · /sessions to switch · /help".to_string(),
+        )]);
     }
 
     assemble_blocks(blocks, cols)

@@ -90,11 +90,24 @@ const planModalSubEl = document.getElementById("plan-modal-sub");
 const planModalCloseEl = document.getElementById("plan-modal-close");
 const agentStatusEl = document.getElementById("agent-status");
 const cellStatusEl = document.getElementById("cell-status");
+const sessionBtn = document.getElementById("session-btn");
+const sessionPopEl = document.getElementById("session-pop");
+const sessionListEl = document.getElementById("session-list");
+const sessionNewEl = document.getElementById("session-new");
+const kernelResetBtn = document.getElementById("kernel-reset");
+const toastEl = document.getElementById("toast");
 
 let socket = null;
 let count = 0;
 let activeCellId = null;
 let agentRunning = false;
+// Current session id (for the picker's active marker + the tab title).
+let currentSessionId = null;
+// Last journal entry id seen (reserved for resume; v0 replays from null).
+let lastEntryId = null;
+// Sessions delivered by the most recent session_list reply.
+let sessionsCache = [];
+let sessionPopOpen = false;
 // Journal-derived running state, correct for every connected client (the
 // daemon broadcasts the driving entries to all). Mirrors the TUI's model:
 // agent runs between `user_intent` and `agent_turn`; a cell runs between
@@ -409,6 +422,7 @@ const openPlanModal = (requestId, tool, markdown) => {
 planModalCloseEl.addEventListener("click", () => closePlanModal());
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !planModalEl.hidden) closePlanModal();
+  if (e.key === "Escape" && sessionPopOpen) closeSessionPop();
 });
 
 const applyDrawer = () => {
@@ -576,6 +590,7 @@ const refreshRunIndicators = () => {
   cellStatusEl.querySelector('[data-role="state"]').textContent = cellOn
     ? "running"
     : "idle";
+  refreshTitle();
 };
 
 let agentDisabledReason = null;
@@ -1223,6 +1238,16 @@ const renderTurnBudgetExhausted = (entry) => {
     li,
     `total iterations: ${entry.total_iterations ?? 0} · ${entry.resets_used ?? 0} reset(s) used`,
   );
+  return li;
+};
+
+const renderKernelRestarted = (entry) => {
+  const li = makeEntryCard(entry, "kernel-restarted", "kernel restarted");
+  appendInfoLine(
+    li,
+    "Kernel restarted. In-memory state from the previous session is gone.",
+  );
+  appendInfoLine(li, "Re-run the cells you need, or reload artifacts from disk.");
   return li;
 };
 
@@ -1895,6 +1920,17 @@ const renderEntry = (rawEntry) => {
       scrollIfAtBottom();
       return;
     }
+    case "kernel_restarted": {
+      // A fresh kernel killed any in-flight cell; clear running state so
+      // the run indicators don't stick.
+      runningCells.clear();
+      runningScripts.clear();
+      refreshRunIndicators();
+      entriesEl.appendChild(renderKernelRestarted(entry));
+      setCount(count + 1);
+      scrollIfAtBottom();
+      return;
+    }
     case "script_started": {
       runningScripts.add(entry.script_id);
       refreshRunIndicators();
@@ -2048,7 +2084,9 @@ const handleDebugResponse = (ev) => {
 const handleEvent = (ev) => {
   switch (ev.event) {
     case "welcome":
-      sessionEl.textContent = ev.session_id;
+      sessionEl.textContent = sessionLabel(ev.session_id);
+      currentSessionId = ev.session_id;
+      refreshTitle();
       if (ev.plan) {
         currentPlan = ev.plan;
         currentPlanWarnings = ev.plan_warnings || [];
@@ -2063,6 +2101,7 @@ const handleEvent = (ev) => {
       }
       break;
     case "journal_entry":
+      if (ev.entry && ev.entry.id) lastEntryId = ev.entry.id;
       renderEntry(ev.entry);
       refreshOverview();
       break;
@@ -2137,6 +2176,19 @@ const handleEvent = (ev) => {
       break;
     case "subscribed":
       break;
+    case "session_list":
+      sessionsCache = ev.sessions || [];
+      if (sessionPopOpen) renderSessionPop();
+      break;
+    case "session_changed":
+      // Daemon-wide switch: wipe local state and re-bootstrap onto the new
+      // session (fresh welcome + full replay), exactly like a reconnect.
+      currentSessionId = ev.session_id;
+      sessionEl.textContent = sessionLabel(ev.session_id);
+      refreshTitle();
+      clearSessionUi();
+      bootstrap();
+      break;
     case "agent_provider_status": {
       // Banner only when the daemon has actually disabled the agent —
       // either no creds at boot or a Permanent probe error. Transient
@@ -2157,10 +2209,184 @@ const handleEvent = (ev) => {
       console.warn("server error:", ev);
       if (ev.op === "cell_run") setRunning({ cell: null });
       if (ev.op === "agent_run") setRunning({ agent: false });
+      // Surface refusals (busy kernel_reset / session_switch, bad ops) that
+      // would otherwise vanish into the console.
+      showToast(ev.op ? `${ev.op}: ${ev.message}` : ev.message);
       break;
     default:
       break;
   }
+};
+
+// --- sessions + kernel reset -------------------------------------------
+
+// Slug tail of a `YYYY-MM-DD-HHMMSS-slug` id (e.g. `calm-river`); falls
+// back to the raw id for non-canonical shapes.
+const sessionLabel = (id) => {
+  if (!id) return "—";
+  const parts = id.split("-");
+  return parts.length > 4 ? parts.slice(4).join("-") : id;
+};
+
+// Coarse "time ago": now / 12m / 18h / 3d. Returns "—" on parse failure.
+const relativeTime = (rfc3339) => {
+  if (!rfc3339) return "—";
+  const then = Date.parse(rfc3339);
+  if (Number.isNaN(then)) return "—";
+  const secs = Math.max(0, Math.floor((Date.now() - then) / 1000));
+  if (secs < 60) return "now";
+  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
+  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
+  return `${Math.floor(secs / 86400)}d`;
+};
+
+// Reflect the session slug + run state in the browser tab title.
+const refreshTitle = () => {
+  const running = agentRunningInferred || agentRunning || activeCellId ||
+    runningCells.size > 0 || runningScripts.size > 0;
+  const slug = currentSessionId ? sessionLabel(currentSessionId) : null;
+  document.title = `${running ? "▶ " : ""}skope${slug ? ` · ${slug}` : ""}`;
+};
+
+const renderSessionPop = () => {
+  sessionListEl.replaceChildren();
+  if (!sessionsCache.length) {
+    const empty = document.createElement("div");
+    empty.className = "session-row session-empty";
+    empty.textContent = "loading…";
+    sessionListEl.appendChild(empty);
+    return;
+  }
+  for (const m of sessionsCache) {
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = "session-row";
+    row.dataset.id = m.id;
+    if (m.id === currentSessionId) row.classList.add("current");
+    row.title = m.id;
+    const slug = document.createElement("span");
+    slug.className = "session-slug";
+    slug.textContent = sessionLabel(m.id);
+    const meta = document.createElement("span");
+    meta.className = "session-meta";
+    meta.textContent = `${relativeTime(m.last_active)} · ${m.entries} entries`;
+    const title = document.createElement("span");
+    title.className = "session-title";
+    title.textContent = m.title || "(no prompt yet)";
+    row.append(slug, meta, title);
+    row.addEventListener("click", () => {
+      closeSessionPop();
+      if (m.id !== currentSessionId) send({ op: "session_switch", session: m.id });
+    });
+    sessionListEl.appendChild(row);
+  }
+};
+
+const openSessionPop = () => {
+  sessionPopOpen = true;
+  sessionPopEl.hidden = false;
+  sessionBtn.setAttribute("aria-expanded", "true");
+  sessionsCache = [];
+  renderSessionPop();
+  send({ op: "session_list" });
+};
+const closeSessionPop = () => {
+  sessionPopOpen = false;
+  sessionPopEl.hidden = true;
+  sessionBtn.setAttribute("aria-expanded", "false");
+};
+sessionBtn.addEventListener("click", (e) => {
+  e.stopPropagation();
+  sessionPopOpen ? closeSessionPop() : openSessionPop();
+});
+sessionNewEl.addEventListener("click", () => {
+  closeSessionPop();
+  send({ op: "session_switch", session: null });
+});
+document.addEventListener("click", (e) => {
+  if (sessionPopOpen && !e.target.closest(".session-menu")) closeSessionPop();
+});
+
+// Kernel reset: a two-stage header button (click → "really reset?" →
+// click again within 3s fires). Feedback arrives as the kernel_restarted
+// journal card; a busy refusal arrives as an error toast.
+let kernelResetArmed = null;
+const disarmKernelReset = () => {
+  kernelResetBtn.classList.remove("confirm");
+  kernelResetBtn.textContent = "⟳ kernel";
+  if (kernelResetArmed) clearTimeout(kernelResetArmed);
+  kernelResetArmed = null;
+};
+kernelResetBtn.addEventListener("click", () => {
+  if (kernelResetArmed) {
+    disarmKernelReset();
+    send({ op: "kernel_reset" });
+    return;
+  }
+  kernelResetBtn.classList.add("confirm");
+  kernelResetBtn.textContent = "really reset?";
+  kernelResetArmed = setTimeout(disarmKernelReset, 3000);
+});
+
+// Transient toast (server errors / busy refusals — otherwise invisible).
+let toastTimer = null;
+const showToast = (msg, kind = "error") => {
+  toastEl.textContent = msg;
+  toastEl.className = `toast show ${kind}`;
+  toastEl.hidden = false;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastEl.className = "toast";
+    toastEl.hidden = true;
+  }, 4000);
+};
+
+const resetMetrics = () => {
+  metrics.tokensIn = 0;
+  metrics.tokensOut = 0;
+  metrics.agentMs = 0;
+  metrics.reads = 0;
+  metrics.approvalsAllowed = 0;
+  metrics.approvalsDenied = 0;
+  metrics.model = null;
+};
+
+// Wipe all transcript-derived UI state. Shared by session_changed and the
+// reconnect path so a replay never duplicates rows or double-counts
+// metrics. Does NOT send — the caller follows with hello + subscribe.
+const clearSessionUi = () => {
+  entriesEl.replaceChildren();
+  setCount(0);
+  closeAgentStream();
+  runningCells.clear();
+  runningScripts.clear();
+  agentRunningInferred = false;
+  setRunning({ cell: null, agent: false });
+  lastPlanMarkdown.clear();
+  closePlanModal();
+  currentPlan = null;
+  currentPlanWarnings = [];
+  currentBacklog = null;
+  currentBacklogWarnings = [];
+  updatePlanIndicator();
+  updateBacklogIndicator();
+  if (drawerOpen && drawerTab === "plan") renderPlanBody();
+  if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
+  filesTouched.clear();
+  toolCounts.clear();
+  skillsLoaded.clear();
+  resetMetrics();
+  refreshOverview();
+  debugPairs.clear();
+  debugListEl.replaceChildren();
+  debugCallCount = 0;
+  if (drawerOpen) updateDrawerSummary();
+  lastEntryId = null;
+};
+
+const bootstrap = () => {
+  send({ op: "hello", client: "web" });
+  send({ op: "subscribe", from: null });
 };
 
 // --- ws lifecycle -------------------------------------------------------
@@ -2170,8 +2396,10 @@ const connect = () => {
   socket = new WebSocket(wsUrl());
   socket.onopen = () => {
     setStatus("connected");
-    send({ op: "hello", client: "web" });
-    send({ op: "subscribe", from: null });
+    // Clear before (re)subscribing so a reconnect replay doesn't duplicate
+    // the transcript or double-count metrics (v0 replays from null).
+    clearSessionUi();
+    bootstrap();
   };
   socket.onmessage = (m) => {
     try {
@@ -2188,6 +2416,8 @@ const connect = () => {
     agentRunningInferred = false;
     setRunning({ cell: null, agent: false });
     closeAgentStream();
+    disarmKernelReset();
+    closeSessionPop();
     setTimeout(connect, 1500);
   };
 };

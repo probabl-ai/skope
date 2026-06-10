@@ -1032,3 +1032,97 @@ body.drawer-open #drawer:not([hidden]) { display: flex; }
 .modal-btn.primary:hover { filter: brightness(0.95); }
 .modal-btn.danger { color: var(--err); border-color: var(--err); }
 .modal-btn.danger:hover { background: #fbecec; }
+
+/* --- session menu (header dropdown) --- */
+.session-menu { position: relative; display: inline-flex; }
+.session-btn { text-transform: none; letter-spacing: 0; }
+.session-btn #session { color: var(--fg); }
+.session-btn .caret { margin-left: 6px; color: var(--muted); }
+.session-pop {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 50;
+  min-width: 340px;
+  max-width: 480px;
+  max-height: 60vh;
+  overflow-y: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+  padding: 4px;
+}
+.session-pop[hidden] { display: none; }
+.session-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: #fff;
+  color: var(--fg);
+  border: 0;
+  border-radius: 3px;
+  padding: 6px 8px;
+  cursor: pointer;
+  font: inherit;
+}
+.session-row:hover { background: var(--accent-soft); }
+.session-row.current { cursor: default; }
+.session-row.current:hover { background: #fff; }
+.session-row.current .session-slug::before { content: "● "; color: var(--ok); }
+.session-slug { font-weight: 600; }
+.session-meta { color: var(--muted); font-size: 11px; margin-left: 8px; }
+.session-title {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-sep { border-top: 1px solid var(--line); margin: 4px 0; }
+.session-new { color: var(--accent); font-weight: 600; }
+.session-empty { color: var(--muted); cursor: default; }
+
+/* --- two-stage kernel reset button --- */
+.header-btn.confirm {
+  color: var(--err);
+  border-color: var(--err);
+  background: #fbecec;
+}
+
+/* --- kernel-restarted banner card --- */
+.entry.kernel-restarted {
+  background: #fff7e6;
+  border-color: #ffd591;
+  border-left: 3px solid var(--warn);
+}
+.entry.kernel-restarted .type { color: var(--warn); }
+
+/* --- transient toast (errors / refusals) --- */
+.toast {
+  position: fixed;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 200;
+  background: var(--err);
+  color: #fff;
+  padding: 8px 14px;
+  border-radius: 4px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+  font-size: 12px;
+  max-width: 70vw;
+}
+.toast[hidden] { display: none; }
+.toast.warn { background: var(--warn); }
+
+/* --- empty-state hint for a fresh session --- */
+#entries:empty::after {
+  content: "new session — type a prompt below, or pick another with the session menu above";
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 32px 16px;
+}

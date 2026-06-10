@@ -54,11 +54,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
     // TUI session.
     let (target, owned) = resolve_or_spawn(&workspace, &args)?;
 
-    let conn = connect(target)
-        .await
-        .context("connect to daemon (auto-spawn may have failed; check daemon.log)")?;
-
-    let result = run_session(conn, args.no_color).await;
+    let result = run_session(target, args.no_color).await;
 
     // SIGTERM the daemon we spawned. If we attached to someone else's,
     // `owned` is `None` and we do nothing.
@@ -130,7 +126,7 @@ fn resolve_sock(workspace: &std::path::Path, sock: &std::path::Path) -> PathBuf 
     }
 }
 
-async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
+async fn run_session(target: ConnectTarget, no_color: bool) -> Result<()> {
     use crate::transport::proto::{Event, Op, PlanApprovalAction};
     use crossterm::event::{Event as TEvent, EventStream, KeyEventKind};
     use futures_util::StreamExt;
@@ -140,7 +136,11 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
     use crate::tui::state::{self, App, Mode};
     use crate::tui::ui::Terminal;
 
-    // Hello + subscribe-from-start. Matches `web/app.js:1847`.
+    let mut conn = connect(target.clone())
+        .await
+        .context("connect to daemon (auto-spawn may have failed; check daemon.log)")?;
+
+    // Hello + subscribe-from-start.
     let hello = serde_json::to_string(&Op::Hello {
         client: Some("tui".into()),
     })?;
@@ -204,11 +204,32 @@ async fn run_session(mut conn: Connection, no_color: bool) -> Result<()> {
                     Some(Ok(m)) => m,
                     Some(Err(e)) => break Err(e.into()),
                     None => {
-                        app.snapshot.footer_note = Some("disconnected".into());
-                        term.paint(&mut app).ok();
-                        // brief pause so the user sees the banner
-                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                        break Ok(());
+                        // Connection dropped. Try to reconnect (bounded
+                        // backoff), keeping the transcript — the dedupe set
+                        // guards against replay overlap, and a fresh Welcome
+                        // resets it if the session changed underneath us.
+                        match reconnect(&target, &mut app, &mut term).await {
+                            Some(new_conn) => {
+                                conn = new_conn;
+                                let _ = send(
+                                    &mut conn,
+                                    &Op::Hello {
+                                        client: Some("tui".into()),
+                                    },
+                                )
+                                .await;
+                                let _ = send(&mut conn, &Op::Subscribe { from: None }).await;
+                                app.snapshot.footer_note = Some("reconnected".into());
+                                term.paint(&mut app).ok();
+                                continue;
+                            }
+                            None => {
+                                app.snapshot.footer_note = Some("disconnected".into());
+                                term.paint(&mut app).ok();
+                                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                                break Ok(());
+                            }
+                        }
                     }
                 };
                 let text = match msg {
@@ -473,6 +494,36 @@ async fn send(conn: &mut Connection, op: &crate::transport::proto::Op) -> Result
     use tokio_tungstenite::tungstenite::Message;
     let text = serde_json::to_string(op)?;
     conn.send(Message::Text(text)).await
+}
+
+/// Try to reconnect to `target` after a drop, with bounded exponential
+/// backoff (250ms → 5s, ~30s total). Repaints a "reconnecting…" footer
+/// each attempt. Returns the new connection, or `None` once it gives up
+/// (the caller then exits cleanly). The caller re-sends hello + subscribe.
+async fn reconnect(
+    target: &ConnectTarget,
+    app: &mut crate::tui::state::App,
+    term: &mut crate::tui::ui::Terminal,
+) -> Option<Connection> {
+    let mut backoff = std::time::Duration::from_millis(250);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        app.snapshot.footer_note =
+            Some(format!("disconnected — reconnecting… (attempt {attempt})"));
+        term.paint(app).ok();
+        match connect(target.clone()).await {
+            Ok(conn) => return Some(conn),
+            Err(_) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 /// Suspend the TUI, open `$EDITOR` (falling back to `vi`) on a temp file

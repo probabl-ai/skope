@@ -143,8 +143,9 @@ pub struct Snapshot {
 pub struct App {
     pub snapshot: Snapshot,
     pub entries: Vec<Entry>,
-    /// Last seen entry id (for resume-on-reconnect — wired later, not
-    /// used yet in v0 since reconnect is out of scope for this PR).
+    /// Last seen entry id. Tracked for potential resume; the auto-reconnect
+    /// path re-subscribes `from: None` and relies on `seen_entry_ids` to
+    /// dedupe the replay overlap (robust across a session change too).
     pub last_entry_id: Option<String>,
     /// Live agent streaming buffer (accumulates `agent_token` deltas
     /// until the matching `agent_text` arrives).
@@ -324,6 +325,13 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             backlog,
             ..
         } => {
+            // If we reconnected onto a *different* session than we were
+            // showing (daemon switched or restarted with a fresh session
+            // while we were away), wipe the stale transcript first — the
+            // subscribe replay that follows repaints the new session.
+            if !app.snapshot.session_id.is_empty() && app.snapshot.session_id != *session_id {
+                app.reset_for_session(session_id);
+            }
             app.snapshot.session_id = session_id.clone();
             app.snapshot.pid = *pid;
             app.snapshot.version = version.clone();
@@ -338,8 +346,24 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.last_entry_id = Some(entry.id.clone());
         }
         Event::Pong => {}
-        Event::Status { .. } => {
-            // /status command renders its own line; nothing to do here.
+        Event::Status {
+            pid,
+            uptime_ms,
+            clients,
+            entries_in_session,
+            ..
+        } => {
+            let secs = uptime_ms / 1000;
+            let uptime = if secs >= 3600 {
+                format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+            } else if secs >= 60 {
+                format!("{}m{}s", secs / 60, secs % 60)
+            } else {
+                format!("{secs}s")
+            };
+            app.snapshot.footer_note = Some(format!(
+                "status: pid {pid} · up {uptime} · {clients} client(s) · {entries_in_session} entries"
+            ));
         }
         Event::Error { message, op } => {
             let label = match op {
@@ -980,6 +1004,70 @@ mod tests {
         );
         assert!(!app.snapshot.cell_running);
         assert!(app.running_cells.is_empty());
+    }
+
+    #[test]
+    fn status_event_renders_footer_note() {
+        let mut app = App::default();
+        apply_event(
+            &mut app,
+            &Event::Status {
+                pid: 4242,
+                session_id: "s".into(),
+                uptime_ms: 125_000,
+                clients: 2,
+                entries_in_session: 17,
+            },
+        );
+        let note = app
+            .snapshot
+            .footer_note
+            .expect("status renders a footer note");
+        assert!(note.contains("pid 4242"), "{note}");
+        assert!(note.contains("2m5s"), "{note}");
+        assert!(note.contains("2 client"), "{note}");
+        assert!(note.contains("17 entries"), "{note}");
+    }
+
+    #[test]
+    fn welcome_with_changed_session_resets_transcript() {
+        let mut app = App::default();
+        // First welcome establishes the session.
+        apply_event(
+            &mut app,
+            &Event::Welcome {
+                session_id: "2026-06-09-090000-bright-fox".into(),
+                pid: 1,
+                version: "v".into(),
+                plan: None,
+                plan_warnings: Vec::new(),
+                backlog: None,
+                backlog_warnings: Vec::new(),
+            },
+        );
+        // Some transcript accrues.
+        apply_event(
+            &mut app,
+            &Event::JournalEntry {
+                entry: Box::new(entry(EntryKind::AgentText { text: "hi".into() })),
+            },
+        );
+        assert_eq!(app.entries.len(), 1);
+        // A reconnect Welcome with a *different* session wipes the transcript.
+        apply_event(
+            &mut app,
+            &Event::Welcome {
+                session_id: "2026-06-10-100000-calm-river".into(),
+                pid: 1,
+                version: "v".into(),
+                plan: None,
+                plan_warnings: Vec::new(),
+                backlog: None,
+                backlog_warnings: Vec::new(),
+            },
+        );
+        assert!(app.entries.is_empty(), "stale transcript must be cleared");
+        assert_eq!(app.snapshot.session_id, "2026-06-10-100000-calm-river");
     }
 
     #[test]
