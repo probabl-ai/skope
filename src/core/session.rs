@@ -321,6 +321,18 @@ pub enum LiveEvent {
         model: String,
         error: Option<String>,
     },
+    /// The agent run stopped because the provider's rate or usage limit
+    /// won't lift soon. Ephemeral notice for a banner; the agent-sourced
+    /// journal `Error` entry is the durable record. Deliberately NOT
+    /// cached for late subscribers (unlike `AgentProviderStatus`) — the
+    /// journal replay carries the transcript card, and a stale "rate
+    /// limited" banner after the reset would be a lie.
+    AgentRateLimited {
+        message: String,
+        /// Unix seconds when the provider says the limit resets.
+        resets_at: Option<u64>,
+        retry_after_secs: Option<u64>,
+    },
     /// The agent loop hit its per-window iteration cap and soft-reset.
     /// See `design/22-turn-budget.md`.
     AgentTurnBudgetReset {

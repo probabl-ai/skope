@@ -142,8 +142,9 @@ impl Provider for AnthropicProvider {
         if status.is_success() {
             return Ok(());
         }
+        let headers = resp.headers().clone();
         let body_text = resp.text().await.unwrap_or_default();
-        Err(classify_validate_status(status, &body_text))
+        Err(classify_validate_status(status, &headers, &body_text))
     }
 
     async fn stream(
@@ -184,8 +185,9 @@ impl Provider for AnthropicProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(classify_http_status(status, &body));
+            return Err(classify_http_status(status, &headers, &body));
         }
 
         let mut stream = resp.bytes_stream();

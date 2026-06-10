@@ -789,10 +789,13 @@ pub fn status_line(snapshot: &crate::tui::state::Snapshot, replaying: bool) -> L
     line.push(Span::styled_bold(autonomy_style, autonomy.to_string()));
     line.push_styled(Style::Dim, " · ".to_string());
 
-    // agent: running (green bold) / idle (dim) / disabled (red bold)
+    // agent: running (green bold) / idle (dim) / disabled (red bold) /
+    // rate-limited (yellow bold)
     line.push_styled(Style::Dim, "agent: ".to_string());
     if snapshot.agent_disabled.is_some() {
         line.push(Span::styled_bold(Style::Red, "DISABLED".to_string()));
+    } else if snapshot.agent_notice.is_some() {
+        line.push(Span::styled_bold(Style::Yellow, "RATE-LIMITED".to_string()));
     } else {
         push_run_state(&mut line, snapshot.agent_running);
     }

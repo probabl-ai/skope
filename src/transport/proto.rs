@@ -138,6 +138,7 @@ impl Event {
             Event::PlanUpdated { .. } => "plan_updated",
             Event::BacklogUpdated { .. } => "backlog_updated",
             Event::AgentProviderStatus { .. } => "agent_provider_status",
+            Event::AgentRateLimited { .. } => "agent_rate_limited",
             Event::AgentTurnBudgetReset { .. } => "agent_turn_budget_reset",
             Event::AgentTurnBudgetExhausted { .. } => "agent_turn_budget_exhausted",
             Event::Lagged { .. } => "lagged",
@@ -301,6 +302,16 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// The agent run stopped on a provider rate/usage limit that won't
+    /// lift soon. Ephemeral banner material; the durable record arrives
+    /// as an agent-sourced journal `error` entry.
+    AgentRateLimited {
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_secs: Option<u64>,
+    },
     /// The agent's per-window iteration budget was exhausted and the
     /// loop soft-reset. See `design/22-turn-budget.md`. Not an error;
     /// UIs should render it as a neutral status badge.
@@ -414,6 +425,15 @@ impl From<crate::core::session::LiveEvent> for Event {
                 model,
                 error,
             },
+            L::AgentRateLimited {
+                message,
+                resets_at,
+                retry_after_secs,
+            } => Event::AgentRateLimited {
+                message,
+                resets_at,
+                retry_after_secs,
+            },
             L::AgentTurnBudgetReset {
                 iterations_used,
                 resets_remaining,
@@ -469,6 +489,22 @@ mod tests {
             let parsed: Op = serde_json::from_str(&s).unwrap();
             assert_eq!(parsed, op);
         }
+    }
+
+    #[test]
+    fn agent_rate_limited_wire_shape() {
+        let ev = Event::AgentRateLimited {
+            message: "usage limit reached — resets 2026-07-09 13:33 UTC (in 29d 11h)".into(),
+            resets_at: Some(1_783_589_599),
+            retry_after_secs: None,
+        };
+        let s = serde_json::to_string(&ev).unwrap();
+        assert!(s.contains(r#""event":"agent_rate_limited""#), "{s}");
+        assert!(s.contains(r#""resets_at":1783589599"#), "{s}");
+        // Absent options stay off the wire.
+        assert!(!s.contains("retry_after_secs"), "{s}");
+        let parsed: Event = serde_json::from_str(&s).unwrap();
+        assert_eq!(parsed, ev);
     }
 
     #[test]

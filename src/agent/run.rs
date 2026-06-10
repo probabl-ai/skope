@@ -287,9 +287,7 @@ async fn run_agent_inner(
             state.workspace(),
             state.config().skills.enable_builtins(),
         );
-        for w in &skill_warnings {
-            warn!(scope = %w.scope, "skill discovery: {}", w.message);
-        }
+        crate::skills::log_warnings_once(&skill_warnings);
         messages = inject_skill_summaries(messages, &skills);
         if let Ok((plan, warnings)) = state.plan_store().current() {
             messages = inject_plan(messages, &plan, &warnings);
@@ -377,6 +375,22 @@ async fn run_agent_inner(
             Ok(Ok(())) => {}
             Ok(Err(ProviderError::Cancelled)) => {
                 cancelled = true;
+                break;
+            }
+            Ok(Err(ProviderError::RateLimited(rl))) => {
+                let msg = rl.human_message();
+                warn!(error = %msg, "provider rate-limited; run stopped");
+                state.emit_live(LiveEvent::AgentRateLimited {
+                    message: msg.clone(),
+                    resets_at: rl.resets_at,
+                    retry_after_secs: rl.retry_after.map(|d| d.as_secs()),
+                });
+                state
+                    .append(EntryKind::Error {
+                        message: msg,
+                        source: Some("agent".into()),
+                    })
+                    .await?;
                 break;
             }
             Ok(Err(e)) => {
@@ -675,6 +689,40 @@ async fn stream_with_retry(
 
         match outcome {
             Ok(()) => return Ok(()),
+            Err(ProviderError::RateLimited(rl)) => {
+                use crate::agent::provider::{unix_now, RateLimitRetry};
+                match rl.retry_decision(unix_now()) {
+                    RateLimitRetry::After(wait) if attempt < MAX_BACKOFF_ATTEMPTS => {
+                        // Small slack so we don't land a hair before the
+                        // window actually reopens.
+                        let delay = wait + Duration::from_millis(250);
+                        warn!(attempt, ?delay, kind = ?rl.kind, "provider rate-limited; waiting for reset");
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => return Err(ProviderError::Cancelled),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                    RateLimitRetry::Unknown if attempt < MAX_BACKOFF_ATTEMPTS => {
+                        // 429 with no timing info: normal backoff.
+                        let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
+                        warn!(attempt, ?delay, "provider rate-limited (no reset info); backing off");
+                        tokio::select! {
+                            biased;
+                            _ = &mut cancelled => return Err(ProviderError::Cancelled),
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        continue;
+                    }
+                    _ => {
+                        // FailFast (limit won't lift soon) or attempts
+                        // exhausted: surface to the run loop.
+                        warn!(error = %rl.human_message(), "provider rate-limited; not retrying");
+                        return Err(ProviderError::RateLimited(rl));
+                    }
+                }
+            }
             Err(e) if e.is_transient() && attempt < MAX_BACKOFF_ATTEMPTS => {
                 let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
                 warn!(attempt, ?delay, error = %e, "transient provider error; backing off");
@@ -693,9 +741,136 @@ async fn stream_with_retry(
 #[cfg(test)]
 mod tests {
     use super::{
-        doom_key_for_outcome, ensure_user_first, ensure_user_last, Message, MessageBlock, Role,
+        doom_key_for_outcome, ensure_user_first, ensure_user_last, stream_with_retry, Message,
+        MessageBlock, Role,
     };
     use crate::agent::doom::{DoomCheck, DoomLoopDetector};
+    use crate::agent::provider::{
+        Provider, ProviderError, ProviderEvent, RateLimitInfo, ToolSpec,
+    };
+    use crate::core::SessionHandle;
+    use crate::fs::daemon::bootstrap;
+    use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::kernel::{find_python, KernelHandle};
+    use crate::permissions::{Autonomy, Gate, PermissionStore};
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+    use ulid::Ulid;
+
+    /// Build a SessionHandle with a real kernel (mirrors
+    /// `core::ops::tests::tmp_state`). Returns `None` if python is
+    /// missing on the host (the test should skip).
+    async fn tmp_state() -> Option<SessionHandle> {
+        let python = find_python().ok()?;
+        let kernel = KernelHandle::start(python).await.ok()?;
+        let mut p = std::env::temp_dir();
+        p.push(format!("skope-run-{}", Ulid::new()));
+        std::fs::create_dir_all(&p).unwrap();
+        let ws = WorkspacePaths::new(p);
+        bootstrap(&ws).unwrap();
+        let session = SessionId::new_now().unwrap();
+        std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
+        let store = Arc::new(PermissionStore::load(&ws).unwrap());
+        let gate = Gate::new(store, Autonomy::default());
+        let cfg = Arc::new(crate::config::SkopeConfig::default());
+        Some(SessionHandle::new(ws, session, kernel, None, gate, cfg).unwrap())
+    }
+
+    /// Provider that rate-limits the first `fail_calls` stream calls and
+    /// succeeds afterwards, counting every call.
+    struct RateLimitedProvider {
+        calls: AtomicU32,
+        fail_calls: u32,
+        info: RateLimitInfo,
+    }
+
+    #[async_trait]
+    impl Provider for RateLimitedProvider {
+        fn model(&self) -> &str {
+            "test-model"
+        }
+
+        async fn stream(
+            &self,
+            _system: &str,
+            _messages: Vec<Message>,
+            _tools: Vec<ToolSpec>,
+            _events: mpsc::Sender<ProviderEvent>,
+        ) -> Result<(), ProviderError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_calls {
+                Err(ProviderError::RateLimited(self.info.clone()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rate_limited_with_distant_reset_fails_without_retry() {
+        let Some(state) = tmp_state().await else {
+            return;
+        };
+        let provider = Arc::new(RateLimitedProvider {
+            calls: AtomicU32::new(0),
+            fail_calls: u32::MAX,
+            info: RateLimitInfo {
+                message: "The usage limit has been reached".into(),
+                kind: Some("usage_limit_reached".into()),
+                resets_at: Some(crate::agent::provider::unix_now() + 2_548_164),
+                retry_after: None,
+            },
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        let err = stream_with_retry(
+            provider.clone(),
+            "system".into(),
+            vec![],
+            vec![],
+            tx,
+            Arc::new(tokio::sync::Notify::new()),
+            state,
+            1,
+        )
+        .await
+        .expect_err("distant reset must fail");
+        assert!(matches!(err, ProviderError::RateLimited(_)), "{err:?}");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "must not retry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rate_limited_with_short_window_retries_once() {
+        let Some(state) = tmp_state().await else {
+            return;
+        };
+        let provider = Arc::new(RateLimitedProvider {
+            calls: AtomicU32::new(0),
+            fail_calls: 1,
+            info: RateLimitInfo {
+                message: "slow down".into(),
+                kind: Some("rate_limit_exceeded".into()),
+                resets_at: None,
+                // Zero advertised wait → 1s floor in retry_decision.
+                retry_after: Some(std::time::Duration::ZERO),
+            },
+        });
+        let (tx, _rx) = mpsc::channel(8);
+        stream_with_retry(
+            provider.clone(),
+            "system".into(),
+            vec![],
+            vec![],
+            tx,
+            Arc::new(tokio::sync::Notify::new()),
+            state,
+            1,
+        )
+        .await
+        .expect("second attempt succeeds");
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
 
     /// Observe `key` `n` times and return the final result.
     fn observe_n(d: &mut DoomLoopDetector, key: &str, n: u32) -> DoomCheck {

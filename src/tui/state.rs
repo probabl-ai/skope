@@ -81,6 +81,10 @@ pub struct Snapshot {
     /// composer and an indicator in the status line, so a `/run` attempt
     /// never silently no-ops.
     pub agent_disabled: Option<String>,
+    /// Transient yellow notice (provider rate/usage limit). Unlike
+    /// `agent_disabled` the agent is still configured — the user may
+    /// switch model or wait for the reset. Cleared on the next prompt.
+    pub agent_notice: Option<String>,
 }
 
 /// In-memory state for the TUI.
@@ -377,6 +381,12 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
                 None
             };
         }
+        Event::AgentRateLimited { message, .. } => {
+            // The journal Error entry carries the transcript card; this
+            // notice keeps the condition visible above the composer
+            // until the user tries again.
+            app.snapshot.agent_notice = Some(message.clone());
+        }
         Event::AgentTurnBudgetReset { .. } | Event::AgentTurnBudgetExhausted { .. } => {
             // Surfaced via the corresponding journal entry; nothing
             // extra to do at the ephemeral-event level.
@@ -463,6 +473,9 @@ impl App {
     /// in-flight (until an `agent_turn` entry says otherwise).
     pub fn mark_agent_started(&mut self) {
         self.snapshot.agent_running = true;
+        // A new prompt is the user saying "try again" — drop any
+        // rate-limit notice from the previous run.
+        self.snapshot.agent_notice = None;
     }
 
     pub fn mark_cell_started(&mut self) {

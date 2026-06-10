@@ -579,18 +579,37 @@ const refreshRunIndicators = () => {
 };
 
 let agentDisabledReason = null;
+let agentNotice = null;
 const agentDisabledBannerEl = document.getElementById("agent-disabled-banner");
+const agentBannerBadgeEl = document.getElementById("agent-banner-badge");
 const agentDisabledReasonEl = document.getElementById("agent-disabled-reason");
-const setAgentDisabled = (reason) => {
-  agentDisabledReason = reason || null;
+// One footer banner, two severities: red "agent disabled" (provider
+// nulled, runs fail fast) wins over the yellow rate-limit notice (agent
+// still configured, last run refused).
+const refreshBanner = () => {
   if (agentDisabledReason) {
+    agentDisabledBannerEl.classList.remove("warn");
+    agentBannerBadgeEl.textContent = "agent disabled";
     agentDisabledReasonEl.textContent = agentDisabledReason;
+    agentDisabledBannerEl.hidden = false;
+  } else if (agentNotice) {
+    agentDisabledBannerEl.classList.add("warn");
+    agentBannerBadgeEl.textContent = "rate limited";
+    agentDisabledReasonEl.textContent = agentNotice;
     agentDisabledBannerEl.hidden = false;
   } else {
     agentDisabledBannerEl.hidden = true;
     agentDisabledReasonEl.textContent = "";
   }
+};
+const setAgentDisabled = (reason) => {
+  agentDisabledReason = reason || null;
+  refreshBanner();
   refreshRunIndicators();
+};
+const setAgentNotice = (msg) => {
+  agentNotice = msg || null;
+  refreshBanner();
 };
 
 const send = (op) => {
@@ -2129,6 +2148,11 @@ const handleEvent = (ev) => {
       setAgentDisabled(reason);
       break;
     }
+    case "agent_rate_limited":
+      // Transcript card arrives via the journal `error` entry; this is
+      // the persistent footer notice until the user tries again.
+      setAgentNotice(ev.message || "rate limited");
+      break;
     case "error":
       console.warn("server error:", ev);
       if (ev.op === "cell_run") setRunning({ cell: null });
@@ -2179,6 +2203,9 @@ const submit = () => {
     send({ op: "cell_run", cell_id: cellId, language: "python", code: text });
   } else {
     setRunning({ agent: true });
+    // A new prompt is the user saying "try again" — drop the
+    // rate-limit notice from the previous run.
+    setAgentNotice(null);
     send({ op: "agent_run", prompt: text });
   }
   input.value = "";

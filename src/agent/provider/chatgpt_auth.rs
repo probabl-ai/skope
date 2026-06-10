@@ -161,8 +161,18 @@ impl ChatGptAuth {
             .await
             .map_err(|e| ProviderError::Transient(format!("token refresh request: {e}")))?;
         let status = resp.status();
+        let headers = resp.headers().clone();
         let body = resp.text().await.unwrap_or_default();
-        if status.is_server_error() || status.as_u16() == 429 {
+        if status.as_u16() == 429 {
+            return Err(ProviderError::RateLimited(
+                crate::agent::provider::http::build_rate_limit(
+                    &headers,
+                    &body,
+                    crate::agent::provider::unix_now(),
+                ),
+            ));
+        }
+        if status.is_server_error() {
             return Err(ProviderError::Transient(format!(
                 "token refresh failed: HTTP {status}: {body}"
             )));

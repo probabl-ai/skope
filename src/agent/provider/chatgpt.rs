@@ -213,8 +213,9 @@ impl Provider for ChatGptProvider {
                 continue;
             }
             if !status.is_success() {
+                let headers = resp.headers().clone();
                 let body = resp.text().await.unwrap_or_default();
-                return Err(classify_http_status(status, &body));
+                return Err(classify_http_status(status, &headers, &body));
             }
 
             return consume_stream(resp, events).await;
@@ -480,12 +481,27 @@ async fn handle_sse_data(
             *done_sent = true;
         }
         "response.failed" | "error" => {
-            let msg = value
-                .get("error")
+            let err = value.get("error");
+            let msg = err
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
                 .unwrap_or("response.failed");
             warn!(error = %msg, "chatgpt response failed");
+            // The backend delivers usage-limit errors inside the SSE
+            // stream after a 200 — same envelope as a 429 body. Surface
+            // those as RateLimited so the retry layer can honor (or
+            // refuse) the advertised reset instead of blind backoff.
+            if let Some(info) = err.and_then(|e| {
+                super::http::rate_limit_from_error_value(e, crate::agent::provider::unix_now())
+            }) {
+                let is_limit = matches!(
+                    info.kind.as_deref(),
+                    Some("usage_limit_reached" | "rate_limit_exceeded" | "insufficient_quota")
+                ) || info.resets_at.is_some();
+                if is_limit {
+                    return Err(ProviderError::RateLimited(info));
+                }
+            }
             // Surface as an error so the retry layer fires and, past its
             // attempts, the run loop journals a visible provider error.
             // Returning Ok here would make a failed response look like a
@@ -709,6 +725,39 @@ mod tests {
         match err {
             ProviderError::Transient(msg) => assert!(msg.contains("rate limited"), "{msg}"),
             other => panic!("expected Transient, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_failed_with_usage_limit_surfaces_rate_limited() {
+        // The codex backend can deliver the usage-limit error inside the
+        // SSE stream after a 200; it must carry the reset timing so the
+        // retry loop fails fast instead of backing off blindly.
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools = HashMap::new();
+        let mut order = Vec::new();
+        let mut it = None;
+        let mut ot = None;
+        let mut sr = None;
+        let mut done = false;
+        let err = handle_sse_data(
+            r#"{"type":"response.failed","error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":2548164}}"#,
+            &tx,
+            &mut tools,
+            &mut order,
+            &mut it,
+            &mut ot,
+            &mut sr,
+            &mut done,
+        )
+        .await
+        .expect_err("usage limit must surface as an error");
+        match err {
+            ProviderError::RateLimited(info) => {
+                assert_eq!(info.kind.as_deref(), Some("usage_limit_reached"));
+                assert!(info.resets_at.is_some());
+            }
+            other => panic!("expected RateLimited, got {other:?}"),
         }
     }
 

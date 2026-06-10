@@ -329,6 +329,12 @@ footer {
   font-weight: 500;
 }
 
+/* Yellow variant: provider rate/usage limit — the agent is still
+   configured, the last run was just refused. */
+.agent-disabled-banner.warn:not([hidden]) {
+  background: var(--warn);
+}
+
 .agent-disabled-badge {
   background: rgba(255, 255, 255, 0.18);
   color: #fff;

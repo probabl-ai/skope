@@ -132,18 +132,26 @@ impl Terminal {
             }
         }
 
-        // 4) bottom separator (rows - 2). When the agent is disabled we
-        // commandeer this row for a red banner — same coordinates, no
-        // layout shift, but impossible to miss while typing.
+        // 4) bottom separator (rows - 2). When the agent is disabled or
+        // rate-limited we commandeer this row for a banner — same
+        // coordinates, no layout shift, but impossible to miss while
+        // typing. Red disabled state wins over the yellow notice.
         let sep_row = (rows - 2) as u16;
         out.queue(MoveTo(0, sep_row)).ok();
         out.queue(Clear(ClearType::CurrentLine)).ok();
-        if let Some(reason) = &app.snapshot.agent_disabled {
+        let banner = if let Some(reason) = &app.snapshot.agent_disabled {
+            Some((Color::DarkRed, format!(" ✕ agent disabled — {reason} ")))
+        } else {
+            app.snapshot
+                .agent_notice
+                .as_ref()
+                .map(|notice| (Color::DarkYellow, format!(" ⚠ {notice} ")))
+        };
+        if let Some((color, label)) = banner {
             if !self.no_color {
-                out.queue(SetForegroundColor(Color::DarkRed)).ok();
+                out.queue(SetForegroundColor(color)).ok();
                 out.queue(SetAttribute(Attribute::Bold)).ok();
             }
-            let label = format!(" ✕ agent disabled — {reason} ");
             let label_w = label.chars().count();
             let dash_total = safe_cols.saturating_sub(label_w);
             let left = dash_total / 2;
