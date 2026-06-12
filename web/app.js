@@ -95,6 +95,9 @@ const sessionPopEl = document.getElementById("session-pop");
 const sessionListEl = document.getElementById("session-list");
 const sessionNewEl = document.getElementById("session-new");
 const kernelResetBtn = document.getElementById("kernel-reset");
+const kernelConfirmEl = document.getElementById("kernel-confirm");
+const kernelResetYesBtn = document.getElementById("kernel-reset-yes");
+const kernelResetNoBtn = document.getElementById("kernel-reset-no");
 const toastEl = document.getElementById("toast");
 
 let socket = null;
@@ -423,6 +426,7 @@ planModalCloseEl.addEventListener("click", () => closePlanModal());
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !planModalEl.hidden) closePlanModal();
   if (e.key === "Escape" && sessionPopOpen) closeSessionPop();
+  if (e.key === "Escape" && !kernelConfirmEl.hidden) disarmKernelReset();
 });
 
 const applyDrawer = () => {
@@ -2307,25 +2311,33 @@ document.addEventListener("click", (e) => {
   if (sessionPopOpen && !e.target.closest(".session-menu")) closeSessionPop();
 });
 
-// Kernel reset: a two-stage header button (click → "really reset?" →
-// click again within 3s fires). Feedback arrives as the kernel_restarted
-// journal card; a busy refusal arrives as an error toast.
+// Kernel reset: clicking "⟳ kernel" reveals explicit "reset"/"no" buttons.
+// "reset" fires, "no" cancels; a 3s timer and Escape/outside-click also
+// disarm. Feedback arrives as the kernel_restarted journal card; a busy
+// refusal arrives as an error toast.
 let kernelResetArmed = null;
 const disarmKernelReset = () => {
-  kernelResetBtn.classList.remove("confirm");
-  kernelResetBtn.textContent = "⟳ kernel";
   if (kernelResetArmed) clearTimeout(kernelResetArmed);
   kernelResetArmed = null;
+  kernelConfirmEl.hidden = true;
+  kernelResetBtn.hidden = false;
 };
-kernelResetBtn.addEventListener("click", () => {
-  if (kernelResetArmed) {
-    disarmKernelReset();
-    send({ op: "kernel_reset" });
-    return;
-  }
-  kernelResetBtn.classList.add("confirm");
-  kernelResetBtn.textContent = "really reset?";
+const armKernelReset = () => {
+  kernelResetBtn.hidden = true;
+  kernelConfirmEl.hidden = false;
   kernelResetArmed = setTimeout(disarmKernelReset, 3000);
+};
+kernelResetBtn.addEventListener("click", armKernelReset);
+kernelResetYesBtn.addEventListener("click", () => {
+  disarmKernelReset();
+  send({ op: "kernel_reset" });
+});
+kernelResetNoBtn.addEventListener("click", disarmKernelReset);
+document.addEventListener("click", (e) => {
+  if (!kernelConfirmEl.hidden && !e.target.closest("#kernel-confirm") &&
+      e.target !== kernelResetBtn) {
+    disarmKernelReset();
+  }
 });
 
 // Transient toast (server errors / busy refusals — otherwise invisible).

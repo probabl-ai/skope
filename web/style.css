@@ -1084,8 +1084,15 @@ body.drawer-open #drawer:not([hidden]) { display: flex; }
 .session-new { color: var(--accent); font-weight: 600; }
 .session-empty { color: var(--muted); cursor: default; }
 
-/* --- two-stage kernel reset button --- */
-.header-btn.confirm {
+/* --- kernel reset confirm group (reset / no) --- */
+.kernel-confirm {
+  display: inline-flex;
+  gap: 4px;
+}
+.kernel-confirm[hidden] {
+  display: none;
+}
+.header-btn.danger {
   color: var(--err);
   border-color: var(--err);
   background: #fbecec;

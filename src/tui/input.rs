@@ -91,17 +91,25 @@ pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
         app.last_ctrl_c_at = None;
     }
 
-    // Armed destructive confirm (e.g. /reset). The next keypress decides:
-    // `y` fires the action, anything else cancels and is swallowed (so the
-    // key never lands in the composer). Ctrl-C is handled above, so it
-    // still cancels/quits even while a confirm is armed.
-    if let Some(confirm) = app.confirm.take() {
-        if matches!(key.code, Char('y') | Char('Y')) {
-            return match confirm {
-                PendingConfirm::KernelReset => Action::KernelReset,
-            };
+    // Armed destructive confirm (e.g. /reset). It stays armed until a
+    // decisive key: `y` fires the action, `n`/Esc cancels, and any other key
+    // is swallowed but leaves the prompt up (so a stray keystroke never
+    // aborts the reset nor lands in the composer). Ctrl-C is handled above,
+    // so it still cancels/quits even while a confirm is armed.
+    if let Some(confirm) = app.confirm {
+        match key.code {
+            Char('y') | Char('Y') => {
+                app.confirm = None;
+                return match confirm {
+                    PendingConfirm::KernelReset => Action::KernelReset,
+                };
+            }
+            Char('n') | Char('N') | Esc => {
+                app.confirm = None;
+                app.snapshot.footer_note = Some("reset cancelled".into());
+            }
+            _ => {}
         }
-        app.snapshot.footer_note = Some("reset cancelled".into());
         return Action::Repaint;
     }
 
@@ -419,7 +427,7 @@ fn parse_slash(app: &mut App, rest: &str) -> Action {
             app.confirm = Some(PendingConfirm::KernelReset);
             note(
                 app,
-                "reset kernel? in-memory python state will be lost — [y/N]",
+                "reset kernel? in-memory python state will be lost — [y/n]",
             )
         }
         "clear" => Action::ClearTranscript,
@@ -834,16 +842,44 @@ mod tests {
     }
 
     #[test]
-    fn reset_confirm_any_other_key_cancels_and_swallows() {
+    fn reset_confirm_n_cancels_and_swallows() {
         let mut app = App::default();
         app.composer.insert_str("/reset");
         dispatch(&mut app, k(KeyCode::Enter));
         assert!(app.confirm.is_some());
-        // A non-y key cancels and must NOT be inserted into the composer.
-        let a = dispatch(&mut app, k(KeyCode::Char('x')));
+        // `n` cancels and must NOT be inserted into the composer.
+        let a = dispatch(&mut app, k(KeyCode::Char('n')));
         assert_eq!(a, Action::Repaint);
         assert!(app.confirm.is_none());
         assert_eq!(app.composer.buffer, "", "cancel key must be swallowed");
+    }
+
+    #[test]
+    fn reset_confirm_esc_cancels() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        dispatch(&mut app, k(KeyCode::Enter));
+        assert!(app.confirm.is_some());
+        let a = dispatch(&mut app, k(KeyCode::Esc));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn reset_confirm_other_key_stays_armed_and_swallows() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        dispatch(&mut app, k(KeyCode::Enter));
+        assert!(app.confirm.is_some());
+        // A non-decisive key is swallowed but leaves the prompt armed.
+        let a = dispatch(&mut app, k(KeyCode::Char('x')));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.confirm.is_some(), "stray key must not disarm");
+        assert_eq!(app.composer.buffer, "", "key must be swallowed");
+        // A following `y` still fires.
+        let a = dispatch(&mut app, k(KeyCode::Char('y')));
+        assert_eq!(a, Action::KernelReset);
+        assert!(app.confirm.is_none());
     }
 
     #[test]
