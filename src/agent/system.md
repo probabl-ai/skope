@@ -79,6 +79,8 @@ Your context is the journal so far, rendered as XML — `<cell>` entries with st
 
 An `<env>` block at the head of the conversation lists the workspace root and its top-level entries. Consult it before searching — workspaces vary; do not assume a `data/` directory exists.
 
+Duplicate read/glob/grep/skill results are collapsed into stubs: `<read_unchanged same_as="toolu_X"/>` means your call returned content identical to the earlier result `toolu_X` — the full content is still there, look up, don't re-issue the call. `<read_superseded by="toolu_Y"/>` means a newer call replaced this older result — the current content is at `toolu_Y`, below.
+
 Tool errors come back as `<tool_error type="..." message="..."/>` with a stable kebab-case `type`. React to the type, not the message text. Common reactions:
 
 - `stale-read` → the file changed since you `read` it; re-`read`, then redo the edit with fresh context.

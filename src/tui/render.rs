@@ -421,6 +421,8 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             model,
             input_tokens,
             output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
             duration_ms,
             stop_reason,
             tool_calls,
@@ -429,6 +431,12 @@ pub fn format_entry(entry: &Entry, expanded: &HashSet<String>) -> Vec<Line> {
             let mut parts = vec![format!("agent_turn · {model}")];
             if let (Some(i), Some(o)) = (input_tokens, output_tokens) {
                 parts.push(format!("in/out {i}/{o}"));
+            }
+            match (cache_read_input_tokens, cache_creation_input_tokens) {
+                (Some(r), Some(w)) => parts.push(format!("cache {r}r/{w}w")),
+                (Some(r), None) => parts.push(format!("cache {r}r")),
+                (None, Some(w)) => parts.push(format!("cache {w}w")),
+                (None, None) => {}
             }
             parts.push(format!("{duration_ms}ms"));
             if let Some(s) = stop_reason {

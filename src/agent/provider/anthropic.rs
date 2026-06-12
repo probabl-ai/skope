@@ -55,10 +55,38 @@ struct Request<'a> {
     model: &'a str,
     max_tokens: u32,
     stream: bool,
-    system: &'a str,
+    system: Vec<WireSystemBlock<'a>>,
     messages: Vec<WireMessage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<WireTool<'a>>,
+}
+
+/// `cache_control: {"type": "ephemeral"}` — the only kind Anthropic
+/// accepts today. 5-minute TTL; in-run iterations are seconds apart,
+/// so the default TTL covers the whole loop including soft resets.
+#[derive(Debug, Clone, Copy, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl CacheControl {
+    fn ephemeral() -> Self {
+        Self { kind: "ephemeral" }
+    }
+}
+
+/// One block of the `system` array. The system prompt is sent as a
+/// single text block carrying a cache marker: render order is
+/// tools → system → messages, so this one breakpoint caches the tool
+/// definitions and the system prompt together.
+#[derive(Debug, Serialize)]
+struct WireSystemBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
 }
 
 #[derive(Debug, Serialize)]
@@ -84,6 +112,14 @@ enum WireBlock {
         content: String,
         #[serde(skip_serializing_if = "is_false")]
         is_error: bool,
+        /// Conversation cache anchor; set by `apply_cache_markers` on
+        /// the last ToolResult of the most recent user messages. Never
+        /// set on Text/ToolUse — the volatile per-turn blocks (plan,
+        /// skills) are Text blocks appended *after* the trailing
+        /// ToolResults, so anchoring here keeps them out of the cached
+        /// span.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_control: Option<CacheControl>,
     },
 }
 
@@ -154,7 +190,9 @@ impl Provider for AnthropicProvider {
         tools: Vec<ToolSpec>,
         events: mpsc::Sender<ProviderEvent>,
     ) -> Result<(), ProviderError> {
-        let wire_messages: Vec<WireMessage> = messages.into_iter().map(to_wire_message).collect();
+        let mut wire_messages: Vec<WireMessage> =
+            messages.into_iter().map(to_wire_message).collect();
+        apply_cache_markers(&mut wire_messages);
         let wire_tools: Vec<WireTool> = tools
             .iter()
             .map(|t| WireTool {
@@ -167,7 +205,11 @@ impl Provider for AnthropicProvider {
             model: &self.model,
             max_tokens: self.max_tokens,
             stream: true,
-            system,
+            system: vec![WireSystemBlock {
+                kind: "text",
+                text: system,
+                cache_control: Some(CacheControl::ephemeral()),
+            }],
             messages: wire_messages,
             tools: wire_tools,
         };
@@ -193,8 +235,7 @@ impl Provider for AnthropicProvider {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
         let mut current_tool: Option<PartialTool> = None;
-        let mut input_tokens: Option<u32> = None;
-        let mut output_tokens: Option<u32> = None;
+        let mut usage = UsageAcc::default();
         let mut done_sent = false;
 
         while let Some(chunk) = stream.next().await {
@@ -227,15 +268,8 @@ impl Provider for AnthropicProvider {
                     if data.trim().is_empty() {
                         continue;
                     }
-                    handle_sse_data(
-                        &data,
-                        &events,
-                        &mut current_tool,
-                        &mut input_tokens,
-                        &mut output_tokens,
-                        &mut done_sent,
-                    )
-                    .await?;
+                    handle_sse_data(&data, &events, &mut current_tool, &mut usage, &mut done_sent)
+                        .await?;
                 }
             }
         }
@@ -245,13 +279,7 @@ impl Provider for AnthropicProvider {
         // duplicate would double-count usage and clobber the real
         // stop_reason with "end_of_stream".
         if !done_sent && !events.is_closed() {
-            let _ = events
-                .send(ProviderEvent::Done {
-                    stop_reason: "end_of_stream".into(),
-                    input_tokens,
-                    output_tokens,
-                })
-                .await;
+            let _ = events.send(usage.done("end_of_stream".into())).await;
         }
         Ok(())
     }
@@ -264,12 +292,38 @@ struct PartialTool {
     json_buf: String,
 }
 
+/// Usage counters accumulated across the SSE stream. `message_start`
+/// carries the prompt-side counters (uncached input + cache write/read
+/// split); `message_delta` carries the output count.
+#[derive(Debug, Clone, Copy, Default)]
+struct UsageAcc {
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+}
+
+impl UsageAcc {
+    fn done(self, stop_reason: String) -> ProviderEvent {
+        ProviderEvent::Done {
+            stop_reason,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_creation_input_tokens: self.cache_creation_input_tokens,
+            cache_read_input_tokens: self.cache_read_input_tokens,
+        }
+    }
+}
+
+fn usage_u32(usage: &serde_json::Value, field: &str) -> Option<u32> {
+    usage.get(field).and_then(|t| t.as_u64()).map(|t| t as u32)
+}
+
 async fn handle_sse_data(
     data: &str,
     events: &mpsc::Sender<ProviderEvent>,
     current_tool: &mut Option<PartialTool>,
-    input_tokens: &mut Option<u32>,
-    output_tokens: &mut Option<u32>,
+    usage_acc: &mut UsageAcc,
     done_sent: &mut bool,
 ) -> Result<(), ProviderError> {
     let value: serde_json::Value = match serde_json::from_str(data) {
@@ -283,10 +337,10 @@ async fn handle_sse_data(
     match ty {
         "message_start" => {
             if let Some(usage) = value.get("message").and_then(|m| m.get("usage")) {
-                *input_tokens = usage
-                    .get("input_tokens")
-                    .and_then(|t| t.as_u64())
-                    .map(|t| t as u32);
+                usage_acc.input_tokens = usage_u32(usage, "input_tokens");
+                usage_acc.cache_creation_input_tokens =
+                    usage_u32(usage, "cache_creation_input_tokens");
+                usage_acc.cache_read_input_tokens = usage_u32(usage, "cache_read_input_tokens");
             }
         }
         "content_block_start" => {
@@ -390,23 +444,14 @@ async fn handle_sse_data(
         }
         "message_delta" => {
             if let Some(usage) = value.get("usage") {
-                *output_tokens = usage
-                    .get("output_tokens")
-                    .and_then(|t| t.as_u64())
-                    .map(|t| t as u32);
+                usage_acc.output_tokens = usage_u32(usage, "output_tokens");
             }
             if let Some(stop) = value
                 .get("delta")
                 .and_then(|d| d.get("stop_reason"))
                 .and_then(|s| s.as_str())
             {
-                let _ = events
-                    .send(ProviderEvent::Done {
-                        stop_reason: stop.to_string(),
-                        input_tokens: *input_tokens,
-                        output_tokens: *output_tokens,
-                    })
-                    .await;
+                let _ = events.send(usage_acc.done(stop.to_string())).await;
                 *done_sent = true;
             }
         }
@@ -439,10 +484,46 @@ fn to_wire_message(m: Message) -> WireMessage {
                 tool_use_id,
                 content,
                 is_error,
+                cache_control: None,
             },
         })
         .collect();
     WireMessage { role, content }
+}
+
+/// Place sliding conversation cache anchors: a marker on the last
+/// ToolResult block of each of the last two user messages that carry
+/// ToolResults.
+///
+/// Why two: the newer anchor extends the cache to cover this request's
+/// tail; the older anchor sits exactly where the *previous* request's
+/// newest anchor was, so it is a guaranteed read point even when one
+/// iteration appended more than the 20-content-block lookback window
+/// (large parallel tool batches). Worst case a single batch is billed
+/// uncached once.
+///
+/// First request of a session has no ToolResults — no anchors, the
+/// system breakpoint alone applies. Together with the system marker
+/// this uses 3 of Anthropic's 4 breakpoints per request.
+fn apply_cache_markers(messages: &mut [WireMessage]) {
+    let mut marked = 0usize;
+    for msg in messages.iter_mut().rev() {
+        if marked == 2 {
+            break;
+        }
+        if msg.role != "user" {
+            continue;
+        }
+        let last_tool_result = msg
+            .content
+            .iter_mut()
+            .rev()
+            .find(|b| matches!(b, WireBlock::ToolResult { .. }));
+        if let Some(WireBlock::ToolResult { cache_control, .. }) = last_tool_result {
+            *cache_control = Some(CacheControl::ephemeral());
+            marked += 1;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -458,23 +539,21 @@ mod tests {
         // `{}`; with the fix, the stream must surface Transient.
         let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
         let mut tool: Option<PartialTool> = None;
-        let mut it = None;
-        let mut ot = None;
+        let mut usage = UsageAcc::default();
         let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_1","name":"plan"}}"#,
-            &tx, &mut tool, &mut it, &mut ot, &mut ds,
+            &tx, &mut tool, &mut usage, &mut ds,
         ).await.unwrap();
         handle_sse_data(
             r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"action\":"}}"#,
-            &tx, &mut tool, &mut it, &mut ot, &mut ds,
+            &tx, &mut tool, &mut usage, &mut ds,
         ).await.unwrap();
         let err = handle_sse_data(
             r#"{"type":"content_block_stop"}"#,
             &tx,
             &mut tool,
-            &mut it,
-            &mut ot,
+            &mut usage,
             &mut ds,
         )
         .await
@@ -488,15 +567,13 @@ mod tests {
         // The stop event must refuse rather than dispatch with id="".
         let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
         let mut tool: Option<PartialTool> = None;
-        let mut it = None;
-        let mut ot = None;
+        let mut usage = UsageAcc::default();
         let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","name":"plan"}}"#,
             &tx,
             &mut tool,
-            &mut it,
-            &mut ot,
+            &mut usage,
             &mut ds,
         )
         .await
@@ -505,8 +582,7 @@ mod tests {
             r#"{"type":"content_block_stop"}"#,
             &tx,
             &mut tool,
-            &mut it,
-            &mut ot,
+            &mut usage,
             &mut ds,
         )
         .await
@@ -521,19 +597,17 @@ mod tests {
         // zero-arg call), not error.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(8);
         let mut tool: Option<PartialTool> = None;
-        let mut it = None;
-        let mut ot = None;
+        let mut usage = UsageAcc::default();
         let mut ds = false;
         handle_sse_data(
             r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_z","name":"finish"}}"#,
-            &tx, &mut tool, &mut it, &mut ot, &mut ds,
+            &tx, &mut tool, &mut usage, &mut ds,
         ).await.unwrap();
         handle_sse_data(
             r#"{"type":"content_block_stop"}"#,
             &tx,
             &mut tool,
-            &mut it,
-            &mut ot,
+            &mut usage,
             &mut ds,
         )
         .await
@@ -556,12 +630,14 @@ mod tests {
         // double-counts usage and clobbers the real stop_reason.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(8);
         let mut tool: Option<PartialTool> = None;
-        let mut it = Some(7u32);
-        let mut ot = None;
+        let mut usage = UsageAcc {
+            input_tokens: Some(7u32),
+            ..Default::default()
+        };
         let mut ds = false;
         handle_sse_data(
             r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}"#,
-            &tx, &mut tool, &mut it, &mut ot, &mut ds,
+            &tx, &mut tool, &mut usage, &mut ds,
         ).await.unwrap();
         assert!(ds, "done_sent must be set after message_delta's Done");
         match rx.try_recv().expect("expected Done") {
@@ -569,6 +645,7 @@ mod tests {
                 stop_reason,
                 input_tokens,
                 output_tokens,
+                ..
             } => {
                 assert_eq!(stop_reason, "tool_use");
                 assert_eq!(input_tokens, Some(7));
@@ -576,5 +653,186 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn message_start_captures_cache_usage_fields() {
+        // The cache split arrives on message_start alongside
+        // input_tokens; message_delta's Done must carry all of it.
+        let (tx, mut rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tool: Option<PartialTool> = None;
+        let mut usage = UsageAcc::default();
+        let mut ds = false;
+        handle_sse_data(
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":120,"cache_creation_input_tokens":800,"cache_read_input_tokens":11000}}}"#,
+            &tx, &mut tool, &mut usage, &mut ds,
+        ).await.unwrap();
+        handle_sse_data(
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#,
+            &tx, &mut tool, &mut usage, &mut ds,
+        ).await.unwrap();
+        match rx.try_recv().expect("expected Done") {
+            ProviderEvent::Done {
+                input_tokens,
+                output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
+                ..
+            } => {
+                assert_eq!(input_tokens, Some(120));
+                assert_eq!(output_tokens, Some(9));
+                assert_eq!(cache_creation_input_tokens, Some(800));
+                assert_eq!(cache_read_input_tokens, Some(11000));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    fn text_block(text: &str) -> WireBlock {
+        WireBlock::Text { text: text.into() }
+    }
+
+    fn tool_result_block(id: &str) -> WireBlock {
+        WireBlock::ToolResult {
+            tool_use_id: id.into(),
+            content: "<ok/>".into(),
+            is_error: false,
+            cache_control: None,
+        }
+    }
+
+    fn marker_count(messages: &[WireMessage]) -> usize {
+        messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter(|b| {
+                matches!(
+                    b,
+                    WireBlock::ToolResult {
+                        cache_control: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    #[test]
+    fn cache_markers_land_on_last_tool_result_of_last_two_user_messages() {
+        let mut messages = vec![
+            WireMessage {
+                role: "user",
+                content: vec![text_block("intent")],
+            },
+            WireMessage {
+                role: "assistant",
+                content: vec![text_block("calling")],
+            },
+            WireMessage {
+                role: "user",
+                content: vec![tool_result_block("toolu_1"), tool_result_block("toolu_2")],
+            },
+            WireMessage {
+                role: "assistant",
+                content: vec![text_block("again")],
+            },
+            WireMessage {
+                role: "user",
+                content: vec![
+                    tool_result_block("toolu_3"),
+                    // Volatile plan/skills blocks appended after the
+                    // trailing ToolResults must never carry a marker.
+                    text_block("<current_plan>…</current_plan>"),
+                ],
+            },
+        ];
+        apply_cache_markers(&mut messages);
+        assert_eq!(marker_count(&messages), 2);
+        // Newest anchor: toolu_3 (last TR of the last user message).
+        match &messages[4].content[0] {
+            WireBlock::ToolResult {
+                tool_use_id,
+                cache_control,
+                ..
+            } => {
+                assert_eq!(tool_use_id, "toolu_3");
+                assert!(cache_control.is_some());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // Older anchor: toolu_2 — the *last* TR of that message, not the first.
+        match &messages[2].content[1] {
+            WireBlock::ToolResult {
+                tool_use_id,
+                cache_control,
+                ..
+            } => {
+                assert_eq!(tool_use_id, "toolu_2");
+                assert!(cache_control.is_some());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        match &messages[2].content[0] {
+            WireBlock::ToolResult { cache_control, .. } => assert!(cache_control.is_none()),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cache_markers_skip_conversations_without_tool_results() {
+        let mut messages = vec![WireMessage {
+            role: "user",
+            content: vec![text_block("first prompt")],
+        }];
+        apply_cache_markers(&mut messages);
+        assert_eq!(marker_count(&messages), 0);
+        // Serialized JSON must omit cache_control entirely on unmarked blocks.
+        let json = serde_json::to_string(&messages).unwrap();
+        assert!(!json.contains("cache_control"), "{json}");
+    }
+
+    #[test]
+    fn cache_marker_single_anchor_when_one_tool_result_message() {
+        let mut messages = vec![
+            WireMessage {
+                role: "user",
+                content: vec![text_block("intent")],
+            },
+            WireMessage {
+                role: "assistant",
+                content: vec![text_block("calling")],
+            },
+            WireMessage {
+                role: "user",
+                content: vec![tool_result_block("toolu_1")],
+            },
+        ];
+        apply_cache_markers(&mut messages);
+        assert_eq!(marker_count(&messages), 1);
+    }
+
+    #[test]
+    fn system_serializes_as_cached_text_block_array() {
+        let body = Request {
+            model: "claude-test",
+            max_tokens: 8192,
+            stream: true,
+            system: vec![WireSystemBlock {
+                kind: "text",
+                text: "you are skope",
+                cache_control: Some(CacheControl::ephemeral()),
+            }],
+            messages: vec![],
+            tools: vec![],
+        };
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            json["system"],
+            serde_json::json!([{
+                "type": "text",
+                "text": "you are skope",
+                "cache_control": {"type": "ephemeral"}
+            }])
+        );
     }
 }

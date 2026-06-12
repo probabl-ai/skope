@@ -116,27 +116,37 @@ fn doom_key_for_outcome(
     (format!("{doom_key}::{tag}"), tag)
 }
 
-fn observe_capture(
-    ev: &ProviderEvent,
-    text: &mut String,
-    tools: &mut Vec<serde_json::Value>,
-    input_tokens: &mut Option<u32>,
-    output_tokens: &mut Option<u32>,
-    stop_reason: &mut Option<String>,
-) {
+/// Per-attempt accumulators for the provider debug events.
+#[derive(Debug, Default)]
+struct AttemptCapture {
+    text: String,
+    tools: Vec<serde_json::Value>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_creation: Option<u32>,
+    cache_read: Option<u32>,
+    stop_reason: Option<String>,
+}
+
+fn observe_capture(ev: &ProviderEvent, cap: &mut AttemptCapture) {
     match ev {
-        ProviderEvent::TextDelta { delta } => text.push_str(delta),
+        ProviderEvent::TextDelta { delta } => cap.text.push_str(delta),
         ProviderEvent::ToolUse { id, name, input } => {
-            tools.push(serde_json::json!({"id": id, "name": name, "input": input}));
+            cap.tools
+                .push(serde_json::json!({"id": id, "name": name, "input": input}));
         }
         ProviderEvent::Done {
-            stop_reason: sr,
-            input_tokens: it,
-            output_tokens: ot,
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
         } => {
-            *input_tokens = *it;
-            *output_tokens = *ot;
-            *stop_reason = Some(sr.clone());
+            cap.input_tokens = *input_tokens;
+            cap.output_tokens = *output_tokens;
+            cap.cache_creation = *cache_creation_input_tokens;
+            cap.cache_read = *cache_read_input_tokens;
+            cap.stop_reason = Some(stop_reason.clone());
         }
     }
 }
@@ -203,6 +213,8 @@ async fn run_agent_inner(
     let mut tool_errors: u32 = 0;
     let mut total_input: u32 = 0;
     let mut total_output: u32 = 0;
+    let mut total_cache_creation: u32 = 0;
+    let mut total_cache_read: u32 = 0;
     let mut last_stop_reason: Option<String> = None;
     let mut cancelled = false;
     // Traces are deliberately preserved across soft resets — a reset
@@ -360,9 +372,13 @@ async fn run_agent_inner(
                             stop_reason,
                             input_tokens,
                             output_tokens,
+                            cache_creation_input_tokens,
+                            cache_read_input_tokens,
                         } => {
                             if let Some(t) = input_tokens { total_input = total_input.saturating_add(t); }
                             if let Some(t) = output_tokens { total_output = total_output.saturating_add(t); }
+                            if let Some(t) = cache_creation_input_tokens { total_cache_creation = total_cache_creation.saturating_add(t); }
+                            if let Some(t) = cache_read_input_tokens { total_cache_read = total_cache_read.saturating_add(t); }
                             last_stop_reason = Some(stop_reason);
                         }
                     }
@@ -543,6 +559,7 @@ async fn run_agent_inner(
                         tool_input: tool_input.clone(),
                         tool_result_xml: o.content.clone(),
                         is_error: o.is_error,
+                        superseded: false,
                     });
                 }
             }
@@ -556,6 +573,8 @@ async fn run_agent_inner(
             model: cfg.provider.model().to_string(),
             input_tokens: (total_input > 0).then_some(total_input),
             output_tokens: (total_output > 0).then_some(total_output),
+            cache_creation_input_tokens: (total_cache_creation > 0).then_some(total_cache_creation),
+            cache_read_input_tokens: (total_cache_read > 0).then_some(total_cache_read),
             duration_ms,
             stop_reason: if cancelled {
                 Some("cancelled".into())
@@ -628,11 +647,7 @@ async fn stream_with_retry(
             }
         });
 
-        let mut attempt_text = String::new();
-        let mut attempt_tools: Vec<serde_json::Value> = Vec::new();
-        let mut attempt_input: Option<u32> = None;
-        let mut attempt_output: Option<u32> = None;
-        let mut attempt_stop: Option<String> = None;
+        let mut cap = AttemptCapture::default();
         let mut caller_dropped = false;
 
         // Drive the stream task and tee events to both the caller and the
@@ -643,10 +658,7 @@ async fn stream_with_retry(
                 joined = &mut stream_task => {
                     // Drain any remaining capture events before exiting.
                     while let Ok(ev) = capture_rx.try_recv() {
-                        observe_capture(
-                            &ev, &mut attempt_text, &mut attempt_tools,
-                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
-                        );
+                        observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
                         }
@@ -658,10 +670,7 @@ async fn stream_with_retry(
                 }
                 ev = capture_rx.recv() => {
                     if let Some(ev) = ev {
-                        observe_capture(
-                            &ev, &mut attempt_text, &mut attempt_tools,
-                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
-                        );
+                        observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
                         }
@@ -679,11 +688,13 @@ async fn stream_with_retry(
             turn,
             attempt,
             duration_ms,
-            text: attempt_text,
-            tool_uses: serde_json::Value::Array(attempt_tools),
-            input_tokens: attempt_input,
-            output_tokens: attempt_output,
-            stop_reason: attempt_stop,
+            text: cap.text,
+            tool_uses: serde_json::Value::Array(cap.tools),
+            input_tokens: cap.input_tokens,
+            output_tokens: cap.output_tokens,
+            cache_creation_input_tokens: cap.cache_creation,
+            cache_read_input_tokens: cap.cache_read,
+            stop_reason: cap.stop_reason,
             error: error_text,
         });
 

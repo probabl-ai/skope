@@ -229,6 +229,16 @@ pub enum EntryKind {
         input_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
+        /// Prompt tokens written to the provider's cache this turn
+        /// (billed at the cache-write premium). `input_tokens` above is
+        /// the uncached remainder only. Omitted when zero so older
+        /// journals deserialize unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u32>,
+        /// Prompt tokens served from the provider's cache this turn
+        /// (billed at the cache-read discount).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_input_tokens: Option<u32>,
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
@@ -806,6 +816,8 @@ mod tests {
                 model: "claude-opus-4-7".into(),
                 input_tokens: Some(123),
                 output_tokens: Some(45),
+                cache_creation_input_tokens: Some(800),
+                cache_read_input_tokens: Some(11000),
                 duration_ms: 678,
                 stop_reason: Some("end_turn".into()),
                 tool_calls: Some(2),

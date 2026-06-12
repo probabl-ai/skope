@@ -250,6 +250,8 @@ fn write_entry(out: &mut String, entry: &Entry) {
             model,
             input_tokens,
             output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
             duration_ms,
             stop_reason,
             tool_calls,
@@ -266,6 +268,12 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             if let Some(t) = output_tokens {
                 let _ = write!(header, " output_tokens=\"{t}\"");
+            }
+            if let Some(t) = cache_creation_input_tokens {
+                let _ = write!(header, " cache_creation_input_tokens=\"{t}\"");
+            }
+            if let Some(t) = cache_read_input_tokens {
+                let _ = write!(header, " cache_read_input_tokens=\"{t}\"");
             }
             if let Some(s) = stop_reason {
                 let _ = write!(header, " stop_reason=\"{}\"", escape_attr(s));
@@ -1508,6 +1516,8 @@ mod tests {
             model: "m".into(),
             input_tokens: None,
             output_tokens: None,
+            cache_creation_input_tokens: Some(800),
+            cache_read_input_tokens: Some(11000),
             duration_ms: 1,
             stop_reason: None,
             tool_calls: Some(7),
@@ -1516,6 +1526,8 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains("tool_calls=\"7\""), "{xml}");
         assert!(xml.contains("tool_errors=\"3\""), "{xml}");
+        assert!(xml.contains("cache_creation_input_tokens=\"800\""), "{xml}");
+        assert!(xml.contains("cache_read_input_tokens=\"11000\""), "{xml}");
     }
 
     #[test]
@@ -1524,6 +1536,8 @@ mod tests {
             model: "m".into(),
             input_tokens: None,
             output_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
             duration_ms: 1,
             stop_reason: None,
             tool_calls: Some(7),
@@ -1532,5 +1546,7 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains("tool_calls=\"7\""), "{xml}");
         assert!(!xml.contains("tool_errors="), "{xml}");
+        assert!(!xml.contains("cache_creation_input_tokens="), "{xml}");
+        assert!(!xml.contains("cache_read_input_tokens="), "{xml}");
     }
 }

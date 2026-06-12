@@ -257,6 +257,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_input_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
@@ -406,6 +410,8 @@ impl From<crate::core::session::LiveEvent> for Event {
                 tool_uses,
                 input_tokens,
                 output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
                 stop_reason,
                 error,
             } => Event::AgentProviderResponse {
@@ -416,6 +422,8 @@ impl From<crate::core::session::LiveEvent> for Event {
                 tool_uses,
                 input_tokens,
                 output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
                 stop_reason,
                 error,
             },

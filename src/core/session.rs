@@ -273,6 +273,8 @@ pub enum LiveEvent {
         tool_uses: serde_json::Value,
         input_tokens: Option<u32>,
         output_tokens: Option<u32>,
+        cache_creation_input_tokens: Option<u32>,
+        cache_read_input_tokens: Option<u32>,
         stop_reason: Option<String>,
         error: Option<String>,
     },
