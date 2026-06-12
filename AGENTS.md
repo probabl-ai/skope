@@ -85,5 +85,8 @@ actually diverge from this one.
 
 - Conventional commits: `feat(daemon): ...`, `fix(kernel): ...`,
   `docs(design): ...`.
+- Pushes follow the same flow as commits: after committing, push in the
+  same style. Pushing directly to `master`/`main` is fine for now (no PR
+  required); this tightens once CI gating matters.
 - Do not commit `.skope/` from example workspaces; it is per-user state.
 - Never amend or force-push without explicit user request.
