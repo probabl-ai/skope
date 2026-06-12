@@ -707,6 +707,10 @@ const renderAgentTurn = (entry) => {
   if (entry.duration_ms != null) bits.push(`${entry.duration_ms}ms`);
   if (entry.input_tokens != null) bits.push(`in ${entry.input_tokens}`);
   if (entry.output_tokens != null) bits.push(`out ${entry.output_tokens}`);
+  if (entry.cache_read_input_tokens != null)
+    bits.push(`cache ${entry.cache_read_input_tokens}r`);
+  if (entry.cache_creation_input_tokens != null)
+    bits.push(`${entry.cache_creation_input_tokens}w`);
   if (entry.tool_calls != null) bits.push(`tools ${entry.tool_calls}`);
   if (entry.stop_reason) bits.push(`stop: ${entry.stop_reason}`);
   const info = document.createElement("div");
@@ -2016,6 +2020,16 @@ const renderDebugPair = (key) => {
     if (resp.output_tokens != null) {
       const tok = document.createElement("span");
       tok.textContent = `out ${resp.output_tokens}`;
+      head.appendChild(tok);
+    }
+    if (resp.cache_read_input_tokens != null) {
+      const tok = document.createElement("span");
+      tok.textContent = `cache ${resp.cache_read_input_tokens}r`;
+      head.appendChild(tok);
+    }
+    if (resp.cache_creation_input_tokens != null) {
+      const tok = document.createElement("span");
+      tok.textContent = `cache ${resp.cache_creation_input_tokens}w`;
       head.appendChild(tok);
     }
     if (resp.stop_reason) {
