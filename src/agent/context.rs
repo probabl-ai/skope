@@ -1003,7 +1003,12 @@ mod tests {
         super::dedupe_unchanged_reads(&mut traces);
         assert!(traces[1].tool_result_xml.contains("same_as=\"toolu_r1\""));
         // The file changes on disk; a third read returns new content.
-        traces.push(read_trace("e3", "toolu_r3", "src/foo.rs", "<read>V2</read>"));
+        traces.push(read_trace(
+            "e3",
+            "toolu_r3",
+            "src/foo.rs",
+            "<read>V2</read>",
+        ));
         super::dedupe_unchanged_reads(&mut traces);
         // New content survives; the old survivor and the intermediate
         // `_unchanged` stub both re-point at it.
@@ -1037,7 +1042,10 @@ mod tests {
             skill_trace("e2", "toolu_s2", "loaded skill\n# audit-data\nbody"),
         ];
         super::dedupe_unchanged_reads(&mut traces);
-        assert_eq!(traces[0].tool_result_xml, "loaded skill\n# audit-data\nbody");
+        assert_eq!(
+            traces[0].tool_result_xml,
+            "loaded skill\n# audit-data\nbody"
+        );
         assert!(
             traces[1].tool_result_xml.contains("skill_unchanged"),
             "got: {}",

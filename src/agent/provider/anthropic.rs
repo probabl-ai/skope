@@ -268,8 +268,14 @@ impl Provider for AnthropicProvider {
                     if data.trim().is_empty() {
                         continue;
                     }
-                    handle_sse_data(&data, &events, &mut current_tool, &mut usage, &mut done_sent)
-                        .await?;
+                    handle_sse_data(
+                        &data,
+                        &events,
+                        &mut current_tool,
+                        &mut usage,
+                        &mut done_sent,
+                    )
+                    .await?;
                 }
             }
         }
