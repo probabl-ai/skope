@@ -132,10 +132,11 @@ impl WorkspacePaths {
         None
     }
 
-    /// Enumerate sessions with picker metadata, newest first. One `stat`
-    /// per journal for `last_active`, a line count for `entries`, and a
-    /// bounded head-scan for `title` — never a full journal parse. See
-    /// `design/25-sessions-and-kernel-reset.md`.
+    /// Enumerate sessions with picker metadata, most recently active first
+    /// (journal mtime; sessions without a journal yet fall back to creation
+    /// order). One `stat` per journal for `last_active`, a line count for
+    /// `entries`, and a bounded head-scan for `title` — never a full journal
+    /// parse. See `design/25-sessions-and-kernel-reset.md`.
     pub fn list_session_meta(&self) -> Result<Vec<SessionMeta>> {
         let mut out = Vec::new();
         for id in self.list_sessions()? {
@@ -146,8 +147,10 @@ impl WorkspacePaths {
                 entries: 0,
                 title: None,
             };
+            let mut mtime = None;
             if let Ok(md) = std::fs::metadata(&journal) {
-                meta.last_active = md.modified().ok().and_then(|t| {
+                mtime = md.modified().ok();
+                meta.last_active = mtime.and_then(|t| {
                     OffsetDateTime::from(t)
                         .format(&time::format_description::well_known::Rfc3339)
                         .ok()
@@ -156,9 +159,12 @@ impl WorkspacePaths {
                     scan_journal_head(file, &mut meta);
                 }
             }
-            out.push(meta);
+            out.push((mtime, meta));
         }
-        Ok(out)
+        // Most recently active on top. `None` mtimes (no journal yet) sort
+        // last; the stable sort keeps them in `list_sessions` creation order.
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(out.into_iter().map(|(_, meta)| meta).collect())
     }
 
     /// Enumerate existing sessions under `.skope/sessions/`, newest first.
@@ -424,16 +430,53 @@ mod tests {
 
         let metas = ws.list_session_meta().unwrap();
         assert_eq!(metas.len(), 2);
-        // Newest first.
-        assert_eq!(metas[0].id, "2026-06-10-100000-calm-river");
-        assert_eq!(metas[0].entries, 0);
-        assert_eq!(metas[0].last_active, None);
-        assert_eq!(metas[0].title, None);
+        // The active session sorts first; the journal-less one sorts last.
+        assert_eq!(metas[0].id, "2026-06-09-090000-bright-fox");
+        assert_eq!(metas[0].entries, 4, "blank line skipped, garbage counted");
+        assert!(metas[0].last_active.is_some());
+        assert_eq!(metas[0].title.as_deref(), Some("clean the churn dataset"));
 
-        assert_eq!(metas[1].id, "2026-06-09-090000-bright-fox");
-        assert_eq!(metas[1].entries, 4, "blank line skipped, garbage counted");
-        assert!(metas[1].last_active.is_some());
-        assert_eq!(metas[1].title.as_deref(), Some("clean the churn dataset"));
+        assert_eq!(metas[1].id, "2026-06-10-100000-calm-river");
+        assert_eq!(metas[1].entries, 0);
+        assert_eq!(metas[1].last_active, None);
+        assert_eq!(metas[1].title, None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_session_meta_orders_by_last_activity() {
+        let base = std::env::temp_dir().join(format!("skope-meta-order-{}", ulid::Ulid::new()));
+        let ws = WorkspacePaths::new(&base);
+
+        // Older-created session used just now; newer-created session idle
+        // for an hour. The recently active one must sort first.
+        let old = SessionId::parse("2026-06-01-090000-bright-fox").unwrap();
+        let new = SessionId::parse("2026-06-10-100000-calm-river").unwrap();
+        for id in [&old, &new] {
+            std::fs::create_dir_all(ws.session_dir(id)).unwrap();
+            std::fs::write(ws.journal_file(id), "{}\n").unwrap();
+        }
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options()
+            .write(true)
+            .open(ws.journal_file(&new))
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+
+        let ids: Vec<String> = ws
+            .list_session_meta()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "2026-06-01-090000-bright-fox".to_string(),
+                "2026-06-10-100000-calm-river".to_string(),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

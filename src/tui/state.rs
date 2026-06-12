@@ -69,7 +69,8 @@ pub struct PlanOverlay {
 /// branch in `input::dispatch`, and a pure renderer in `render`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionPicker {
-    /// Sessions newest-first, as delivered by `Event::SessionList`.
+    /// Sessions most-recently-active first, as delivered by
+    /// `Event::SessionList`.
     pub sessions: Vec<SessionMeta>,
     /// Highlighted row.
     pub selected: usize,

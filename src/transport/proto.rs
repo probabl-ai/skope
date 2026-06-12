@@ -103,8 +103,8 @@ pub enum Op {
     /// in-memory state is lost. Refused while an agent run is in flight; a
     /// running cell is interrupted first. See `design/25`.
     KernelReset,
-    /// Enumerate sessions on disk (newest first) with picker metadata. The
-    /// daemon replies with `Event::SessionList`.
+    /// Enumerate sessions on disk (most recently active first) with picker
+    /// metadata. The daemon replies with `Event::SessionList`.
     SessionList,
     /// Switch the daemon's active session in place. `session: null` (or
     /// omitted) creates a fresh session. On success the daemon broadcasts
@@ -360,8 +360,8 @@ pub enum Event {
         stream: String,
         skipped: u64,
     },
-    /// Reply to `Op::SessionList`: every session on disk, newest first,
-    /// plus which one is currently active. See `design/25`.
+    /// Reply to `Op::SessionList`: every session on disk, most recently
+    /// active first, plus which one is currently active. See `design/25`.
     SessionList {
         current: String,
         sessions: Vec<crate::fs::session::SessionMeta>,

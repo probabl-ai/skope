@@ -44,6 +44,11 @@ for `last_active` (mtime), a line count for `entries`, and a bounded
 head-scan (first 16 KiB) for `title` — the first `user_intent` text,
 truncated. No full journal parses.
 
+Sessions are ordered most recently active first (`last_active` mtime, then
+creation order for sessions without a journal yet), so the freshest session
+is on top of every picker. Clients render the list as delivered — no
+client-side re-sorting.
+
 `session_changed` is broadcast to **every** connection, including the
 initiator (one code path for all clients). On receiving it a client must:
 
