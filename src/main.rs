@@ -32,8 +32,9 @@ Configuration:
                            optional `default_provider` for auto-spawned
                            daemons.
   ~/.skope/auth/           Per-provider credentials (mode 0600).
-                           Run `skope login chatgpt` to populate
-                           chatgpt.json via OAuth.
+                           anthropic.json / openai.json accept
+                           { \"api_key\": \"...\" }; run `skope login chatgpt`
+                           to populate chatgpt.json via OAuth.
 
 Env vars:
   ANTHROPIC_API_KEY      OPENAI_API_KEY
@@ -507,7 +508,7 @@ fn pick_provider(
 /// ChatGPT file. Returns the first provider with usable credentials, or
 /// `None` if nothing is configured anywhere.
 fn detect_available_provider() -> Option<ProviderKind> {
-    if env_nonempty("ANTHROPIC_API_KEY") {
+    if env_nonempty("ANTHROPIC_API_KEY") || config::auth_file(ProviderKind::Anthropic).exists() {
         return Some(ProviderKind::Anthropic);
     }
     if env_nonempty("OPENAI_API_KEY") || config::auth_file(ProviderKind::OpenAi).exists() {
@@ -524,14 +525,39 @@ fn env_nonempty(name: &str) -> bool {
 }
 
 fn build_anthropic(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("ANTHROPIC_API_KEY is not set"))?;
+    let key = anthropic_api_key()?;
     Ok(Arc::new(
         AnthropicProvider::new(key, model.to_string(), base_url.to_string())
             .context("build Anthropic provider")?,
     ))
+}
+
+/// Resolve the Anthropic API key: `ANTHROPIC_API_KEY` env first, then an
+/// `api_key` field in `~/.skope/auth/anthropic.json`. Mirrors
+/// [`openai_api_key`] so an Anthropic-compatible endpoint (e.g. a custom
+/// gateway) can be driven from the auth dir without a shell export.
+fn anthropic_api_key() -> Result<String> {
+    if let Ok(k) = std::env::var("ANTHROPIC_API_KEY") {
+        if !k.is_empty() {
+            return Ok(k);
+        }
+    }
+    let path = config::auth_file(ProviderKind::Anthropic);
+    if path.exists() {
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(k) = v.get("api_key").and_then(|s| s.as_str()) {
+            if !k.is_empty() {
+                return Ok(k.to_string());
+            }
+        }
+    }
+    bail!(
+        "ANTHROPIC_API_KEY is not set and {} has no `api_key`",
+        path.display()
+    );
 }
 
 fn build_openai(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
