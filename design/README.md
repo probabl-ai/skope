@@ -28,6 +28,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [21](21-provider-auth.md) | Provider auth | API key + ChatGPT-subscription OAuth (PKCE), token store |
 | [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
 | [24](24-tui.md) | TUI client | Terminal alternative to the web view; same WS protocol |
+| [26](26-mcp-bridge.md) | MCP bridge | `skope mcp` — host LLM drives the plan loop; skope is the subagent |
 
 ## What we believe
 
