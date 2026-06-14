@@ -14,6 +14,7 @@ use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::WorkspacePaths;
 use skope::kernel::{find_python, PythonPath};
+use skope::mcp::{self, McpArgs};
 use skope::permissions::Autonomy;
 use skope::tui::{self, SpawnOptions, TuiArgs};
 
@@ -54,6 +55,9 @@ enum Command {
     /// Open a terminal client against a running daemon (see
     /// `design/24-tui.md`).
     Tui(TuiCliArgs),
+    /// Serve skope as an MCP server over stdio so a host LLM (Claude
+    /// Code) can drive it as a subagent (see `design/26-mcp-bridge.md`).
+    Mcp(McpCliArgs),
     /// Authenticate against a remote LLM provider.
     Login(LoginArgs),
 }
@@ -125,6 +129,49 @@ struct TuiCliArgs {
     /// Enable debug logging in the auto-spawned daemon.
     #[arg(long)]
     debug: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct McpCliArgs {
+    /// Workspace root. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Force TCP connection to this address; skips lock-file discovery
+    /// and auto-spawn.
+    #[arg(long)]
+    addr: Option<std::net::SocketAddr>,
+
+    /// Refuse to auto-spawn a daemon when none is running.
+    #[arg(long)]
+    no_spawn: bool,
+
+    // --- forwarded to the auto-spawned daemon (no effect when
+    //     attaching to an existing one). Autonomy is always L2. ---
+    /// Reuse an existing session by id for the auto-spawned daemon.
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Python interpreter for the auto-spawned daemon.
+    #[arg(long)]
+    python: Option<PathBuf>,
+
+    /// HTTP/WebSocket bind address for the auto-spawned daemon.
+    #[arg(long)]
+    http: Option<std::net::SocketAddr>,
+
+    /// LLM model id for the auto-spawned daemon.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// LLM provider for the auto-spawned daemon.
+    /// One of `anthropic`, `openai`, `chatgpt`.
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override the chosen provider's API base URL.
+    #[arg(long)]
+    base_url: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -203,6 +250,15 @@ fn main() -> Result<()> {
             }
             run_tui(args)
         }
+        Some(Command::Mcp(args)) => {
+            // stdout is the JSON-RPC channel — logs MUST go to stderr, and
+            // only when explicitly requested (a stray subscriber writing to
+            // stdout would corrupt the protocol stream).
+            if std::env::var_os("SKOPE_LOG").is_some() {
+                init_tracing_stderr("info");
+            }
+            run_mcp(args)
+        }
         Some(Command::Login(args)) => {
             init_tracing(false);
             run_login(args)
@@ -248,8 +304,43 @@ fn run_tui(args: TuiCliArgs) -> Result<()> {
     }))
 }
 
+fn run_mcp(args: McpCliArgs) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+    runtime.block_on(mcp::run(McpArgs {
+        workspace: args.workspace,
+        addr: args.addr,
+        no_spawn: args.no_spawn,
+        spawn: SpawnOptions {
+            session: args.session,
+            python: args.python,
+            http: args.http,
+            model: args.model,
+            provider: args.provider,
+            base_url: args.base_url,
+            // Forced to L2 inside the bridge so gates fire.
+            autonomy: Some("L2".into()),
+            debug: false,
+            binary: None,
+        },
+    }))
+}
+
 fn init_tracing(debug: bool) {
     init_tracing_at(if debug { "debug" } else { "info" });
+}
+
+/// Like [`init_tracing_at`] but routes to stderr — for `skope mcp`, where
+/// stdout is reserved for the JSON-RPC protocol stream.
+fn init_tracing_stderr(default: &str) {
+    let filter = EnvFilter::try_from_env("SKOPE_LOG").unwrap_or_else(|_| EnvFilter::new(default));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 fn init_tracing_at(default: &str) {
