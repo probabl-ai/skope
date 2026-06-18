@@ -1,6 +1,6 @@
 [package]
 name = "skope"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2021"
 description = "LLM-native sandboxed notebook with a plan-first agent."
 license = "MIT OR Apache-2.0"

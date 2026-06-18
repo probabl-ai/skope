@@ -4,11 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "skope"
-description = "LLM-native sandboxed Python session with a plan-first agent."
+description = "Not a notebook. A journal 📰. Agent driven."
 readme = "README.md"
-license = { text = "MIT OR Apache-2.0" }
+license = { text = "ask :probabl." }
 requires-python = ">=3.8"
-keywords = ["llm", "agent", "notebook", "data-science", "sandbox"]
+# Version is sourced from Cargo.toml [package].version by maturin.
+dynamic = ["version"]
+keywords = ["agent", "notebook", "data-science", "sandbox"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -18,11 +20,7 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 # No runtime dependencies: skope uses whatever python3 is on PATH for the
-# kernel (the kernel bootstrap imports stdlib only). See design/25-packaging.md.
-dynamic = ["version"]
-
-[project.urls]
-Repository = "https://github.com/probabl-ai/skope"
+# kernel (the kernel bootstrap imports stdlib only).
 
 [tool.maturin]
 # Package the Cargo [[bin]] (not a Python extension): maturin builds the

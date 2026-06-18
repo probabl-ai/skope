@@ -1,22 +1,20 @@
-# skope
+# skope 🔎
 
-LLM-native sandboxed Python session with a plan-first agent. Single Rust binary,
-WebSocket transport, append-only on-disk state.
+Not a notebook. 
+A journal 📰.
+Agent driven.
 
-Design docs live in [`design/`](design/README.md). Contribution rules live in
-[`AGENTS.md`](AGENTS.md).
 
 ## Status
 
-v0, walking skeleton. macOS dev only.
+🚧 v0, walking skeleton. macOS dev only.
 
 ## Install
 
-skope ships as a PyPI wheel — a self-contained binary, no Rust toolchain
-needed:
+skope ships as a PyPI wheel — a self-contained binary:
 
 ```sh
-uv tool install skope     # or: pipx install skope / pip install skope
+uv tool install skope     # or: pip install skope
 skope tui                  # opens a terminal client (auto-spawns the daemon)
 
 uvx skope tui              # zero-install trial
@@ -25,27 +23,14 @@ uvx skope tui              # zero-install trial
 skope runs Python cells with whatever `python3` is on PATH, **not** its own
 install env — so activate your project's environment first (or use
 `uv run skope tui`) to give cells access to your packages. Override explicitly
-with `--python /path/to/python`. See [design/25-packaging.md](design/25-packaging.md).
+with `--python /path/to/python`.
 
 ## Requirements (development)
 
 - Rust **stable** (pinned in `rust-toolchain.toml`)
 - [`just`](https://github.com/casey/just) for repo recipes
 
-## Quickstart (from source)
-
-```sh
-just build                              # cargo build
-just run -- version                     # run the CLI
-just run -- daemon --workspace . --debug
-# → open http://127.0.0.1:8765/  (override with --http 127.0.0.1:N)
-just run -- tui --workspace .           # terminal client; auto-spawns the
-                                        # daemon if none is running. Pass
-                                        # --python / --http / --model /
-                                        # --autonomy to forward to it.
-                                        # See design/24-tui.md.
-just check                              # fmt-check + clippy + tests
-```
+## Quickstart 
 
 With `ANTHROPIC_API_KEY` set, the agent is enabled. The header has an L2/L3
 autonomy toggle: at L2 the agent runs cells and edits files automatically
@@ -78,10 +63,9 @@ The model can force a prompt at any level by setting
 Every write tool snapshots the prior state under
 `.skope/sessions/<session-id>/snapshots/<step_id>/` for future revert support.
 
-## Layout
 
-- `src/` — Rust source (single crate at root for v0)
-- `web/` — embedded static UI (`index.html`, `app.js`, `style.css`)
-- `design/` — short design docs (read these before changing behavior)
-- `AGENTS.md` — contribution rules (read first)
-- `justfile` — repo recipes
+Watch this space.
+
+---
+
+© Probabl.

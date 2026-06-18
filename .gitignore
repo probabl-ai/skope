@@ -1,6 +1,9 @@
 # Rust
 /target
 
+# Python build artifacts (uv publish reads from here)
+/dist
+
 # Skope per-workspace runtime state. Everything skope owns lives under
 # .skope/ (notebooks, values, snapshots, state, lock, sock). The user's
 # own files (src/, experiments/, tests/, data/, pyproject.toml,
