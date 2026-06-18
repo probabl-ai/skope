@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "skope"
+description = "Not a notebook. A journal 📰. Agent driven."
+readme = "README.md"
+license = { text = "ask :probabl." }
+requires-python = ">=3.8"
+# Version is sourced from Cargo.toml [package].version by maturin.
+dynamic = ["version"]
+keywords = ["agent", "notebook", "data-science", "sandbox"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "License :: Other/Proprietary License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+# No runtime dependencies: skope uses whatever python3 is on PATH for the
+# kernel (the kernel bootstrap imports stdlib only).
+
+[tool.maturin]
+# Package the Cargo [[bin]] (not a Python extension): maturin builds the
+# `skope` executable and drops it in the wheel's scripts dir so it lands on
+# PATH after `pip install`. The [lib] is a plain rlib, not a cdylib, so it is
+# not mistaken for an extension module.
+bindings = "bin"
