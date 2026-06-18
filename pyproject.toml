@@ -14,7 +14,9 @@ keywords = ["agent", "notebook", "data-science", "sandbox"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
+    "License :: Other/Proprietary License",
     "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering",

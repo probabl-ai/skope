@@ -25,11 +25,6 @@ install env — so activate your project's environment first (or use
 `uv run skope tui`) to give cells access to your packages. Override explicitly
 with `--python /path/to/python`.
 
-## Requirements (development)
-
-- Rust **stable** (pinned in `rust-toolchain.toml`)
-- [`just`](https://github.com/casey/just) for repo recipes
-
 ## Quickstart 
 
 With `ANTHROPIC_API_KEY` set, the agent is enabled. The header has an L2/L3
