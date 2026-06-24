@@ -12,6 +12,7 @@ pub mod files;
 pub mod fs;
 pub mod git;
 pub mod kernel;
+pub mod mcp;
 pub mod permissions;
 pub mod plans;
 pub mod scripts;

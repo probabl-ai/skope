@@ -14,6 +14,7 @@ use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::WorkspacePaths;
 use skope::kernel::{find_python, PythonPath};
+use skope::mcp::{self, McpArgs};
 use skope::permissions::Autonomy;
 use skope::tui::{self, SpawnOptions, TuiArgs};
 
@@ -31,8 +32,9 @@ Configuration:
                            optional `default_provider` for auto-spawned
                            daemons.
   ~/.skope/auth/           Per-provider credentials (mode 0600).
-                           Run `skope login chatgpt` to populate
-                           chatgpt.json via OAuth.
+                           anthropic.json / openai.json accept
+                           { \"api_key\": \"...\" }; run `skope login chatgpt`
+                           to populate chatgpt.json via OAuth.
 
 Env vars:
   ANTHROPIC_API_KEY      OPENAI_API_KEY
@@ -54,6 +56,9 @@ enum Command {
     /// Open a terminal client against a running daemon (see
     /// `design/24-tui.md`).
     Tui(TuiCliArgs),
+    /// Serve skope as an MCP server over stdio so a host LLM (Claude
+    /// Code) can drive it as a subagent (see `design/26-mcp-bridge.md`).
+    Mcp(McpCliArgs),
     /// Authenticate against a remote LLM provider.
     Login(LoginArgs),
 }
@@ -125,6 +130,49 @@ struct TuiCliArgs {
     /// Enable debug logging in the auto-spawned daemon.
     #[arg(long)]
     debug: bool,
+}
+
+#[derive(Debug, clap::Args)]
+struct McpCliArgs {
+    /// Workspace root. Defaults to the current directory.
+    #[arg(long)]
+    workspace: Option<PathBuf>,
+
+    /// Force TCP connection to this address; skips lock-file discovery
+    /// and auto-spawn.
+    #[arg(long)]
+    addr: Option<std::net::SocketAddr>,
+
+    /// Refuse to auto-spawn a daemon when none is running.
+    #[arg(long)]
+    no_spawn: bool,
+
+    // --- forwarded to the auto-spawned daemon (no effect when
+    //     attaching to an existing one). Autonomy is always L2. ---
+    /// Reuse an existing session by id for the auto-spawned daemon.
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Python interpreter for the auto-spawned daemon.
+    #[arg(long)]
+    python: Option<PathBuf>,
+
+    /// HTTP/WebSocket bind address for the auto-spawned daemon.
+    #[arg(long)]
+    http: Option<std::net::SocketAddr>,
+
+    /// LLM model id for the auto-spawned daemon.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// LLM provider for the auto-spawned daemon.
+    /// One of `anthropic`, `openai`, `chatgpt`.
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override the chosen provider's API base URL.
+    #[arg(long)]
+    base_url: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -203,6 +251,15 @@ fn main() -> Result<()> {
             }
             run_tui(args)
         }
+        Some(Command::Mcp(args)) => {
+            // stdout is the JSON-RPC channel — logs MUST go to stderr, and
+            // only when explicitly requested (a stray subscriber writing to
+            // stdout would corrupt the protocol stream).
+            if std::env::var_os("SKOPE_LOG").is_some() {
+                init_tracing_stderr("info");
+            }
+            run_mcp(args)
+        }
         Some(Command::Login(args)) => {
             init_tracing(false);
             run_login(args)
@@ -248,8 +305,43 @@ fn run_tui(args: TuiCliArgs) -> Result<()> {
     }))
 }
 
+fn run_mcp(args: McpCliArgs) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build tokio runtime")?;
+    runtime.block_on(mcp::run(McpArgs {
+        workspace: args.workspace,
+        addr: args.addr,
+        no_spawn: args.no_spawn,
+        spawn: SpawnOptions {
+            session: args.session,
+            python: args.python,
+            http: args.http,
+            model: args.model,
+            provider: args.provider,
+            base_url: args.base_url,
+            // Forced to L2 inside the bridge so gates fire.
+            autonomy: Some("L2".into()),
+            debug: false,
+            binary: None,
+        },
+    }))
+}
+
 fn init_tracing(debug: bool) {
     init_tracing_at(if debug { "debug" } else { "info" });
+}
+
+/// Like [`init_tracing_at`] but routes to stderr — for `skope mcp`, where
+/// stdout is reserved for the JSON-RPC protocol stream.
+fn init_tracing_stderr(default: &str) {
+    let filter = EnvFilter::try_from_env("SKOPE_LOG").unwrap_or_else(|_| EnvFilter::new(default));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
 }
 
 fn init_tracing_at(default: &str) {
@@ -416,7 +508,7 @@ fn pick_provider(
 /// ChatGPT file. Returns the first provider with usable credentials, or
 /// `None` if nothing is configured anywhere.
 fn detect_available_provider() -> Option<ProviderKind> {
-    if env_nonempty("ANTHROPIC_API_KEY") {
+    if env_nonempty("ANTHROPIC_API_KEY") || config::auth_file(ProviderKind::Anthropic).exists() {
         return Some(ProviderKind::Anthropic);
     }
     if env_nonempty("OPENAI_API_KEY") || config::auth_file(ProviderKind::OpenAi).exists() {
@@ -433,14 +525,39 @@ fn env_nonempty(name: &str) -> bool {
 }
 
 fn build_anthropic(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("ANTHROPIC_API_KEY is not set"))?;
+    let key = anthropic_api_key()?;
     Ok(Arc::new(
         AnthropicProvider::new(key, model.to_string(), base_url.to_string())
             .context("build Anthropic provider")?,
     ))
+}
+
+/// Resolve the Anthropic API key: `ANTHROPIC_API_KEY` env first, then an
+/// `api_key` field in `~/.skope/auth/anthropic.json`. Mirrors
+/// [`openai_api_key`] so an Anthropic-compatible endpoint (e.g. a custom
+/// gateway) can be driven from the auth dir without a shell export.
+fn anthropic_api_key() -> Result<String> {
+    if let Ok(k) = std::env::var("ANTHROPIC_API_KEY") {
+        if !k.is_empty() {
+            return Ok(k);
+        }
+    }
+    let path = config::auth_file(ProviderKind::Anthropic);
+    if path.exists() {
+        let raw =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let v: serde_json::Value =
+            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
+        if let Some(k) = v.get("api_key").and_then(|s| s.as_str()) {
+            if !k.is_empty() {
+                return Ok(k.to_string());
+            }
+        }
+    }
+    bail!(
+        "ANTHROPIC_API_KEY is not set and {} has no `api_key`",
+        path.display()
+    );
 }
 
 fn build_openai(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {

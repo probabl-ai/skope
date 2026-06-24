@@ -163,7 +163,7 @@ impl WorkspacePaths {
         }
         // Most recently active on top. `None` mtimes (no journal yet) sort
         // last; the stable sort keeps them in `list_sessions` creation order.
-        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out.sort_by_key(|b| std::cmp::Reverse(b.0));
         Ok(out.into_iter().map(|(_, meta)| meta).collect())
     }
 
