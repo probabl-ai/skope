@@ -660,10 +660,10 @@ impl Bridge {
                         plan_markdown,
                     ));
                 }
-                EntryKind::PermissionDecision { request_id, .. } => {
-                    if pending.as_ref().map(|g| &g.request_id) == Some(request_id) {
-                        pending = None;
-                    }
+                EntryKind::PermissionDecision { request_id, .. }
+                    if pending.as_ref().map(|g| &g.request_id) == Some(request_id) =>
+                {
+                    pending = None;
                 }
                 _ => {}
             }
