@@ -188,6 +188,13 @@ pub struct SkopeConfig {
     /// the workspace `git init` bootstrap and plan-step auto-commits.
     /// Default = true.
     pub git_integration: Option<bool>,
+    /// Workspace-relative paths the agent may write to. Each entry is a
+    /// literal file or a directory prefix (e.g. `"notebooks/"`). When
+    /// unset, the whole workspace is writable except the block-list dirs
+    /// (`.skope/`, `.git/`, `target/`, …; see
+    /// `files::paths::is_writable_path`). Set it to clamp writes to
+    /// specific subtrees.
+    pub writable: Option<Vec<String>>,
     pub agent: AgentSettings,
     /// Skills discovery settings. See `SkillsSettings`.
     pub skills: SkillsSettings,
@@ -220,6 +227,12 @@ impl SkopeConfig {
     /// (`ensure_repo()` at startup and plan-step commits).
     pub fn git_integration_enabled(&self) -> bool {
         self.git_integration.unwrap_or(DEFAULT_GIT_INTEGRATION)
+    }
+
+    /// Effective writable allow-list. `None` (the default) means the whole
+    /// workspace is writable except the block-list dirs.
+    pub fn writable_allow_list(&self) -> Option<&[String]> {
+        self.writable.as_deref()
     }
 }
 
@@ -371,6 +384,8 @@ mod tests {
         assert!(cfg.git_integration_enabled());
         assert!(cfg.autonomy.is_none());
         assert!(cfg.system_prompt_path.is_none());
+        // Unset writable → workspace-wide (None).
+        assert!(cfg.writable_allow_list().is_none());
     }
 
     #[test]
@@ -379,6 +394,7 @@ mod tests {
             "autonomy": "L3",
             "system_prompt_path": "/tmp/sp.md",
             "git_integration": false,
+            "writable": ["notebooks/", "data/"],
             "agent": {
                 "max_iterations": 128,
                 "max_resets": 1,
@@ -395,6 +411,10 @@ mod tests {
             Some(std::path::Path::new("/tmp/sp.md"))
         );
         assert!(!cfg.git_integration_enabled());
+        assert_eq!(
+            cfg.writable_allow_list(),
+            Some(["notebooks/".to_string(), "data/".to_string()].as_slice())
+        );
         assert_eq!(cfg.agent.max_iterations(), 128);
         assert_eq!(cfg.agent.max_resets(), 1);
         assert_eq!(cfg.agent.doom_repeat_limit(), 8);

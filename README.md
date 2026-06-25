@@ -40,14 +40,18 @@ autonomy toggle: at L2 the agent runs cells and edits files automatically
 but always prompts on `file_delete`; at L3 everything inside the writable
 allow-list is auto-allowed.
 
-Writable allow-list (hardcoded v0):
+Writable scope: by default the **whole workspace** is writable, except
+skope's own state and machine dirs (`.skope/`, `.git/`, `.venv/`,
+`target/`, `node_modules/`, `dist/`, `build/`). Paths outside the
+workspace are always refused. To clamp writes to specific subtrees, set
+`writable` in `~/.skope/config.json`:
 
-- `src/**`, `experiments/**`, `tests/**`
-- `data/README.md`, `pyproject.toml`, `.gitignore`
+```json
+{ "writable": ["src/", "notebooks/", "pyproject.toml"] }
+```
 
-Anything outside this list is hard-denied (no prompt, no override). In
-particular `.skope/` (where skope keeps its own state) is off-limits.
-The model can force a prompt at any level by setting
+With a list set, anything outside it is hard-denied (no prompt, no
+override). The model can force a prompt at any level by setting
 `require_approval: true` on a write tool call.
 
 ## Tools (v0)
