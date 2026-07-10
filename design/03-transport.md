@@ -141,6 +141,17 @@ If fd 3 is not present (e.g. running the bootstrap by hand for debugging),
 the kernel falls back to writing envelopes to `sys.__stdout__`; the
 daemon does not support that mode.
 
+### Windows: named pipe instead of fd 3
+
+Windows has no fd inheritance, so the protocol channel there is a **named
+pipe** rather than an inherited fd. The daemon creates a server pipe
+(`\\.\pipe\skope-protocol-<ulid>`) and passes its name to the kernel via
+`SKOPE_PROTOCOL_PIPE`; the bootstrap opens that path (`open(name, "wb")`)
+and writes the same JSON envelopes to it. fd 0/1/2 and the barrier
+framing are unchanged. The daemon↔TUI control channel likewise drops the
+Unix socket and uses the existing loopback TCP listener. See
+`src/kernel/process.rs` (`spawn_with_channel`) and `src/platform.rs`.
+
 ## Open questions
 
 1. **Unix socket on supported platforms** vs. always-TCP. Unix sockets give filesystem-permission auth for free. (Lean: TCP for v0, both later. You said "doesn't matter at this moment".)

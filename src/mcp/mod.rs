@@ -76,7 +76,7 @@ fn resolve_or_spawn(workspace: &Path, args: &McpArgs) -> Result<ConnectTarget> {
     if let Some(lock) = LockFile::read(&paths)? {
         if pid_is_alive(lock.pid) {
             debug!(pid = lock.pid, "attaching to running daemon");
-            return Ok(ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)));
+            return Ok(connected_target(workspace, &lock.sock));
         }
     }
     if args.no_spawn {
@@ -94,15 +94,23 @@ fn resolve_or_spawn(workspace: &Path, args: &McpArgs) -> Result<ConnectTarget> {
     // bridge restarts. `forget` suppresses `DaemonChild::drop`'s SIGINT.
     std::mem::forget(child);
     let lock = LockFile::read(&paths)?.context("daemon spawned but lock file disappeared")?;
-    Ok(ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)))
+    Ok(connected_target(workspace, &lock.sock))
 }
 
-fn resolve_sock(workspace: &Path, sock: &Path) -> PathBuf {
-    if sock.is_absolute() {
+/// UDS socket on unix, loopback TCP on Windows (no UDS there).
+#[cfg(unix)]
+fn connected_target(workspace: &Path, sock: &Path) -> ConnectTarget {
+    let sock = if sock.is_absolute() {
         sock.to_path_buf()
     } else {
         workspace.join(sock)
-    }
+    };
+    ConnectTarget::Uds(sock)
+}
+
+#[cfg(windows)]
+fn connected_target(_workspace: &Path, _sock: &Path) -> ConnectTarget {
+    ConnectTarget::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 8765)))
 }
 
 /// The newline-delimited JSON-RPC loop. One request per line in, one

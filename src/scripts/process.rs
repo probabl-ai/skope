@@ -47,11 +47,17 @@ pub fn spawn_script(
         .env("PYTHONUNBUFFERED", "1")
         .env("PYTHONDONTWRITEBYTECODE", "1")
         // Scripts must not pretend to be the kernel; clear the protocol
-        // fd hint even if it somehow leaked in.
+        // channel hints even if they somehow leaked in.
         .env_remove("SKOPE_PROTOCOL_FD")
+        .env_remove("SKOPE_PROTOCOL_PIPE")
         .env("SKOPE_WORKSPACE_ROOT", workspace_root)
-        .process_group(0)
         .kill_on_drop(true);
+    // Own process group so the daemon can signal the entire child tree
+    // (incl. grandchildren) on cancel/timeout without hitting itself.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::platform::CREATE_NEW_PROCESS_GROUP);
     if let Some(pp) = build_pythonpath(Some(workspace_root)) {
         cmd.env("PYTHONPATH", pp);
     }

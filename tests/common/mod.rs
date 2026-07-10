@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::client_async;
@@ -86,7 +88,11 @@ impl Daemon {
         // flakes on slow CI runners.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
+            // Windows has no UDS listener; only the TCP one must come up.
+            #[cfg(unix)]
             let uds_up = UnixStream::connect(&sock).await.is_ok();
+            #[cfg(not(unix))]
+            let uds_up = true;
             let tcp_up = TcpStream::connect(tcp_addr).await.is_ok();
             if uds_up && tcp_up {
                 break;
@@ -108,11 +114,21 @@ impl Daemon {
         }
     }
 
+    /// Open a WebSocket over the daemon's UDS (unix). The returned stream
+    /// type is generic to the test helpers (`send_op`/`next_event`), so
+    /// Windows transparently routes `ws_uds` over loopback TCP instead —
+    /// letting the shared e2e tests run unchanged on both platforms.
+    #[cfg(unix)]
     pub async fn ws_uds(&self) -> WebSocketStream<UnixStream> {
         let stream = UnixStream::connect(&self.sock).await.unwrap();
         let request = "ws://localhost/".into_client_request().unwrap();
         let (ws, _) = client_async(request, stream).await.unwrap();
         ws
+    }
+
+    #[cfg(windows)]
+    pub async fn ws_uds(&self) -> WebSocketStream<TcpStream> {
+        self.ws_tcp().await
     }
 
     pub async fn ws_tcp(&self) -> WebSocketStream<TcpStream> {

@@ -19,7 +19,6 @@
 //! handle waits for the initial `Ready` envelope before returning
 //! (bounded by `READY_TIMEOUT`).
 
-use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -144,8 +143,8 @@ impl KernelHandle {
         // miss the kernel's `ready` envelope due to a race.
         let mut sub = env_tx.subscribe();
 
-        // Adopt the protocol fd as an async-readable handle.
-        let protocol = adopt_protocol_fd(spawned.protocol)?;
+        // Adopt the protocol channel as an async-readable handle.
+        let protocol = adopt_protocol_fd(spawned.protocol).await?;
 
         let tracker: Tracker = Arc::new(Mutex::new(CloseTracker::default()));
         let close_notify: CloseNotify = Arc::new(tokio::sync::Notify::new());
@@ -237,17 +236,11 @@ impl KernelHandle {
             .map_err(|_| anyhow!("kernel command channel closed"))
     }
 
-    /// Send SIGINT to the running kernel (used to cancel a cell).
+    /// Interrupt the running kernel (used to cancel a cell). Delivers
+    /// SIGINT on unix / CTRL_BREAK on Windows to the kernel's process
+    /// group. Best-effort — a kernel that already exited is not an error.
     pub fn interrupt(&self) -> Result<()> {
-        // SAFETY: kill is a standard POSIX call with no side effects beyond
-        // signal delivery. Always safe.
-        let rc = unsafe { libc::kill(self.inner.pid as libc::pid_t, libc::SIGINT) };
-        if rc != 0 {
-            return Err(anyhow::anyhow!(
-                "kill SIGINT failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        crate::platform::interrupt(self.inner.pid);
         Ok(())
     }
 
@@ -282,13 +275,15 @@ impl KernelHandle {
     }
 }
 
-/// Wrap the raw protocol fd in a tokio-friendly async reader.
+/// Wrap the raw protocol channel in a tokio-friendly async reader.
 ///
-/// Uses `tokio::net::unix::pipe::Receiver`, which registers the pipe
-/// with the runtime's reactor and supports zero-copy async reads. The
-/// fd must be non-blocking; we set the flag here before handing it
-/// over.
-fn adopt_protocol_fd(fd: OwnedFd) -> Result<tokio::net::unix::pipe::Receiver> {
+/// Unix: `tokio::net::unix::pipe::Receiver`, which registers the pipe
+/// with the runtime's reactor and supports zero-copy async reads. The fd
+/// must be non-blocking; we set the flag here before handing it over.
+#[cfg(unix)]
+async fn adopt_protocol_fd(
+    fd: process::ProtocolChannel,
+) -> Result<tokio::net::unix::pipe::Receiver> {
     use std::os::fd::AsRawFd;
     let raw = fd.as_raw_fd();
     // SAFETY: fcntl on an owned fd. Setting O_NONBLOCK is safe.
@@ -302,6 +297,17 @@ fn adopt_protocol_fd(fd: OwnedFd) -> Result<tokio::net::unix::pipe::Receiver> {
         }
     }
     Ok(tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?)
+}
+
+/// Windows: the channel is a named-pipe server; wait for the kernel to
+/// connect (it opens the pipe by name at bootstrap), then read from it.
+#[cfg(windows)]
+async fn adopt_protocol_fd(server: process::ProtocolChannel) -> Result<process::ProtocolChannel> {
+    server
+        .connect()
+        .await
+        .context("kernel protocol pipe connect")?;
+    Ok(server)
 }
 
 async fn stdin_driver(
@@ -340,7 +346,7 @@ async fn stdin_driver(
 /// (they can occur during kernel crashes and are never silently
 /// substituted with a `Diagnostic`).
 async fn protocol_driver(
-    protocol: tokio::net::unix::pipe::Receiver,
+    protocol: impl tokio::io::AsyncRead + Unpin,
     out: broadcast::Sender<KernelEnvelope>,
     tracker: Tracker,
     close_notify: CloseNotify,

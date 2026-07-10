@@ -47,6 +47,8 @@ async fn handshake(mut conn: skope::tui::Connection) {
     let _ = conn.close().await;
 }
 
+// UDS is unix-only; Windows exercises the same handshake over TCP below.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_handshake_over_uds() {
     let Some(daemon) = Daemon::spawn().await else {
@@ -71,6 +73,7 @@ async fn tui_handshake_over_tcp() {
     daemon.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tui_resolve_prefers_uds_when_lock_alive() {
     let Some(daemon) = Daemon::spawn().await else {

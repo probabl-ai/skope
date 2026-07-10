@@ -7,23 +7,32 @@
 //! is transport-agnostic.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 
-use crate::fs::daemon::{pid_is_alive, LockFile};
+#[cfg(unix)]
+use crate::fs::daemon::pid_is_alive;
+#[cfg(unix)]
+use crate::fs::daemon::LockFile;
+#[cfg(unix)]
 use crate::fs::session::WorkspacePaths;
 
 /// What we resolved the connection to: either a UDS path or a TCP addr.
 #[derive(Debug, Clone)]
 pub enum ConnectTarget {
+    #[cfg(unix)]
     Uds(PathBuf),
     Tcp(SocketAddr),
 }
@@ -32,31 +41,42 @@ impl ConnectTarget {
     /// Pick a target for `skope tui`:
     ///
     /// 1. If `addr` is set → TCP.
-    /// 2. Else read `<workspace>/.skope/daemon/lock`; if `pid` is alive,
-    ///    use its UDS socket.
+    /// 2. (unix) Else read `<workspace>/.skope/daemon/lock`; if `pid` is
+    ///    alive, use its UDS socket.
     /// 3. Else fall back to TCP `127.0.0.1:8765` (default daemon bind).
     ///    Auto-spawn happens in a later PR; today this surfaces a
     ///    connection error if no daemon is running.
+    ///
+    /// Windows has no UDS, so step 2 is skipped — the daemon is reached
+    /// over loopback TCP. A non-default daemon `--http` port therefore
+    /// needs an explicit `--addr` on the client.
+    // ponytail: default-port TCP fallback on Windows; record the bound
+    // addr in the lock if custom ports there ever matter.
     pub fn resolve(workspace: &Path, addr: Option<SocketAddr>) -> Result<Self> {
         if let Some(addr) = addr {
             return Ok(Self::Tcp(addr));
         }
-        let paths = WorkspacePaths::new(workspace.to_path_buf());
-        match LockFile::read(&paths)? {
-            Some(lock) if pid_is_alive(lock.pid) => {
-                let sock = if lock.sock.is_absolute() {
-                    lock.sock
-                } else {
-                    workspace.join(&lock.sock)
-                };
-                Ok(Self::Uds(sock))
+        #[cfg(unix)]
+        {
+            let paths = WorkspacePaths::new(workspace.to_path_buf());
+            if let Some(lock) = LockFile::read(&paths)? {
+                if pid_is_alive(lock.pid) {
+                    let sock = if lock.sock.is_absolute() {
+                        lock.sock
+                    } else {
+                        workspace.join(&lock.sock)
+                    };
+                    return Ok(Self::Uds(sock));
+                }
             }
-            // Default daemon bind (127.0.0.1:8765) as a const, no parse.
-            _ => Ok(Self::Tcp(SocketAddr::V4(SocketAddrV4::new(
-                Ipv4Addr::new(127, 0, 0, 1),
-                8765,
-            )))),
         }
+        #[cfg(windows)]
+        let _ = workspace;
+        // Default daemon bind (127.0.0.1:8765) as a const, no parse.
+        Ok(Self::Tcp(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(127, 0, 0, 1),
+            8765,
+        ))))
     }
 }
 
@@ -91,6 +111,7 @@ impl Connection {
 /// Open a WebSocket to the resolved target.
 pub async fn connect(target: ConnectTarget) -> Result<Connection> {
     let ws = match target {
+        #[cfg(unix)]
         ConnectTarget::Uds(path) => {
             let stream = UnixStream::connect(&path)
                 .await
@@ -126,6 +147,7 @@ pub async fn connect(target: ConnectTarget) -> Result<Connection> {
 /// this enum forwards the four trait methods to whichever variant is
 /// active.
 pub enum AnyStream {
+    #[cfg(unix)]
     Uds(UnixStream),
     Tcp(TcpStream),
 }
@@ -137,6 +159,7 @@ impl AsyncRead for AnyStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             AnyStream::Uds(s) => Pin::new(s).poll_read(cx, buf),
             AnyStream::Tcp(s) => Pin::new(s).poll_read(cx, buf),
         }
@@ -150,6 +173,7 @@ impl AsyncWrite for AnyStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match self.get_mut() {
+            #[cfg(unix)]
             AnyStream::Uds(s) => Pin::new(s).poll_write(cx, buf),
             AnyStream::Tcp(s) => Pin::new(s).poll_write(cx, buf),
         }
@@ -157,6 +181,7 @@ impl AsyncWrite for AnyStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             AnyStream::Uds(s) => Pin::new(s).poll_flush(cx),
             AnyStream::Tcp(s) => Pin::new(s).poll_flush(cx),
         }
@@ -164,6 +189,7 @@ impl AsyncWrite for AnyStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match self.get_mut() {
+            #[cfg(unix)]
             AnyStream::Uds(s) => Pin::new(s).poll_shutdown(cx),
             AnyStream::Tcp(s) => Pin::new(s).poll_shutdown(cx),
         }

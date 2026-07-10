@@ -141,16 +141,19 @@ impl ScriptHandle {
         self.inner.pid
     }
 
-    /// Best-effort SIGINT to the child's process group. Succeeds even
+    /// Best-effort interrupt of the child's process group. Succeeds even
     /// if the child already exited.
     pub fn interrupt(&self) {
         if let Some(pid) = self.inner.pid {
-            signal_pgid(pid as libc::pid_t, libc::SIGINT);
+            crate::platform::interrupt_group(pid);
         }
     }
 
-    /// Cooperative shutdown: SIGINT → 2 s grace → SIGTERM → 2 s grace →
-    /// SIGKILL on the child's process group. Idempotent.
+    /// Cooperative shutdown of the child's process group. On unix:
+    /// SIGINT → 2 s grace → SIGTERM → 2 s grace → SIGKILL. On Windows
+    /// there is no graceful SIGTERM tier, so `terminate`/`kill` both map
+    /// to `TerminateProcess`; the escalation still gives the child a
+    /// CTRL_BREAK grace window first. Idempotent.
     ///
     /// Does not block on the readers; their EOFs will follow naturally
     /// from the child closing its end of the pipes. The owning
@@ -160,21 +163,20 @@ impl ScriptHandle {
         let Some(pid) = self.inner.pid else {
             return Ok(());
         };
-        let pid = pid as libc::pid_t;
-        // SIGINT.
-        signal_pgid(pid, libc::SIGINT);
+        // Interrupt (SIGINT / CTRL_BREAK).
+        crate::platform::interrupt_group(pid);
         if wait_for_exit(self, SHUTDOWN_GRACE).await {
             return Ok(());
         }
-        // SIGTERM.
-        warn!(pid, "script did not exit on SIGINT; sending SIGTERM");
-        signal_pgid(pid, libc::SIGTERM);
+        // Terminate (SIGTERM / TerminateProcess).
+        warn!(pid, "script did not exit on interrupt; terminating");
+        crate::platform::terminate_group(pid);
         if wait_for_exit(self, SHUTDOWN_GRACE).await {
             return Ok(());
         }
-        // SIGKILL.
-        warn!(pid, "script still running; sending SIGKILL");
-        signal_pgid(pid, libc::SIGKILL);
+        // Force kill (SIGKILL / TerminateProcess).
+        warn!(pid, "script still running; force killing");
+        crate::platform::kill_group(pid);
         Ok(())
     }
 
@@ -295,36 +297,16 @@ fn classify_status(status: Option<ExitStatus>) -> (ScriptStatusWire, Option<i32>
     }
 }
 
-/// Send `sig` to the process group whose leader has PID `pid`. Best-effort:
-/// `killpg` failing (e.g. ESRCH because the group is already gone) is logged
-/// at debug but not propagated.
-fn signal_pgid(pid: libc::pid_t, sig: libc::c_int) {
-    // SAFETY: killpg is a POSIX call with no side effects beyond signal
-    // delivery.
-    let rc = unsafe { libc::killpg(pid, sig) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        debug!(pid, sig, error = %err, "killpg failed");
-    }
-}
-
-/// Poll `pid` every 50 ms up to `grace` for exit (via `kill(pid, 0)`
-/// returning ESRCH). Returns true if the process has gone.
+/// Poll `pid` every 50 ms up to `grace` for exit. Returns true if the
+/// process has gone.
 async fn wait_for_exit(handle: &ScriptHandle, grace: Duration) -> bool {
     let Some(pid) = handle.inner.pid else {
         return true;
     };
-    let pid = pid as libc::pid_t;
     let deadline = Instant::now() + grace;
     loop {
-        // SAFETY: kill(pid, 0) is a permission/existence probe with no
-        // side effects.
-        let rc = unsafe { libc::kill(pid, 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if err == Some(libc::ESRCH) {
-                return true;
-            }
+        if !crate::platform::process_alive(pid) {
+            return true;
         }
         if Instant::now() >= deadline {
             return false;

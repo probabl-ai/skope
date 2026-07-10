@@ -92,10 +92,7 @@ fn resolve_or_spawn(
     let paths = WorkspacePaths::new(workspace.to_path_buf());
     if let Some(lock) = LockFile::read(&paths)? {
         if pid_is_alive(lock.pid) {
-            return Ok((
-                ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)),
-                None,
-            ));
+            return Ok((connected_target(workspace, &lock.sock), None));
         }
     }
     if args.no_spawn {
@@ -109,21 +106,24 @@ fn resolve_or_spawn(
     // its socket path. `spawn_daemon` has already verified the socket
     // is connectable, so we just need to know where it lives.
     let lock = LockFile::read(&paths)?.context("daemon spawned but lock file disappeared")?;
-    Ok((
-        ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)),
-        Some(child),
-    ))
+    Ok((connected_target(workspace, &lock.sock), Some(child)))
 }
 
-/// Resolve the lock file's `sock` field against the workspace root so
-/// relative paths (`./.skope/daemon/sock`, written when the daemon was
-/// started with `--workspace .`) still work from any cwd.
-fn resolve_sock(workspace: &std::path::Path, sock: &std::path::Path) -> PathBuf {
-    if sock.is_absolute() {
+/// Build the connect target for a live daemon: its UDS socket on unix,
+/// loopback TCP on Windows (which has no UDS — see `client::ConnectTarget`).
+#[cfg(unix)]
+fn connected_target(workspace: &std::path::Path, sock: &std::path::Path) -> ConnectTarget {
+    let sock = if sock.is_absolute() {
         sock.to_path_buf()
     } else {
         workspace.join(sock)
-    }
+    };
+    ConnectTarget::Uds(sock)
+}
+
+#[cfg(windows)]
+fn connected_target(_workspace: &std::path::Path, _sock: &std::path::Path) -> ConnectTarget {
+    ConnectTarget::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 8765)))
 }
 
 async fn run_session(target: ConnectTarget, no_color: bool) -> Result<()> {
@@ -538,9 +538,10 @@ async fn reconnect(
 async fn run_editor(term: &mut crate::tui::ui::Terminal, seed: String) -> Result<Option<String>> {
     use std::io::Write;
 
+    let default_editor = if cfg!(windows) { "notepad" } else { "vi" };
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
-        .unwrap_or_else(|_| "vi".to_string());
+        .unwrap_or_else(|_| default_editor.to_string());
 
     let mut path = std::env::temp_dir();
     path.push(format!("skope-plan-{}.md", ulid::Ulid::new()));

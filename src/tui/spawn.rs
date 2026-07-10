@@ -46,7 +46,7 @@ pub struct SpawnOptions {
 }
 
 /// Handle to a daemon the TUI started. On drop, the process is signalled
-/// to terminate (best-effort, synchronous via `libc::kill`).
+/// to terminate (best-effort, synchronous via `platform::interrupt`).
 pub struct DaemonChild {
     pid: u32,
     workspace: PathBuf,
@@ -84,7 +84,7 @@ impl DaemonChild {
         // SIGINT first — the daemon installs a Ctrl-C handler that
         // unwinds cleanly. SIGTERM is uncaught and would still work,
         // but SIGINT lets the kernel teardown + lock cleanup run.
-        send_signal(self.pid, libc::SIGINT);
+        crate::platform::interrupt(self.pid);
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             if !pid_is_alive(self.pid) {
@@ -101,8 +101,8 @@ impl DaemonChild {
             self.shut_down = true;
             return Ok(());
         }
-        warn!(pid = self.pid, "daemon did not exit on SIGINT; SIGKILL");
-        send_signal(self.pid, libc::SIGKILL);
+        warn!(pid = self.pid, "daemon did not exit on SIGINT; force kill");
+        crate::platform::kill(self.pid);
         self.shut_down = true;
         Ok(())
     }
@@ -240,13 +240,6 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
             );
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn send_signal(pid: u32, sig: libc::c_int) {
-    // SAFETY: pid and signal number are valid C ints.
-    unsafe {
-        libc::kill(pid as libc::pid_t, sig);
     }
 }
 
