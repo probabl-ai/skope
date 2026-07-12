@@ -723,10 +723,16 @@ mod tests {
         };
         let kernel = KernelHandle::start(python).await.unwrap();
         let mut sub = kernel.subscribe();
+        // SIGBREAK is cooperative on Windows and is handled when Python
+        // regains control; one long sleep does not wake as SIGINT does.
+        #[cfg(windows)]
+        let slow_code = "import time\nprint('up', flush=True)\nwhile True: time.sleep(0.05)";
+        #[cfg(not(windows))]
+        let slow_code = "import time\nprint('up', flush=True)\ntime.sleep(60)";
         kernel
             .send(KernelCommand::Run {
                 cell_id: "slow".into(),
-                code: "import time\nprint('up', flush=True)\ntime.sleep(60)".into(),
+                code: slow_code.into(),
             })
             .await
             .unwrap();

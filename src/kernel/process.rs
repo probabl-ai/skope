@@ -80,7 +80,7 @@ pub enum KernelStartError {
 /// carry a `.exe` suffix (handled in `which` via PATHEXT).
 pub fn find_python() -> Result<PythonPath, KernelStartError> {
     #[cfg(windows)]
-    let names: &[&str] = &["python", "python3", "py"];
+    let names: &[&str] = &["py", "python", "python3"];
     #[cfg(not(windows))]
     let names: &[&str] = &["python3", "python"];
     for name in names {
