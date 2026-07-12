@@ -184,7 +184,9 @@ mod imp {
     use std::os::windows::prelude::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_MORE_DATA, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
@@ -194,9 +196,10 @@ mod imp {
     };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::{
         GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, TerminateProcess,
@@ -264,7 +267,24 @@ mod imp {
         }
 
         pub fn interrupt(&self) -> std::io::Result<()> {
-            ctrl_break(self.pid)
+            let mut candidates = self.process_ids()?;
+            if !candidates.contains(&self.pid) {
+                candidates.push(self.pid);
+            }
+
+            let mut delivered = false;
+            let mut last_error = None;
+            for pid in candidates {
+                match ctrl_break(pid) {
+                    Ok(()) => delivered = true,
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if delivered {
+                Ok(())
+            } else {
+                Err(last_error.unwrap_or_else(|| std::io::Error::other("job has no processes")))
+            }
         }
 
         pub fn terminate(&self) -> std::io::Result<()> {
@@ -297,6 +317,45 @@ mod imp {
                 Err(std::io::Error::last_os_error())
             } else {
                 Ok(())
+            }
+        }
+
+        fn process_ids(&self) -> std::io::Result<Vec<u32>> {
+            let mut capacity = 8usize;
+            loop {
+                // The variable-length ProcessIdList tail requires aligned
+                // storage; a usize vector provides that alignment.
+                let mut buffer = vec![0usize; capacity + 2];
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.job.as_raw_handle() as HANDLE,
+                        JobObjectBasicProcessIdList,
+                        buffer.as_mut_ptr() as *mut std::ffi::c_void,
+                        std::mem::size_of_val(buffer.as_slice()) as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == FALSE {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                        capacity *= 2;
+                        continue;
+                    }
+                    return Err(error);
+                }
+
+                // SAFETY: QueryInformationJobObject initialized the header
+                // and at most `capacity` ids in the aligned buffer above.
+                let list = unsafe { &*(buffer.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+                let count = list.NumberOfProcessIdsInList as usize;
+                if count > capacity {
+                    capacity = count;
+                    continue;
+                }
+                // SAFETY: `count` was written by Windows and is bounded by
+                // the process-id capacity supplied to the query.
+                let ids = unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count) };
+                return Ok(ids.iter().map(|pid| *pid as u32).collect());
             }
         }
     }
