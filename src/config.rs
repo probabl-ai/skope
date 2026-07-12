@@ -258,10 +258,14 @@ pub fn skope_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SKOPE_HOME") {
         return PathBuf::from(d);
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+    if let Some(home) = home_dir() {
         return PathBuf::from(home).join(".skope");
     }
     PathBuf::from(".skope")
+}
+
+pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
 }
 
 pub fn auth_dir() -> PathBuf {

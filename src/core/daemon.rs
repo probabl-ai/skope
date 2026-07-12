@@ -51,6 +51,7 @@ struct DaemonInner {
     workspace: WorkspacePaths,
     python: PythonPath,
     cfg: Arc<SkopeConfig>,
+    tcp_addr: std::net::SocketAddr,
     /// The active session. Swapped by reset/switch; read per-op so an op
     /// racing a swap always lands on the new session. Held only to clone /
     /// replace — never across `.await`.
@@ -69,6 +70,7 @@ impl Daemon {
         python: PythonPath,
         cfg: Arc<SkopeConfig>,
         initial: SessionHandle,
+        tcp_addr: std::net::SocketAddr,
     ) -> Self {
         let (control, _) = broadcast::channel(CONTROL_CAPACITY);
         Self {
@@ -76,6 +78,7 @@ impl Daemon {
                 workspace,
                 python,
                 cfg,
+                tcp_addr,
                 current: RwLock::new(initial),
                 control,
                 lifecycle: Mutex::new(()),
@@ -248,7 +251,9 @@ impl Daemon {
             .write()
             .unwrap_or_else(|p| p.into_inner()) = new;
 
-        if let Err(e) = LockFile::update_session(&self.inner.workspace, session.as_str()) {
+        if let Err(e) =
+            LockFile::update_session(&self.inner.workspace, session.as_str(), self.inner.tcp_addr)
+        {
             warn!(error = %e, "update lock session_id after switch failed");
         }
         let _ = self.inner.control.send(ControlEvent::SessionChanged {

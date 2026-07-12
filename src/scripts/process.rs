@@ -25,17 +25,19 @@ use tokio::process::{Child, Command};
 
 use crate::kernel::process::{build_pythonpath, PythonPath};
 
-/// Spawn `python <script_abs> [args…]` rooted at `workspace_root`.
-///
-/// `script_abs` must already have been canonicalised and verified to
-/// live inside `workspace_root`; callers go through
-/// [`crate::files::paths::canonicalize_within`] for that.
-pub fn spawn_script(
+/// A spawned script and ownership of its subprocess tree.
+pub(crate) struct SpawnedScript {
+    pub child: Child,
+    pub tree: crate::platform::ProcessTree,
+}
+
+/// Spawn `python <script_abs> [args...]` in an owned subprocess tree.
+pub(crate) fn spawn_script(
     python: &PythonPath,
     workspace_root: &Path,
     script_abs: &Path,
     args: &[String],
-) -> Result<Child> {
+) -> Result<SpawnedScript> {
     let mut cmd = Command::new(python.as_path());
     cmd.arg(script_abs)
         .args(args)
@@ -52,20 +54,15 @@ pub fn spawn_script(
         .env_remove("SKOPE_PROTOCOL_PIPE")
         .env("SKOPE_WORKSPACE_ROOT", workspace_root)
         .kill_on_drop(true);
-    // Own process group so the daemon can signal the entire child tree
-    // (incl. grandchildren) on cancel/timeout without hitting itself.
-    #[cfg(unix)]
-    cmd.process_group(0);
-    #[cfg(windows)]
-    cmd.creation_flags(crate::platform::CREATE_NEW_PROCESS_GROUP);
     if let Some(pp) = build_pythonpath(Some(workspace_root)) {
         cmd.env("PYTHONPATH", pp);
     }
-    cmd.spawn().with_context(|| {
+    let (child, tree) = crate::platform::ProcessTree::spawn(&mut cmd).with_context(|| {
         format!(
             "spawn script {} via {}",
             script_abs.display(),
             python.as_path().display()
         )
-    })
+    })?;
+    Ok(SpawnedScript { child, tree })
 }

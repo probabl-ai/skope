@@ -181,6 +181,21 @@ where
         ));
     }
 
+    // Bind every listener before publishing the TCP endpoint. Publication
+    // is the startup-readiness marker used by auto-spawning clients.
+    let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
+        .await
+        .with_context(|| format!("bind TCP {tcp_bind}"))?;
+    let tcp_addr = tcp_listener.local_addr().context("read TCP local addr")?;
+
+    // UDS is unix-only; Windows clients discover the TCP endpoint in the lock.
+    #[cfg(windows)]
+    let _ = &sock; // the UDS path is meaningless without a UDS listener
+    #[cfg(unix)]
+    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
+    crate::fs::daemon::LockFile::update_tcp_addr(&workspace, session.as_str(), tcp_addr)
+        .context("publish daemon TCP address")?;
+
     // Wrap the session so it can be swapped in place (kernel reset /
     // session switch) without dropping connections. Accept loops and the
     // WS driver work against the `Daemon`, not a fixed `SessionHandle`.
@@ -189,18 +204,8 @@ where
         python_for_daemon,
         cfg.clone(),
         state.clone(),
+        tcp_addr,
     );
-
-    // UDS is unix-only; on Windows the daemon is reached over loopback TCP
-    // (the client falls through to it — see `tui::client::ConnectTarget`).
-    #[cfg(windows)]
-    let _ = &sock; // the UDS path is meaningless without a UDS listener
-    #[cfg(unix)]
-    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
-    let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
-        .await
-        .with_context(|| format!("bind TCP {tcp_bind}"))?;
-    let tcp_addr = tcp_listener.local_addr().context("read TCP local addr")?;
 
     #[cfg(unix)]
     info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");

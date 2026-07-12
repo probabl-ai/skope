@@ -15,13 +15,13 @@ mod proto;
 mod tools;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{debug, info, warn};
 
-use crate::tui::{connect, ConnectTarget, SpawnOptions};
+use crate::tui::{connect, SpawnOptions};
 use bridge::Bridge;
 
 /// Arguments for `skope mcp`.
@@ -44,11 +44,18 @@ pub struct McpArgs {
 /// state, then serve MCP over stdio until stdin closes.
 pub async fn run(args: McpArgs) -> Result<()> {
     let workspace = match args.workspace.clone() {
-        Some(p) => p,
+        Some(p) => std::path::absolute(p).context("resolve workspace path")?,
         None => std::env::current_dir().context("get current dir")?,
     };
 
-    let target = resolve_or_spawn(&workspace, &args)?;
+    let mut spawn = args.spawn.clone();
+    spawn.autonomy = Some("L2".into());
+    let (target, owned) =
+        crate::tui::resolve_or_spawn(&workspace, args.addr, args.no_spawn, &spawn)?;
+    if let Some(child) = owned {
+        info!(pid = child.pid(), "spawned background daemon at L2");
+        child.detach();
+    }
     let conn = connect(target.clone())
         .await
         .context("connect to skope daemon (auto-spawn may have failed; check daemon.log)")?;
@@ -58,59 +65,6 @@ pub async fn run(args: McpArgs) -> Result<()> {
     info!("skope mcp bridge ready");
 
     serve_stdio(&mut bridge).await
-}
-
-/// Pick a connection target, spawning a daemon at **L2** if none is
-/// running. Unlike the TUI, the bridge does **not** own the daemon it
-/// spawns: the daemon must outlive this process so the Python kernel
-/// survives bridge restarts (Claude Code respawning the stdio server).
-/// We therefore leak the [`DaemonChild`] handle rather than letting its
-/// `Drop` signal the daemon.
-fn resolve_or_spawn(workspace: &Path, args: &McpArgs) -> Result<ConnectTarget> {
-    if let Some(addr) = args.addr {
-        return Ok(ConnectTarget::Tcp(addr));
-    }
-    use crate::fs::daemon::{pid_is_alive, LockFile};
-    use crate::fs::session::WorkspacePaths;
-    let paths = WorkspacePaths::new(workspace.to_path_buf());
-    if let Some(lock) = LockFile::read(&paths)? {
-        if pid_is_alive(lock.pid) {
-            debug!(pid = lock.pid, "attaching to running daemon");
-            return Ok(connected_target(workspace, &lock.sock));
-        }
-    }
-    if args.no_spawn {
-        anyhow::bail!(
-            "no skope daemon found in {} — start one with `skope daemon`, or drop --no-spawn",
-            workspace.display()
-        );
-    }
-    // Gates only fire at L2; force it regardless of the forwarded flags.
-    let mut spawn = args.spawn.clone();
-    spawn.autonomy = Some("L2".into());
-    let child = crate::tui::spawn_daemon(workspace, &spawn)?;
-    info!(pid = child.pid(), "spawned background daemon at L2");
-    // Detach: leave the daemon running so the kernel persists across
-    // bridge restarts. `forget` suppresses `DaemonChild::drop`'s SIGINT.
-    std::mem::forget(child);
-    let lock = LockFile::read(&paths)?.context("daemon spawned but lock file disappeared")?;
-    Ok(connected_target(workspace, &lock.sock))
-}
-
-/// UDS socket on unix, loopback TCP on Windows (no UDS there).
-#[cfg(unix)]
-fn connected_target(workspace: &Path, sock: &Path) -> ConnectTarget {
-    let sock = if sock.is_absolute() {
-        sock.to_path_buf()
-    } else {
-        workspace.join(sock)
-    };
-    ConnectTarget::Uds(sock)
-}
-
-#[cfg(windows)]
-fn connected_target(_workspace: &Path, _sock: &Path) -> ConnectTarget {
-    ConnectTarget::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 8765)))
 }
 
 /// The newline-delimited JSON-RPC loop. One request per line in, one

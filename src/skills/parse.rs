@@ -303,23 +303,20 @@ fn parse_allowed_tools(
 /// Returns `(frontmatter_text, body)`. Either may be empty.
 fn split_frontmatter(src: &str) -> (&str, &str) {
     let stripped = src.strip_prefix('\u{feff}').unwrap_or(src);
-    let after_fence = match stripped.strip_prefix("---\n") {
-        Some(s) => s,
-        None => return ("", src),
+    let after_fence = stripped
+        .strip_prefix("---\n")
+        .or_else(|| stripped.strip_prefix("---\r\n"));
+    let Some(after_fence) = after_fence else {
+        return ("", src);
     };
-    // Locate the closing fence — a `---` on its own line.
-    let mut search = 0usize;
-    while let Some(rel) = after_fence[search..].find("\n---") {
-        let abs = search + rel + 1; // start of "---"
-        let tail_start = abs + 3;
-        let tail = &after_fence[tail_start..];
-        // Accept if the closing fence is followed by EOL or EOF.
-        if tail.is_empty() || tail.starts_with('\n') {
-            let fm = &after_fence[..abs - 1]; // exclude the preceding newline
-            let body = tail.strip_prefix('\n').unwrap_or(tail);
+    let mut offset = 0;
+    for line in after_fence.split_inclusive('\n') {
+        if line.trim_end_matches(['\r', '\n']) == "---" {
+            let fm = after_fence[..offset].trim_end_matches(['\r', '\n']);
+            let body = &after_fence[offset + line.len()..];
             return (fm, body);
         }
-        search = abs + 3;
+        offset += line.len();
     }
     ("", src)
 }
@@ -348,6 +345,15 @@ mod tests {
         assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
         assert!(res.frontmatter.description.contains("line one"));
         assert!(res.frontmatter.description.contains("line two"));
+    }
+
+    #[test]
+    fn parses_crlf_frontmatter() {
+        let src = "---\r\nname: x\r\ndescription: d\r\n---\r\nbody\r\n";
+        let res = parse(src, "test");
+        assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
+        assert_eq!(res.frontmatter.name, "x");
+        assert_eq!(res.body, "body\r\n");
     }
 
     #[test]

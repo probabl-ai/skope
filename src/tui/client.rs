@@ -1,17 +1,18 @@
 //! WebSocket connection for the TUI client.
 //!
-//! Two transports: Unix domain socket (preferred; discovered from
-//! `.skope/daemon/lock`) and TCP fallback (default `127.0.0.1:8765`,
-//! overridable via `--addr`). Both yield a `WebSocketStream` of an
+//! Two transports: Unix domain socket on Unix and loopback TCP on Windows,
+//! both discovered from `.skope/daemon/lock` (or overridden via `--addr`).
+//! Both yield a `WebSocketStream` of an
 //! async `Pin<Box<dyn AsyncRead + AsyncWrite>>` so the rest of the TUI
 //! is transport-agnostic.
 
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -22,11 +23,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{client_async, WebSocketStream};
 
-#[cfg(unix)]
-use crate::fs::daemon::pid_is_alive;
-#[cfg(unix)]
-use crate::fs::daemon::LockFile;
-#[cfg(unix)]
+use crate::fs::daemon::{pid_is_alive, LockFile};
 use crate::fs::session::WorkspacePaths;
 
 /// What we resolved the connection to: either a UDS path or a TCP addr.
@@ -41,42 +38,104 @@ impl ConnectTarget {
     /// Pick a target for `skope tui`:
     ///
     /// 1. If `addr` is set → TCP.
-    /// 2. (unix) Else read `<workspace>/.skope/daemon/lock`; if `pid` is
-    ///    alive, use its UDS socket.
-    /// 3. Else fall back to TCP `127.0.0.1:8765` (default daemon bind).
-    ///    Auto-spawn happens in a later PR; today this surfaces a
-    ///    connection error if no daemon is running.
+    /// 2. Else read `<workspace>/.skope/daemon/lock`; if `pid` is alive,
+    ///    use its platform endpoint.
+    /// 3. Else return an error. Callers that permit auto-spawn handle that
+    ///    separately; attach-only clients never guess a daemon endpoint.
     ///
-    /// Windows has no UDS, so step 2 is skipped — the daemon is reached
-    /// over loopback TCP. A non-default daemon `--http` port therefore
-    /// needs an explicit `--addr` on the client.
-    // ponytail: default-port TCP fallback on Windows; record the bound
-    // addr in the lock if custom ports there ever matter.
     pub fn resolve(workspace: &Path, addr: Option<SocketAddr>) -> Result<Self> {
         if let Some(addr) = addr {
             return Ok(Self::Tcp(addr));
         }
-        #[cfg(unix)]
-        {
-            let paths = WorkspacePaths::new(workspace.to_path_buf());
-            if let Some(lock) = LockFile::read(&paths)? {
-                if pid_is_alive(lock.pid) {
-                    let sock = if lock.sock.is_absolute() {
-                        lock.sock
-                    } else {
-                        workspace.join(&lock.sock)
-                    };
-                    return Ok(Self::Uds(sock));
-                }
+        discover(workspace)?.with_context(|| {
+            format!(
+                "no live skope daemon found in {}; start one or allow auto-spawn",
+                workspace.display()
+            )
+        })
+    }
+}
+
+/// Discover the endpoint published by this workspace's live daemon.
+pub(super) fn discover(workspace: &Path) -> Result<Option<ConnectTarget>> {
+    let workspace = std::path::absolute(workspace).context("resolve workspace path")?;
+    let paths = WorkspacePaths::new(workspace.clone());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let owner_active = LockFile::owner_active(&paths)?;
+        let Some(lock) = LockFile::read(&paths)? else {
+            if !owner_active {
+                return Ok(None);
             }
+            if Instant::now() >= deadline {
+                anyhow::bail!("live daemon did not publish its lock metadata");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        };
+        if !pid_is_alive(lock.pid) {
+            if !owner_active {
+                return Ok(None);
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("live daemon did not publish current lock metadata");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
-        #[cfg(windows)]
+        // Legacy daemons did not hold owner.lock. Their live pid remains
+        // authoritative so clients attach instead of starting a competitor.
+        if !owner_active {
+            return target_for_lock(&workspace, &lock).map(Some);
+        }
+        if endpoint_ready(&workspace, &lock) {
+            return target_for_lock(&workspace, &lock).map(Some);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("live daemon {} did not publish its endpoint", lock.pid);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(super) fn endpoint_ready(workspace: &Path, lock: &LockFile) -> bool {
+    if lock.tcp_addr.is_some() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        let sock = if lock.sock.is_absolute() {
+            lock.sock.clone()
+        } else {
+            workspace.join(&lock.sock)
+        };
+        sock.exists()
+    }
+    #[cfg(windows)]
+    {
         let _ = workspace;
-        // Default daemon bind (127.0.0.1:8765) as a const, no parse.
-        Ok(Self::Tcp(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(127, 0, 0, 1),
-            8765,
-        ))))
+        false
+    }
+}
+
+/// Resolve a live lock to the platform's local control endpoint.
+pub(super) fn target_for_lock(workspace: &Path, lock: &LockFile) -> Result<ConnectTarget> {
+    #[cfg(unix)]
+    {
+        let sock = if lock.sock.is_absolute() {
+            lock.sock.clone()
+        } else {
+            workspace.join(&lock.sock)
+        };
+        Ok(ConnectTarget::Uds(sock))
+    }
+    #[cfg(windows)]
+    {
+        let _ = workspace;
+        let addr = lock.tcp_addr.context(
+            "live daemon lock has no TCP address; restart the daemon with this skope version",
+        )?;
+        Ok(ConnectTarget::Tcp(addr))
     }
 }
 

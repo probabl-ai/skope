@@ -2,7 +2,13 @@
 # time via include_str! and passed to python3 as a -c argument. Not a
 # standalone .py file: never written to disk, never distributed.
 
-import sys, os, json, ast, time, traceback, base64, io, importlib, threading
+import sys, os, json, ast, time, traceback, base64, io, importlib, threading, signal
+
+# Windows maps a process-group CTRL_BREAK event to SIGBREAK. Python's
+# default SIGBREAK action exits the process; use the KeyboardInterrupt
+# handler so cancelling one cell preserves the persistent kernel.
+if os.name == "nt":
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
 
 # Force matplotlib's non-interactive Agg backend before any user code
 # imports pyplot. This must happen before pyplot is imported anywhere.
@@ -24,8 +30,8 @@ _pipe_name = os.environ.get("SKOPE_PROTOCOL_PIPE")
 if _pipe_name:
     try:
         _PROTOCOL_PIPE = open(_pipe_name, "wb", buffering=0)
-    except OSError:
-        _PROTOCOL_PIPE = None
+    except OSError as exc:
+        raise RuntimeError(f"cannot open skope protocol pipe: {_pipe_name}") from exc
 else:
     try:
         _fd = int(os.environ.get("SKOPE_PROTOCOL_FD", "3"))

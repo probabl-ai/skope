@@ -63,7 +63,7 @@ impl PythonPath {
 
 #[derive(Debug, Error)]
 pub enum KernelStartError {
-    #[error("no python interpreter found (tried python3, python). Set --python to override.")]
+    #[error("no python interpreter found on PATH. Set --python to override.")]
     NotFound,
     #[error("failed to spawn {path}: {source}")]
     Spawn {
@@ -98,6 +98,7 @@ pub fn find_python() -> Result<PythonPath, KernelStartError> {
 pub struct SpawnedKernel {
     pub child: Child,
     pub protocol: ProtocolChannel,
+    pub tree: crate::platform::ProcessTree,
 }
 
 /// Spawn a kernel subprocess.
@@ -159,10 +160,7 @@ fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, Ke
     // Tell the bootstrap which fd to write envelopes to. Also serves as a
     // feature-flag: if absent, the bootstrap falls back to sys.__stdout__
     // (used by manual / debug runs).
-    cmd.env("SKOPE_PROTOCOL_FD", PROTOCOL_FD.to_string())
-        // Run the child in its own process group so we can signal the whole
-        // tree on shutdown without taking down our own daemon.
-        .process_group(0);
+    cmd.env("SKOPE_PROTOCOL_FD", PROTOCOL_FD.to_string());
 
     // Install the protocol write end as fd 3 in the child. Done in
     // pre_exec so it runs after fork and before exec — safe to use
@@ -193,9 +191,11 @@ fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, Ke
         });
     }
 
-    let child = cmd.spawn().map_err(|source| KernelStartError::Spawn {
-        path: path.to_path_buf(),
-        source,
+    let (child, tree) = crate::platform::ProcessTree::spawn(&mut cmd).map_err(|source| {
+        KernelStartError::Spawn {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
 
     // Parent no longer needs the write end; dropping it ensures the read
@@ -205,6 +205,7 @@ fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, Ke
     Ok(SpawnedKernel {
         child,
         protocol: parent_read,
+        tree,
     })
 }
 
@@ -224,17 +225,19 @@ fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, Ke
         .create(&pipe_name)
         .map_err(KernelStartError::Pipe)?;
 
-    cmd.env("SKOPE_PROTOCOL_PIPE", &pipe_name)
-        .creation_flags(crate::platform::CREATE_NEW_PROCESS_GROUP);
+    cmd.env("SKOPE_PROTOCOL_PIPE", &pipe_name);
 
-    let child = cmd.spawn().map_err(|source| KernelStartError::Spawn {
-        path: path.to_path_buf(),
-        source,
+    let (child, tree) = crate::platform::ProcessTree::spawn(&mut cmd).map_err(|source| {
+        KernelStartError::Spawn {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
 
     Ok(SpawnedKernel {
         child,
         protocol: server,
+        tree,
     })
 }
 

@@ -9,13 +9,16 @@
 //! 2. Launch `<binary> daemon --workspace <ws>` (plus forwarded flags)
 //!    as a child with stdio redirected to
 //!    `<ws>/.skope/daemon/daemon.log`.
-//! 3. Poll `.skope/daemon/lock` until it appears with a live pid, up
-//!    to a small timeout. Surface the tail of `daemon.log` on failure.
-//! 4. Return a `DaemonChild` whose `Drop` impl SIGTERMs the daemon if
-//!    the lock still points at our pid (defends against killing an
-//!    unrelated daemon that came up later).
+//! 3. Poll `.skope/daemon/lock` until the daemon publishes its endpoint.
+//!    Surface the tail of `daemon.log` on failure.
+//! 4. Return a `DaemonChild` whose `Drop` impl stops and reaps the retained
+//!    child process.
 
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -23,12 +26,14 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use tracing::{debug, info, warn};
 
-use crate::fs::daemon::{pid_is_alive, LockFile};
+use crate::fs::daemon::LockFile;
 use crate::fs::session::WorkspacePaths;
+use crate::tui::client::{target_for_lock, ConnectTarget};
 
 /// Options forwarded to the spawned daemon. Mirrors the subset of
-/// `skope daemon` flags that the TUI exposes via passthrough; anything
-/// not set here falls through to the daemon's own defaults.
+/// `skope daemon` flags that the TUI exposes via passthrough. An omitted
+/// HTTP address uses an OS-selected loopback port rather than the direct
+/// daemon command's fixed default.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions {
     pub session: Option<String>,
@@ -45,15 +50,12 @@ pub struct SpawnOptions {
     pub binary: Option<PathBuf>,
 }
 
-/// Handle to a daemon the TUI started. On drop, the process is signalled
-/// to terminate (best-effort, synchronous via `platform::interrupt`).
+/// Handle to an auto-spawned daemon. On drop, an owned child is stopped
+/// and reaped; MCP explicitly detaches daemons that must outlive it.
 pub struct DaemonChild {
     pid: u32,
-    workspace: PathBuf,
-    log_path: PathBuf,
-    /// `true` once `shutdown` has run successfully; suppresses the
-    /// `Drop` fallback so we don't signal a daemon twice.
-    shut_down: bool,
+    process: crate::platform::DaemonProcess,
+    child: Option<std::process::Child>,
 }
 
 impl DaemonChild {
@@ -61,57 +63,67 @@ impl DaemonChild {
         self.pid
     }
 
-    pub fn log_path(&self) -> &Path {
-        &self.log_path
+    /// Leave the daemon running while releasing this process's child handle.
+    pub fn detach(mut self) {
+        self.detach_child();
     }
 
     /// Best-effort graceful shutdown:
-    ///   - re-read the lock to confirm we still own this pid;
-    ///   - SIGTERM;
+    ///   - request cooperative interruption;
     ///   - poll for up to `wait` for the process to disappear;
-    ///   - SIGKILL on timeout.
+    ///   - force termination on timeout.
     ///
     /// Returns `Ok(())` even if the process was already gone. Idempotent.
     pub fn shutdown(&mut self, wait: Duration) -> Result<()> {
-        if self.shut_down {
-            return Ok(());
-        }
-        if !self.still_owned() {
-            debug!(pid = self.pid, "daemon no longer owned by us; skipping");
-            self.shut_down = true;
+        if self.exited()? {
             return Ok(());
         }
         // SIGINT first — the daemon installs a Ctrl-C handler that
         // unwinds cleanly. SIGTERM is uncaught and would still work,
         // but SIGINT lets the kernel teardown + lock cleanup run.
-        crate::platform::interrupt(self.pid);
-        let deadline = Instant::now() + wait;
-        while Instant::now() < deadline {
-            if !pid_is_alive(self.pid) {
-                self.shut_down = true;
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        if let Err(error) = self.process.interrupt() {
+            debug!(pid = self.pid, %error, "daemon interrupt failed");
         }
-        // Last-chance re-check: the deadline + the liveness probe race;
-        // a process that exited 1ms before the deadline fires would
-        // still trigger the warning. Re-probe once before we
-        // escalate so we don't log a spurious SIGKILL.
-        if !pid_is_alive(self.pid) {
-            self.shut_down = true;
+        if self.wait_for_exit(wait)? {
             return Ok(());
         }
         warn!(pid = self.pid, "daemon did not exit on SIGINT; force kill");
-        crate::platform::kill(self.pid);
-        self.shut_down = true;
+        self.process.kill().context("kill daemon")?;
+        if !self.wait_for_exit(Duration::from_secs(1))? {
+            anyhow::bail!("daemon {} remained alive after force kill", self.pid);
+        }
         Ok(())
     }
 
-    fn still_owned(&self) -> bool {
-        let paths = WorkspacePaths::new(self.workspace.clone());
-        match LockFile::read(&paths) {
-            Ok(Some(lock)) => lock.pid == self.pid,
-            _ => false,
+    fn exited(&mut self) -> Result<bool> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(true);
+        };
+        if child.try_wait().context("poll daemon child")?.is_some() {
+            self.child.take();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn wait_for_exit(&mut self, wait: Duration) -> Result<bool> {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.exited()? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn detach_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
 }
@@ -121,14 +133,19 @@ impl Drop for DaemonChild {
         // Synchronous best-effort fallback for panic paths. The normal
         // exit path calls `shutdown(5s)` explicitly; this branch only
         // runs when we couldn't.
-        if !self.shut_down {
+        if self.child.is_some() {
             let _ = self.shutdown(Duration::from_secs(2));
         }
     }
 }
 
-/// Spawn a daemon and wait for its lock file to appear.
-pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonChild> {
+/// Spawn a daemon and return the endpoint it published plus its owned child.
+pub fn spawn_daemon(
+    workspace: &Path,
+    options: &SpawnOptions,
+) -> Result<(ConnectTarget, DaemonChild)> {
+    let workspace = std::path::absolute(workspace).context("resolve workspace path")?;
+    let workspace = workspace.as_path();
     let paths = WorkspacePaths::new(workspace.to_path_buf());
     crate::fs::daemon::bootstrap(&paths).context("bootstrap .skope dirs")?;
 
@@ -159,9 +176,10 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
     if let Some(python) = &options.python {
         cmd.arg("--python").arg(python);
     }
-    if let Some(http) = options.http {
-        cmd.arg("--http").arg(http.to_string());
-    }
+    let http = options
+        .http
+        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    cmd.arg("--http").arg(http.to_string());
     if let Some(model) = &options.model {
         cmd.arg("--model").arg(model);
     }
@@ -185,53 +203,57 @@ pub fn spawn_daemon(workspace: &Path, options: &SpawnOptions) -> Result<DaemonCh
     );
     debug!(args = ?cmd.get_args().collect::<Vec<&OsStr>>(), "daemon argv");
 
-    let child = cmd.spawn().with_context(|| {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::platform::CREATE_NEW_PROCESS_GROUP);
+
+    let mut child = cmd.spawn().with_context(|| {
         format!(
             "spawn `{} daemon --workspace {}`",
             exe.display(),
             workspace.display()
         )
     })?;
-    let _child_pid = child.id();
+    let child_pid = child.id();
+    let process = crate::platform::DaemonProcess::new(child_pid);
 
-    // We don't keep the `Child` handle: the daemon will outlive this
-    // `Command` invocation regardless, and we identify it later via the
-    // lock file (which is the authoritative record). The child handle
-    // wouldn't help us SIGTERM a process that detaches from its parent
-    // anyway.
-    drop(child);
-
-    // Poll for the lock + socket file to appear. The daemon writes the
-    // lock during bootstrap (in `acquire()`) and `UnixListener::bind`
-    // creates the socket file once the listener in `core::run` is ready
-    // to accept. We deliberately don't probe-connect here: that opened
-    // an extra UDS connection per spawn, churned a half-completed WS
-    // handshake on the daemon side, and showed up as a spurious
-    // `ws handshake failed` warning in the daemon log. The caller's own
-    // `connect()` does the real handshake.
+    // Poll until this child publishes the listener address.
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         match LockFile::read(&paths) {
-            Ok(Some(lock)) if pid_is_alive(lock.pid) => {
-                let sock_abs = if lock.sock.is_absolute() {
-                    lock.sock.clone()
-                } else {
-                    workspace.join(&lock.sock)
-                };
-                if sock_abs.exists() {
-                    info!(pid = lock.pid, sock = %sock_abs.display(), "daemon ready");
-                    return Ok(DaemonChild {
-                        pid: lock.pid,
-                        workspace: workspace.to_path_buf(),
-                        log_path,
-                        shut_down: false,
-                    });
+            Ok(Some(lock)) if lock.pid == child_pid => {
+                if lock.tcp_addr.is_some() {
+                    info!(pid = lock.pid, "daemon ready");
+                    let target = target_for_lock(workspace, &lock)?;
+                    return Ok((
+                        target,
+                        DaemonChild {
+                            pid: lock.pid,
+                            process,
+                            child: Some(child),
+                        },
+                    ));
                 }
             }
             Ok(_) => {}
             Err(e) => debug!(error = %e, "lock read error during spawn poll"),
         }
+        if let Some(status) = child.try_wait().context("poll daemon startup")? {
+            let tail = tail_log(&log_path, 50);
+            bail!(
+                "daemon exited during startup with {status}. Tail of {}:\n{}",
+                log_path.display(),
+                tail
+            );
+        }
         if Instant::now() >= deadline {
+            let mut owned = DaemonChild {
+                pid: child_pid,
+                process,
+                child: Some(child),
+            };
+            let _ = owned.shutdown(Duration::from_secs(2));
             let tail = tail_log(&log_path, 50);
             bail!(
                 "daemon did not come up within 8s. Tail of {}:\n{}",

@@ -359,7 +359,13 @@ mod tests {
         let cfg = Arc::new(crate::config::SkopeConfig::default());
         let state =
             SessionHandle::new(ws.clone(), session, kernel, None, gate, cfg.clone()).unwrap();
-        Some(Daemon::new(ws, python, cfg, state))
+        Some(Daemon::new(
+            ws,
+            python,
+            cfg,
+            state,
+            "127.0.0.1:0".parse().unwrap(),
+        ))
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
