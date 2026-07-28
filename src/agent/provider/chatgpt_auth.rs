@@ -17,6 +17,7 @@
 //! file is rewritten atomically (tempfile + rename) on every successful
 //! refresh.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 

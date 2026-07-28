@@ -250,17 +250,22 @@ pub fn resolve_autonomy(cli: Option<&str>, cfg: &SkopeConfig) -> String {
     DEFAULT_AUTONOMY.to_string()
 }
 
-/// `$SKOPE_HOME` if set, else `$HOME/.skope`. Falls back to `.skope` in
-/// the current directory if neither env var is present (degenerate but
-/// keeps us crash-free on exotic systems).
+/// `$SKOPE_HOME` if set, else `$HOME/.skope` (`%USERPROFILE%\.skope` on
+/// Windows, which has no `$HOME`). Falls back to `.skope` in the current
+/// directory if no home var is present (degenerate but keeps us
+/// crash-free on exotic systems).
 pub fn skope_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("SKOPE_HOME") {
         return PathBuf::from(d);
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = home_dir() {
         return PathBuf::from(home).join(".skope");
     }
     PathBuf::from(".skope")
+}
+
+pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
 }
 
 pub fn auth_dir() -> PathBuf {

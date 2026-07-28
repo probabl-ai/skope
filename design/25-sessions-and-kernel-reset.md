@@ -111,8 +111,9 @@ Switch details: autonomy level carries over; session-scoped permission
 allows are reset (fresh `PermissionStore`, persisted "always" rules
 survive); pending permission prompts are structurally excluded by the
 agent-busy refusal and defensively cancelled (auto-deny into the old
-journal); the lock file's `session_id` is rewritten (best-effort — pid and
-sock are what discovery actually uses).
+journal); the lock file's `session_id` is rewritten while preserving the pid
+and published UDS/TCP endpoints. If the metadata file disappeared, the daemon
+rebuilds it from its live endpoint state.
 
 ## Kernel death signal
 

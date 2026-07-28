@@ -153,8 +153,9 @@ Skope owns one hidden directory at the workspace root, `.skope/`. The user's pro
     └── daemon/
         ├── permissions.json   # persisted permission rules
         ├── config.toml        # workspace config
-        ├── lock               # daemon pid + socket path
-        └── sock               # UDS for daemon ↔ clients
+        ├── owner.lock         # lifetime-held daemon ownership lock
+        ├── lock               # daemon pid + local endpoints
+        └── sock               # UDS for daemon ↔ clients (Unix)
 ```
 
 Everything under `.skope/` is runtime state and is ignored by git via a single line:

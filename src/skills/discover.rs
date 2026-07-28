@@ -83,7 +83,7 @@ pub fn discover_for_session(
 /// (Claude Code layout). Returns `None` when `HOME` is unset or
 /// neither directory exists.
 fn user_skills_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = crate::config::home_dir()?;
     let home = PathBuf::from(home);
     let agent = home.join(".agent/skills");
     if agent.is_dir() {

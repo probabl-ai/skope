@@ -5,11 +5,8 @@
 //! (`fs::journal`) and never touches the daemon, kernel, or journal
 //! layers.
 //!
-//! PR 2 (this revision) ships the **skeleton**: connect to an existing
-//! daemon via UDS (preferred, discovered from `.skope/daemon/lock`) or
-//! TCP fallback, subscribe to the journal, and print a one-line summary
-//! per event until Ctrl-C. Rendering, input, slash-commands, image
-//! sinks, and auto-spawn land in later PRs.
+//! It discovers or auto-spawns a workspace daemon, mirrors its state, and
+//! renders the shared WebSocket protocol in the terminal.
 
 mod client;
 mod input;
@@ -45,18 +42,18 @@ pub struct TuiArgs {
 /// Ctrl-C or the WebSocket closes.
 pub async fn run(args: TuiArgs) -> Result<()> {
     let workspace = match args.workspace.clone() {
-        Some(p) => p,
+        Some(p) => std::path::absolute(p).context("resolve workspace path")?,
         None => std::env::current_dir()?,
     };
 
     // Try to attach first. If no daemon is running and the user didn't
     // forbid spawning, start one and own it for the lifetime of this
     // TUI session.
-    let (target, owned) = resolve_or_spawn(&workspace, &args)?;
+    let (target, owned) = resolve_or_spawn(&workspace, args.addr, args.no_spawn, &args.spawn)?;
 
     let result = run_session(target, args.no_color).await;
 
-    // SIGTERM the daemon we spawned. If we attached to someone else's,
+    // Stop and reap the daemon we spawned. If we attached to someone else's,
     // `owned` is `None` and we do nothing.
     if let Some(mut child) = owned {
         // The daemon teardown is fast: it sends Shutdown to the kernel,
@@ -66,10 +63,6 @@ pub async fn run(args: TuiArgs) -> Result<()> {
         if let Err(e) = child.shutdown(std::time::Duration::from_secs(2)) {
             tracing::warn!(error = %e, "shutdown owned daemon failed");
         }
-        // Explicit drop so the `Drop` impl runs synchronously here
-        // rather than at end-of-scope. (Calling `shutdown` twice is a
-        // no-op once the daemon is gone.)
-        drop(child);
     }
 
     result
@@ -77,52 +70,30 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 
 /// Pick a connection target, optionally spawning a daemon. Returns the
 /// target and, if we spawned, the `DaemonChild` we now own.
-fn resolve_or_spawn(
+pub(crate) fn resolve_or_spawn(
     workspace: &std::path::Path,
-    args: &TuiArgs,
+    addr: Option<std::net::SocketAddr>,
+    no_spawn: bool,
+    spawn: &SpawnOptions,
 ) -> Result<(ConnectTarget, Option<DaemonChild>)> {
-    if let Some(addr) = args.addr {
+    if let Some(addr) = addr {
         return Ok((ConnectTarget::Tcp(addr), None));
     }
-    // Same probe as `ConnectTarget::resolve`, but we treat "no live
-    // daemon" as a signal to spawn rather than fall through to the
-    // default TCP port (which would fail with `Connection refused`).
-    use crate::fs::daemon::{pid_is_alive, LockFile};
-    use crate::fs::session::WorkspacePaths;
-    let paths = WorkspacePaths::new(workspace.to_path_buf());
-    if let Some(lock) = LockFile::read(&paths)? {
-        if pid_is_alive(lock.pid) {
-            return Ok((
-                ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)),
-                None,
-            ));
-        }
+    if let Some(target) = client::discover(workspace)? {
+        return Ok((target, None));
     }
-    if args.no_spawn {
+    if no_spawn {
         anyhow::bail!(
             "no skope daemon found in {} — start one with `skope daemon`, or drop --no-spawn",
             workspace.display()
         );
     }
-    let child = spawn_daemon(workspace, &args.spawn)?;
-    // The freshly-spawned daemon wrote the lock; read it back to get
-    // its socket path. `spawn_daemon` has already verified the socket
-    // is connectable, so we just need to know where it lives.
-    let lock = LockFile::read(&paths)?.context("daemon spawned but lock file disappeared")?;
-    Ok((
-        ConnectTarget::Uds(resolve_sock(workspace, &lock.sock)),
-        Some(child),
-    ))
-}
-
-/// Resolve the lock file's `sock` field against the workspace root so
-/// relative paths (`./.skope/daemon/sock`, written when the daemon was
-/// started with `--workspace .`) still work from any cwd.
-fn resolve_sock(workspace: &std::path::Path, sock: &std::path::Path) -> PathBuf {
-    if sock.is_absolute() {
-        sock.to_path_buf()
-    } else {
-        workspace.join(sock)
+    match spawn_daemon(workspace, spawn) {
+        Ok((target, child)) => Ok((target, Some(child))),
+        Err(spawn_error) => match client::discover(workspace)? {
+            Some(target) => Ok((target, None)),
+            None => Err(spawn_error),
+        },
     }
 }
 
@@ -538,9 +509,10 @@ async fn reconnect(
 async fn run_editor(term: &mut crate::tui::ui::Terminal, seed: String) -> Result<Option<String>> {
     use std::io::Write;
 
+    let default_editor = if cfg!(windows) { "notepad" } else { "vi" };
     let editor = std::env::var("EDITOR")
         .or_else(|_| std::env::var("VISUAL"))
-        .unwrap_or_else(|_| "vi".to_string());
+        .unwrap_or_else(|_| default_editor.to_string());
 
     let mut path = std::env::temp_dir();
     path.push(format!("skope-plan-{}.md", ulid::Ulid::new()));

@@ -96,8 +96,21 @@ struct TuiCliArgs {
     #[arg(long)]
     no_spawn: bool,
 
-    // --- forwarded to the auto-spawned daemon (no effect when
-    //     attaching to an existing one) ---
+    #[command(flatten)]
+    spawn: SpawnCliArgs,
+
+    /// Initial autonomy level (`L2` or `L3`) for the auto-spawned daemon.
+    #[arg(long)]
+    autonomy: Option<String>,
+
+    /// Enable debug logging in the auto-spawned daemon.
+    #[arg(long)]
+    debug: bool,
+}
+
+/// Settings shared by clients that may auto-spawn a daemon.
+#[derive(Debug, clap::Args)]
+struct SpawnCliArgs {
     /// Reuse an existing session by id for the auto-spawned daemon.
     #[arg(long)]
     session: Option<String>,
@@ -106,7 +119,8 @@ struct TuiCliArgs {
     #[arg(long)]
     python: Option<PathBuf>,
 
-    /// HTTP/WebSocket bind address for the auto-spawned daemon.
+    /// Exact HTTP/WebSocket bind address for the auto-spawned daemon.
+    /// Defaults to 127.0.0.1:0 (an OS-selected port).
     #[arg(long)]
     http: Option<std::net::SocketAddr>,
 
@@ -122,14 +136,6 @@ struct TuiCliArgs {
     /// Override the chosen provider's API base URL.
     #[arg(long)]
     base_url: Option<String>,
-
-    /// Initial autonomy level (`L2` or `L3`) for the auto-spawned daemon.
-    #[arg(long)]
-    autonomy: Option<String>,
-
-    /// Enable debug logging in the auto-spawned daemon.
-    #[arg(long)]
-    debug: bool,
 }
 
 #[derive(Debug, clap::Args)]
@@ -147,32 +153,8 @@ struct McpCliArgs {
     #[arg(long)]
     no_spawn: bool,
 
-    // --- forwarded to the auto-spawned daemon (no effect when
-    //     attaching to an existing one). Autonomy is always L2. ---
-    /// Reuse an existing session by id for the auto-spawned daemon.
-    #[arg(long)]
-    session: Option<String>,
-
-    /// Python interpreter for the auto-spawned daemon.
-    #[arg(long)]
-    python: Option<PathBuf>,
-
-    /// HTTP/WebSocket bind address for the auto-spawned daemon.
-    #[arg(long)]
-    http: Option<std::net::SocketAddr>,
-
-    /// LLM model id for the auto-spawned daemon.
-    #[arg(long)]
-    model: Option<String>,
-
-    /// LLM provider for the auto-spawned daemon.
-    /// One of `anthropic`, `openai`, `chatgpt`.
-    #[arg(long)]
-    provider: Option<String>,
-
-    /// Override the chosen provider's API base URL.
-    #[arg(long)]
-    base_url: Option<String>,
+    #[command(flatten)]
+    spawn: SpawnCliArgs,
 }
 
 #[derive(Debug, clap::Args)]
@@ -291,17 +273,7 @@ fn run_tui(args: TuiCliArgs) -> Result<()> {
         addr: args.addr,
         no_color: args.no_color,
         no_spawn: args.no_spawn,
-        spawn: SpawnOptions {
-            session: args.session,
-            python: args.python,
-            http: args.http,
-            model: args.model,
-            provider: args.provider,
-            base_url: args.base_url,
-            autonomy: args.autonomy,
-            debug: args.debug,
-            binary: None,
-        },
+        spawn: args.spawn.into_options(args.autonomy, args.debug),
     }))
 }
 
@@ -314,19 +286,24 @@ fn run_mcp(args: McpCliArgs) -> Result<()> {
         workspace: args.workspace,
         addr: args.addr,
         no_spawn: args.no_spawn,
-        spawn: SpawnOptions {
-            session: args.session,
-            python: args.python,
-            http: args.http,
-            model: args.model,
-            provider: args.provider,
-            base_url: args.base_url,
-            // Forced to L2 inside the bridge so gates fire.
-            autonomy: Some("L2".into()),
-            debug: false,
-            binary: None,
-        },
+        spawn: args.spawn.into_options(None, false),
     }))
+}
+
+impl SpawnCliArgs {
+    fn into_options(self, autonomy: Option<String>, debug: bool) -> SpawnOptions {
+        SpawnOptions {
+            session: self.session,
+            python: self.python,
+            http: self.http,
+            model: self.model,
+            provider: self.provider,
+            base_url: self.base_url,
+            autonomy,
+            debug,
+            binary: None,
+        }
+    }
 }
 
 fn init_tracing(debug: bool) {
@@ -354,7 +331,7 @@ fn init_tracing_at(default: &str) {
 
 fn run_daemon(args: DaemonArgs) -> Result<()> {
     let workspace_root = match args.workspace {
-        Some(p) => p,
+        Some(p) => std::path::absolute(p).context("resolve workspace path")?,
         None => std::env::current_dir().context("get current dir")?,
     };
     let paths = WorkspacePaths::new(workspace_root);
@@ -365,7 +342,8 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         .context("resolve daemon session")?;
     info!(session = %session, "session ready");
 
-    let sock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    let daemon_lock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    let sock = daemon_lock.sock().to_path_buf();
     info!(sock = %sock.display(), "lock acquired");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -408,7 +386,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
     let result = runtime.block_on(async move {
         let shutdown = async {
-            if let Err(e) = tokio::signal::ctrl_c().await {
+            if let Err(e) = shutdown_signal().await {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
@@ -434,6 +412,20 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
     info!("daemon stopped");
     result
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = ctrl_break.recv() => Ok(()),
+    }
 }
 
 /// Choose and construct a `Provider` per the resolution cascade:

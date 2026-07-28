@@ -10,6 +10,7 @@
 //! See `design/03-transport.md` ("Kernel ↔ daemon pipe layout").
 
 use std::ffi::OsString;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -34,9 +35,21 @@ use crate::kernel::bootstrap::PYTHON;
 /// possible — just the pipe creation + `cmd.spawn()` call.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// The fd number the kernel reads protocol envelopes from. Must match
-/// the value the bootstrap probes via `os.fstat(_PROTOCOL_FD)`.
+/// The fd number the kernel reads protocol envelopes from (unix only).
+/// Must match the value the bootstrap probes via `os.fstat(_PROTOCOL_FD)`.
+#[cfg(unix)]
 pub const PROTOCOL_FD: libc::c_int = 3;
+
+/// The protocol channel the parent keeps and the caller wires into an
+/// async reader (see `kernel::handle::adopt_protocol_fd`).
+///
+/// On unix this is the read end of the fd-3 pipe. On Windows there is no
+/// fd inheritance, so it is a named-pipe server the child connects to by
+/// name (`SKOPE_PROTOCOL_PIPE`); see `design/03-transport.md`.
+#[cfg(unix)]
+pub type ProtocolChannel = OwnedFd;
+#[cfg(windows)]
+pub type ProtocolChannel = tokio::net::windows::named_pipe::NamedPipeServer;
 
 /// Resolved path to the python interpreter to spawn.
 #[derive(Debug, Clone)]
@@ -50,7 +63,7 @@ impl PythonPath {
 
 #[derive(Debug, Error)]
 pub enum KernelStartError {
-    #[error("no python interpreter found (tried python3, python). Set --python to override.")]
+    #[error("no python interpreter found on PATH. Set --python to override.")]
     NotFound,
     #[error("failed to spawn {path}: {source}")]
     Spawn {
@@ -62,9 +75,15 @@ pub enum KernelStartError {
     Pipe(#[source] std::io::Error),
 }
 
-/// Try `python3` then `python` on PATH. Returns the first that exists.
+/// Try the usual interpreter names on PATH, returning the first that
+/// exists. On Windows the canonical launcher is `py`, and executables
+/// carry a `.exe` suffix (handled in `which` via PATHEXT).
 pub fn find_python() -> Result<PythonPath, KernelStartError> {
-    for name in ["python3", "python"] {
+    #[cfg(windows)]
+    let names: &[&str] = &["py", "python", "python3"];
+    #[cfg(not(windows))]
+    let names: &[&str] = &["python3", "python"];
+    for name in names {
         if let Ok(path) = which(name) {
             return Ok(PythonPath(path));
         }
@@ -78,7 +97,8 @@ pub fn find_python() -> Result<PythonPath, KernelStartError> {
 /// reader.
 pub struct SpawnedKernel {
     pub child: Child,
-    pub protocol: OwnedFd,
+    pub protocol: ProtocolChannel,
+    pub tree: crate::platform::ProcessTree,
 }
 
 /// Spawn a kernel subprocess.
@@ -103,12 +123,9 @@ pub fn spawn(
     python: &PythonPath,
     workspace_root: Option<&Path>,
 ) -> Result<SpawnedKernel, KernelStartError> {
-    // Take the spawn lock for the whole pipe-creation + fork window;
+    // Take the spawn lock for the whole channel-creation + fork window;
     // see SPAWN_LOCK for the rationale.
     let _guard = SPAWN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-
-    let (parent_read, child_write) = make_pipe().map_err(KernelStartError::Pipe)?;
-    let child_write_fd: libc::c_int = child_write.as_raw_fd();
 
     let path = python.as_path().to_path_buf();
     let mut cmd = Command::new(&path);
@@ -122,13 +139,6 @@ pub fn spawn(
         // Suppress *.pyc clutter (no .py files exist anyway, but cells may
         // import third-party packages that get byte-compiled).
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        // Tell the bootstrap which fd to write envelopes to. Also serves
-        // as a feature-flag: if absent, the bootstrap falls back to
-        // sys.__stdout__ (used by manual / debug runs).
-        .env("SKOPE_PROTOCOL_FD", PROTOCOL_FD.to_string())
-        // Run the child in its own process group so we can signal the whole
-        // tree on shutdown without taking down our own daemon.
-        .process_group(0)
         .kill_on_drop(true);
     if let Some(root) = workspace_root {
         if let Some(pp) = build_pythonpath(Some(root)) {
@@ -137,6 +147,21 @@ pub fn spawn(
         cmd.env("SKOPE_WORKSPACE_ROOT", root);
     }
 
+    spawn_with_channel(cmd, &path)
+}
+
+/// Unix: create the fd-3 pipe, install its write end in the child via
+/// `pre_exec`, and keep the read end as the protocol channel.
+#[cfg(unix)]
+fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, KernelStartError> {
+    let (parent_read, child_write) = make_pipe().map_err(KernelStartError::Pipe)?;
+    let child_write_fd: libc::c_int = child_write.as_raw_fd();
+
+    // Tell the bootstrap which fd to write envelopes to. Also serves as a
+    // feature-flag: if absent, the bootstrap falls back to sys.__stdout__
+    // (used by manual / debug runs).
+    cmd.env("SKOPE_PROTOCOL_FD", PROTOCOL_FD.to_string());
+
     // Install the protocol write end as fd 3 in the child. Done in
     // pre_exec so it runs after fork and before exec — safe to use
     // async-signal-safe libc calls only.
@@ -144,7 +169,6 @@ pub fn spawn(
     // SAFETY: dup2 / fcntl are async-signal-safe and side-effect-free
     // outside this child. We close the original `child_write_fd` (which
     // was inherited unchanged across fork) only if it's not already 3.
-    #[cfg(unix)]
     unsafe {
         let raw = child_write_fd;
         cmd.pre_exec(move || {
@@ -167,9 +191,11 @@ pub fn spawn(
         });
     }
 
-    let child = cmd.spawn().map_err(|source| KernelStartError::Spawn {
-        path: path.clone(),
-        source,
+    let (child, tree) = crate::platform::ProcessTree::spawn(&mut cmd).map_err(|source| {
+        KernelStartError::Spawn {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
 
     // Parent no longer needs the write end; dropping it ensures the read
@@ -179,6 +205,39 @@ pub fn spawn(
     Ok(SpawnedKernel {
         child,
         protocol: parent_read,
+        tree,
+    })
+}
+
+/// Windows: no fd inheritance. Create a named-pipe server and pass its
+/// name to the child via `SKOPE_PROTOCOL_PIPE`; the bootstrap opens the
+/// pipe by name. The child runs in a new process group so `CTRL_BREAK`
+/// can target it (see `platform::interrupt`). The returned server is
+/// connected by `adopt_protocol_fd` once the child is up.
+#[cfg(windows)]
+fn spawn_with_channel(mut cmd: Command, path: &Path) -> Result<SpawnedKernel, KernelStartError> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    // Unique per spawn so concurrent kernels never share a pipe name.
+    let pipe_name = format!(r"\\.\pipe\skope-protocol-{}", ulid::Ulid::new());
+    let server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe_name)
+        .map_err(KernelStartError::Pipe)?;
+
+    cmd.env("SKOPE_PROTOCOL_PIPE", &pipe_name);
+
+    let (child, tree) = crate::platform::ProcessTree::spawn(&mut cmd).map_err(|source| {
+        KernelStartError::Spawn {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+
+    Ok(SpawnedKernel {
+        child,
+        protocol: server,
+        tree,
     })
 }
 
@@ -191,6 +250,7 @@ pub fn spawn(
 /// platform without `pipe2` (macOS). The leak window is tiny but real
 /// when multiple kernels are spawned concurrently from the same
 /// process — see `SPAWN_LOCK`.
+#[cfg(unix)]
 fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut fds: [libc::c_int; 2] = [-1, -1];
     // SAFETY: pipe writes two fds to a stack array we own.
@@ -206,6 +266,7 @@ fn make_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
+#[cfg(unix)]
 fn set_cloexec(fd: libc::c_int) -> std::io::Result<()> {
     // SAFETY: fcntl on an owned fd is safe.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -244,12 +305,32 @@ pub(crate) fn build_pythonpath(workspace_root: Option<&Path>) -> Option<OsString
 fn which(name: &str) -> Result<PathBuf> {
     let path_env = std::env::var_os("PATH").context("PATH not set")?;
     for dir in std::env::split_paths(&path_env) {
-        let candidate = dir.join(name);
-        if is_executable(&candidate) {
-            return Ok(candidate);
+        for candidate in name_candidates(name) {
+            let p = dir.join(&candidate);
+            if is_executable(&p) {
+                return Ok(p);
+            }
         }
     }
     Err(anyhow::anyhow!("not found"))
+}
+
+/// Names to probe for `name` in a PATH dir. On Windows an executable
+/// carries an extension, so append each PATHEXT-listed suffix (the bare
+/// name is tried first in case it already has one).
+#[cfg(windows)]
+fn name_candidates(name: &str) -> Vec<String> {
+    let mut out = vec![name.to_string()];
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.BAT;.CMD".into());
+    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+        out.push(format!("{name}{}", ext.to_ascii_lowercase()));
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn name_candidates(name: &str) -> Vec<String> {
+    vec![name.to_string()]
 }
 
 #[cfg(unix)]

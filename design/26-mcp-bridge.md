@@ -49,6 +49,13 @@ claude mcp add skope -- skope mcp --workspace /path/to/project
    `Op::Subscribe { from: None }` (full replay → rebuilds state).
 3. Serves MCP over stdio.
 
+Like the TUI, MCP auto-spawn requests `127.0.0.1:0` unless an exact `--http`
+address was supplied. Reattachment always uses the endpoint published in the
+workspace lock; it never guesses the direct daemon's default port `8765`.
+When MCP starts the daemon, it explicitly detaches the owned child so the
+daemon and Python kernel survive bridge restarts. Detachment disables automatic
+shutdown without leaking the Rust-side process handle.
+
 ## The one primitive: *advance to next checkpoint*
 
 skope is event-driven and broadcast-based; MCP is request/response. Every

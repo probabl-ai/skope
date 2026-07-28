@@ -19,8 +19,9 @@ daemon, kernel, or journal layers.
 In:
 
 - New `skope tui` subcommand on the existing binary.
-- Connect to a running daemon over UDS (from `.skope/daemon/lock`) or TCP
-  (`--addr`). Auto-spawn the daemon if none is running.
+- Connect to a running daemon through the endpoint in `.skope/daemon/lock`
+  (UDS on Unix, loopback TCP on Windows), or force TCP with `--addr`.
+  Auto-spawn the daemon if none is running.
 - Replay journal, then live-stream events.
 - Render every `EntryKind` the web client renders, compactly.
 - Compose `agent_run` (ask mode) and `cell_run` (code mode); cancel either.
@@ -42,7 +43,7 @@ Out:
 ## CLI surface
 
 ```text
-skope tui [--workspace <path>] [--addr 127.0.0.1:8765] [--no-color] [--no-spawn]
+skope tui [--workspace <path>] [--addr 127.0.0.1:8765] [--http 127.0.0.1:0] [--no-color] [--no-spawn]
 ```
 
 - `--workspace` — defaults to the current directory; same convention as
@@ -51,13 +52,16 @@ skope tui [--workspace <path>] [--addr 127.0.0.1:8765] [--no-color] [--no-spawn]
 - `--no-color` — disable ANSI styling (e.g. when piping).
 - `--no-spawn` — never start a daemon. Useful for tests and for users who
   want an explicit error rather than a side effect.
+- `--http` — exact bind address forwarded only when auto-spawning. If omitted,
+  auto-spawn explicitly requests `127.0.0.1:0` rather than the direct daemon's
+  `127.0.0.1:8765` default.
 
 ## Connection algorithm
 
 1. If `--addr` is set → dial TCP `ws://<addr>/ws`. No spawn.
 2. Else read `<workspace>/.skope/daemon/lock`:
-   - If present and `pid` is alive (`kill(pid, 0) == 0`), connect to
-     `lock.sock` via Unix domain socket.
+   - If present and `pid` is alive, connect to `lock.sock` via Unix domain
+     socket on Unix or `lock.tcp_addr` on Windows.
    - If present and pid is dead, treat as absent. (The daemon's own
      `acquire()` already takes over stale locks; we don't touch the file.)
 3. If absent and `--no-spawn` is not set → spawn a daemon (see below) and
@@ -73,23 +77,29 @@ shut down a daemon we attached to (someone else owns it).
 Spawn mechanics:
 
 - Find the current binary via `std::env::current_exe()`.
-- Launch `<binary> daemon --workspace <ws>` as a child process with stdio
-  redirected to `<ws>/.skope/daemon/daemon.log`.
-- Poll `LockFile::read` every 50 ms up to 5 s for the lock to appear with
-  a live pid.
+- Launch `<binary> daemon --workspace <ws> --http <addr>` as a child process,
+  using the forwarded address or `127.0.0.1:0`, with stdio redirected to
+  `<ws>/.skope/daemon/daemon.log`.
+- Poll `LockFile::read` for the lock to contain a live pid and a connectable
+  platform endpoint. Retain the child handle until then so a failed startup
+  can be terminated and reaped.
 - On timeout, surface the last 50 lines of `daemon.log` so the user sees
   the cause.
 
 Ownership and shutdown:
 
-- The TUI tracks `Option<DaemonChild { pid, lock_path }>`. It is `Some`
+- The TUI tracks an optional owned daemon child. It is present
   only when this invocation spawned the daemon; `None` if we attached.
-- On normal quit: `SIGTERM` → wait up to 2 s → `SIGKILL`.
-- On panic or abnormal exit: a `Drop` impl on `DaemonChild` sends
-  `SIGTERM` synchronously via `libc::kill`. Best-effort.
-- Before sending the signal, re-read the lock file: if `pid` no longer
-  matches what we spawned, do nothing. Prevents killing an unrelated
-  daemon that came up later.
+- On normal quit: request cooperative interruption, wait up to 2 s, then
+  force termination. Unix uses signals; Windows uses Ctrl-Break followed by
+  `TerminateProcess`.
+- On panic or abnormal exit: a `Drop` impl on `DaemonChild` performs the same
+  best-effort synchronous shutdown.
+- The retained child handle is authoritative for shutdown, including startup
+  failures before metadata publication. Owned children are waited and reaped;
+  only the daemon removes its metadata lock. Workspace ownership is enforced
+  independently by the lifetime-held `owner.lock`, while a live legacy pid is
+  still honored when attaching or acquiring ownership.
 
 Trade-off: closing the TUI also disconnects any browser tab attached to
 the same daemon. Acceptable for v0; the web client already shows a
@@ -160,7 +170,8 @@ ask> █
   permission request. When the **plan window** is open the keys are
   **a** (approve) / **d** (deny) / **e** (edit in `$EDITOR`), with
   **PgUp/PgDn** scrolling the window and **Esc** closing a read-only
-  viewer (no-op on a pending approval).
+  viewer (no-op on a pending approval). The editor fallback is `vi` on Unix
+  and `notepad` on Windows.
 
 ## Slash commands
 
@@ -354,6 +365,6 @@ Svelte once the surface stops fitting.
    them off in v0; add a `--osc8` flag later.
 2. **Reasoning visibility.** v0 renders `agent_reasoning` collapsed
    (matches `web/app.js:987`). Revisit if users ask for a global toggle.
-3. **Auto-spawn back-off.** Currently a 5 s poll; if the daemon's
+3. **Auto-spawn back-off.** Currently an 8 s poll; if the daemon's
    bootstrap grows we'll need a longer cap or a smarter signal (e.g.
    the daemon writing a "ready" marker to its log).

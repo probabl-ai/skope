@@ -16,21 +16,44 @@ opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP edito
 One daemon per workspace directory.
 
 - **Auto-spawned** on first client connect.
-- **Idle-shutdown** after N minutes with no clients (configurable; default 30).
-- **Discovery via `daemon/lock`** — a tiny file in the workspace containing pid + socket path.
+- **Discovery via `daemon/lock`** — a tiny file in the workspace containing
+  the pid and the daemon's local endpoints.
+- **Ownership via `daemon/owner.lock`** — an OS-level exclusive file lock held
+  for the daemon's lifetime, preventing concurrent claims of one workspace.
 
 ```
 daemon/lock
 {
   "pid": 48211,
   "sock": "daemon/sock",
+  "tcp_addr": "127.0.0.1:8765",
   "started_at": "2025-..."
 }
 ```
 
 Any client opening a workspace:
-1. Reads `daemon/lock`. If pid is alive, connect to its socket.
+1. Reads `daemon/lock`. If pid is alive, connect to its Unix socket on Unix
+   or `tcp_addr` on Windows.
 2. Otherwise spawn a fresh daemon, wait for the lock file, connect.
+
+The directly invoked `skope daemon` binds `127.0.0.1:8765` by default and
+fails if that address is unavailable. `--http` is exact: a custom port is not
+silently replaced, while `--http 127.0.0.1:0` explicitly requests an
+OS-selected port. Auto-spawning clients use port `0` unless the user forwarded
+an explicit `--http`, allowing independent workspaces to run concurrently.
+Clients never probe `8765` for an existing daemon; they attach only through the
+workspace lock or an explicit client address.
+
+The daemon acquires `owner.lock`, writes the metadata lock, then fills
+in `tcp_addr` after every listener has bound. A published TCP endpoint is the
+startup-readiness marker. It records the listener's actual address, so
+port `0` and non-default loopback ports remain discoverable. `tcp_addr` is
+optional when reading the file so locks written by older Unix versions remain
+valid. A live legacy pid is still authoritative even without `owner.lock`, so
+upgrading cannot start a competing daemon. Windows clients reject a live
+legacy lock that has no TCP endpoint and require that daemon to be restarted.
+If metadata is removed while a current daemon remains live, its next session
+update recreates the file with both endpoints.
 
 ## Wire protocol
 
@@ -141,8 +164,26 @@ If fd 3 is not present (e.g. running the bootstrap by hand for debugging),
 the kernel falls back to writing envelopes to `sys.__stdout__`; the
 daemon does not support that mode.
 
+### Windows: named pipe instead of fd 3
+
+Windows has no fd inheritance, so the protocol channel there is a **named
+pipe** rather than an inherited fd. The daemon creates a server pipe
+(`\\.\pipe\skope-protocol-<ulid>`) and passes its name to the kernel via
+`SKOPE_PROTOCOL_PIPE`; the bootstrap opens that path (`open(name, "wb")`)
+and writes the same JSON envelopes to it. fd 0/1/2 and the barrier
+framing are unchanged. The daemon↔TUI control channel likewise drops the
+Unix socket and uses the existing loopback TCP listener. See
+`src/kernel/process.rs` (`spawn_with_channel`) and `src/platform.rs`.
+
+Windows kernel and script processes start suspended, are assigned to Job
+Objects, then resume. Console break events provide cooperative cancellation;
+forced shutdown terminates the Job Object so descendants cannot escape during
+the assignment window or outlive the direct child. An auto-spawned daemon is
+placed in a new process group and listens for both Ctrl-C and Ctrl-Break, but
+is not Job-owned because an MCP-spawned daemon intentionally survives bridge
+process restarts.
+
 ## Open questions
 
 1. **Unix socket on supported platforms** vs. always-TCP. Unix sockets give filesystem-permission auth for free. (Lean: TCP for v0, both later. You said "doesn't matter at this moment".)
 2. **Replay-on-reconnect** size cap. If the journal is huge, replaying everything every connect is wasteful. (Lean: clients remember last id starting v1; v0 just replays.)
-3. **Multiple daemons for one workspace** if someone runs two `skope` commands. (Lean: lock file with pid check refuses second daemon; second invocation just connects to the first.)
