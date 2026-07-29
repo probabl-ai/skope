@@ -8,9 +8,8 @@
 //!
 //! The gate path is exercised by appending the durable `permission_request`
 //! entry through a second client, which is how a gate survives a bridge
-//! restart. Paths that need a live LLM (a real run reaching a real gate, and
-//! the elicitation raised when nobody is waiting) are not reachable without a
-//! provider; they are covered by unit tests in `src/mcp/`.
+//! restart. A real run reaching a real gate needs a provider, so that path is
+//! covered by unit tests in `src/mcp/` instead.
 
 mod common;
 
@@ -34,9 +33,8 @@ struct Bridge {
 
 impl Bridge {
     /// Spawn the bridge against an already-running daemon and complete the
-    /// handshake. `elicitation` declares the client capability, which decides
-    /// whether skope may ask the other side anything at all.
-    async fn attach(addr: std::net::SocketAddr, elicitation: bool) -> Self {
+    /// handshake.
+    async fn attach(addr: std::net::SocketAddr) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_skope"))
             .args(["mcp", "--addr", &addr.to_string(), "--no-spawn"])
             .stdin(Stdio::piped())
@@ -55,15 +53,10 @@ impl Bridge {
             next_id: 1,
         };
 
-        let caps = if elicitation {
-            json!({ "elicitation": {} })
-        } else {
-            json!({})
-        };
         let init = bridge
             .request(
                 "initialize",
-                json!({ "protocolVersion": "2025-06-18", "capabilities": caps }),
+                json!({ "protocolVersion": "2025-06-18", "capabilities": {} }),
             )
             .await;
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
@@ -166,7 +159,7 @@ async fn lists_four_tools_each_declaring_the_envelope() {
         eprintln!("skipping: no python interpreter");
         return;
     };
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
 
     let resp = bridge.request("tools/list", json!({})).await;
     let tools = resp["result"]["tools"].as_array().cloned().expect("tools");
@@ -195,7 +188,7 @@ async fn status_answers_at_once_on_a_fresh_session() {
         eprintln!("skipping: no python interpreter");
         return;
     };
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
 
     let env = bridge.envelope("skope_status", json!({})).await;
     assert_eq!(env["state"], "idle");
@@ -218,7 +211,7 @@ async fn refusals_name_the_state_and_the_way_out() {
         eprintln!("skipping: no python interpreter");
         return;
     };
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
 
     // No gate is pending, so there is nothing to resolve.
     let err = bridge
@@ -265,7 +258,7 @@ async fn a_cancellation_notification_gets_no_reply_and_does_not_wedge_the_loop()
         eprintln!("skipping: no python interpreter");
         return;
     };
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
 
     // No call can be in flight long enough to cancel — every tool answers at
     // once — so this is a no-op. Notifications never get a reply, so the only
@@ -289,7 +282,7 @@ async fn stop_is_safe_when_nothing_is_running() {
         eprintln!("skipping: no python interpreter");
         return;
     };
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
 
     let env = bridge.envelope("skope_stop", json!({})).await;
     // Nothing was running, so the state is unchanged and the note reports what
@@ -326,7 +319,7 @@ async fn a_gate_in_the_journal_becomes_the_pending_gate() {
     .await;
 
     // Attaching after the fact: the replay alone must rebuild the gate.
-    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut bridge = Bridge::attach(daemon.tcp_addr).await;
     let env = bridge.envelope("skope_status", json!({})).await;
     assert_eq!(env["state"], "gate", "{env}");
     assert_eq!(env["gate"]["kind"], "write");
@@ -374,11 +367,11 @@ async fn the_daemon_outlives_the_bridge() {
 
     // Two bridges in sequence against one daemon: the kernel and journal
     // belong to the daemon, so a bridge restart is invisible.
-    let mut first = Bridge::attach(daemon.tcp_addr, true).await;
+    let mut first = Bridge::attach(daemon.tcp_addr).await;
     let before = first.envelope("skope_status", json!({})).await;
     first.close().await;
 
-    let mut second = Bridge::attach(daemon.tcp_addr, false).await;
+    let mut second = Bridge::attach(daemon.tcp_addr).await;
     let after = second.envelope("skope_status", json!({})).await;
     assert_eq!(before["state"], after["state"]);
     second.close().await;

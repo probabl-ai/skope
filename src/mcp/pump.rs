@@ -1,10 +1,9 @@
 //! The pump: one always-on task that owns the WebSocket.
 //!
-//! It folds every `Event` into [`Shared`], bumps a version so waiting tool
-//! calls wake, sends the `Op`s tools hand it, and raises an elicitation when
-//! a gate opens with nobody waiting. Owning the socket in one place is what
-//! lets the bridge notice a gate while idle — and it removes the old hazard
-//! of events piling up between tool calls.
+//! It folds every `Event` into [`Shared`] and sends the `Op`s tools hand it.
+//! Owning the socket in one place is what lets the bridge track state while no
+//! tool call is running — and it removes the old hazard of events piling up
+//! between calls.
 //!
 //! Reconnect and `Lagged` replay live here too: the daemon is durable, so
 //! re-subscribing from the cursor rebuilds anything missed.
@@ -20,7 +19,6 @@ use tracing::{debug, info, warn};
 use crate::transport::proto::{Event, Op, PlanApprovalAction};
 use crate::tui::{connect, ConnectTarget, Connection};
 
-use super::host::{answered_decision, decision_schema, Answer, Host};
 use super::state::{Run, Shared};
 
 /// How long to wait for the daemon on a reconnect before giving up.
@@ -52,11 +50,7 @@ impl Handle {
 
 /// Connect, replay, and start pumping. Returns once the initial replay has
 /// rebuilt state, so the first tool call already sees the truth.
-pub async fn start(
-    target: ConnectTarget,
-    host: Arc<Host>,
-    workspace_name: String,
-) -> Result<Handle> {
+pub async fn start(target: ConnectTarget) -> Result<Handle> {
     let mut conn = connect(target.clone())
         .await
         .context("connect to skope daemon (auto-spawn may have failed; check daemon.log)")?;
@@ -70,9 +64,6 @@ pub async fn start(
         conn,
         target,
         state: state.clone(),
-        host,
-        workspace_name,
-        ops: ops_tx.clone(),
     };
     tokio::spawn(pump.run(ops_rx));
 
@@ -132,11 +123,6 @@ struct Pump {
     conn: Connection,
     target: ConnectTarget,
     state: Arc<Mutex<Shared>>,
-    host: Arc<Host>,
-    /// Workspace directory name, so an elicitation says *which* skope asks.
-    workspace_name: String,
-    /// A clone of the tools' op channel, so an answered elicitation can act.
-    ops: mpsc::Sender<Op>,
 }
 
 impl Pump {
@@ -215,7 +201,6 @@ impl Pump {
             _ => {}
         }
 
-        let mut gate_opened = None;
         {
             let mut s = self.state.lock().await;
             match ev {
@@ -237,10 +222,7 @@ impl Pump {
                     let gate =
                         super::envelope::Gate::new(request_id, tool, scope, rationale, markdown);
                     s.run = Run::Gated;
-                    s.gate = Some(gate.clone());
-                    // Nothing ever waits on a call now, so the only way the
-                    // other side hears about a gate unprompted is this.
-                    gate_opened = Some(gate);
+                    s.gate = Some(gate);
                 }
                 Event::PlanUpdated { plan, .. } => s.plan = Some(plan),
                 Event::AutonomyChanged { level } => s.autonomy = level,
@@ -258,71 +240,23 @@ impl Pump {
                     s.run = Run::Idle;
                     s.note = Some("turn budget exhausted".into());
                 }
-                Event::Error { message, op } => {
-                    // A refusal of something we sent (`op` names it) rides out
-                    // in the next envelope; anything else is noise on the wire.
-                    if let Some(op) = op {
-                        // The run we optimistically marked never started.
-                        if op == "agent_run" {
-                            s.run = Run::Idle;
-                        }
-                        s.op_error = Some(message);
+                // A refusal of something we sent (`op` names it) rides out in
+                // the next envelope; an error with no `op` is noise on the wire.
+                Event::Error {
+                    message,
+                    op: Some(op),
+                } => {
+                    // The run we optimistically marked never started.
+                    if op == "agent_run" {
+                        s.run = Run::Idle;
                     }
+                    s.op_error = Some(message);
                 }
-                _ => return,
+                // Live events we don't project: token streams, cell output,
+                // session listings. The journal entry is the durable record.
+                _ => {}
             }
         }
-
-        if let Some(gate) = gate_opened {
-            self.ask_about(gate);
-        }
-    }
-
-    /// Raise the gate with the other side, out of band. Spawned so the pump
-    /// keeps folding events while a dialog is open.
-    fn ask_about(&self, gate: super::envelope::Gate) {
-        if !self.host.supports_elicitation() {
-            return;
-        }
-        let host = self.host.clone();
-        let state = self.state.clone();
-        let workspace = self.workspace_name.clone();
-        let ops = self.ops.clone();
-        tokio::spawn(async move {
-            let mut message = format!("skope · {workspace} — {}", gate.headline());
-            if let Some(md) = &gate.plan_markdown {
-                message.push_str("\n\n");
-                message.push_str(md);
-            } else if let Some(why) = &gate.why {
-                message.push_str("\n\n");
-                message.push_str(why);
-            }
-            let answer = host
-                .elicit(message, decision_schema())
-                .await
-                .map(|r| answered_decision(&r))
-                .unwrap_or(Answer::None);
-
-            let op = match answer {
-                Answer::Approve => decision_op(&gate, true),
-                Answer::Deny => decision_op(&gate, false),
-                // Cancelled or unanswered: the gate stays pending, which the
-                // host still sees in its next envelope.
-                Answer::None => return,
-            };
-            {
-                let mut s = state.lock().await;
-                // Another client may have answered first; only act if this
-                // gate is still the pending one.
-                if s.gate.as_ref().map(|g| g.request_id.as_str()) != Some(gate.request_id.as_str())
-                {
-                    return;
-                }
-                s.gate = None;
-                s.run = Run::Running;
-            }
-            let _ = ops.send(op).await;
-        });
     }
 
     async fn reconnect(&mut self) -> Result<()> {

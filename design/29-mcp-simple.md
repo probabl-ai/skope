@@ -151,20 +151,38 @@ Deleting the wait took the ceiling, progress notifications, the waiter count,
 per-call cancellation, and the state-change watch with it — about 150 lines and
 four concepts, all of which existed only to make waiting safe.
 
-### What remains, per client
+### Nothing is sent to the host at all
 
-| | Reaches | Where |
+The bridge makes **no** server→client calls. Elicitation was built and then
+removed, for reasons worth recording:
+
+- Once nothing waits, it **races the host.** It fired on every gate while the
+  model was independently about to see that gate in its next `skope_status` and
+  answer with `skope_resolve`. The daemon's first-response-wins keeps that
+  correct, but it leaves a stale dialog open for a decision already made. While
+  calls still waited, a waiter count suppressed exactly this; with no waiters,
+  double-asking becomes the default rather than the exception.
+- It is **deprecated** (`2026-07-28`, twelve-month removal window).
+- It does not work on the clients that matter here: opencode declares neither
+  `elicitation` nor `sampling`.
+- It is a **second decision path** for a gate that already has one.
+
+Removing it also removed the server-side id space, the stdin response router,
+and the shared-stdout mutex: stdin is a pure request stream again.
+
+### If being *told* matters more than being able to ask
+
+Three options, none built, in ascending order of reach:
+
+| Option | Reaches | Where |
 |---|---|---|
-| `skope_status` | the host, when it asks | everywhere |
-| `elicitation/create` on a gate | a human, if declared | Claude Code; **not** opencode |
-| `tools/list_changed` with state in the descriptions | the model's next request | Claude Code and opencode (**not built yet**) |
-| out-of-band notification from the box | you | everywhere (**not built yet**) |
-| `notifications/claude/channel` | the model, unprompted | Claude Code only (**not built**) |
+| `tools/list_changed` + state in the tool descriptions | the model's next request | Claude Code and opencode both re-read the list |
+| Out-of-band notification from the box (command, webhook, ntfy) | you | everywhere, because it bypasses MCP |
+| `notifications/claude/channel` | the model, unprompted | Claude Code only (vendor, research preview, allowlist flag) |
 
-Elicitation stays because it costs nothing and is the only mechanism available
-today that reaches anyone unprompted; nothing depends on it, and a client
-without the capability loses only that. The last three rows are the honest
-options if being *told* matters more than being able to ask.
+The channel is the only one that genuinely wakes a model. It is also a
+prompt-injection path into your session, so its content would have to stay
+skope-authored templates — ids and states, never agent prose or job output.
 
 ## Gates: three decisions, one pending gate
 
@@ -252,12 +270,10 @@ Against the code as it stands, this is mostly deletion.
   fold moves into a pump task over shared state; every tool reads that state and
   returns at once; `resolve` drops its `request_id` parameter and maps three
   decisions.
-- `src/mcp/mod.rs` — `serve_stdio` shares its stdout behind a mutex (the pump
-  writes through it too) and routes `skope-`-prefixed responses to the pending
-  map instead of the dispatcher; spawn autonomy `L3` instead of `L2`.
-- `src/mcp/proto.rs` — read `capabilities.elicitation` from the `initialize`
-  params; add the `elicitation/create` request and the `notifications/progress`
-  sender; rewrite `instructions` for the four tools and the three states.
+- `src/mcp/mod.rs` — the stdio loop stays a plain request/response loop; spawn
+  autonomy `L3` instead of `L2`.
+- `src/mcp/proto.rs` — rewrite `instructions` for the four tools and the three
+  states; declare `tools` and nothing else, since the bridge never calls back.
 - New daemon work, all of it from `design/28` § *Gap 2*: `job_run` agent tool,
   the job registry, `JobStarted` / `JobFinished` journal entries, logs under
   `.skope/sessions/<id>/jobs/<job_id>/`, `Op::JobCancel`.
@@ -295,14 +311,6 @@ skope_status()
 skope_start("write up the comparison in reports/")
 ```
 
-With a client that declares `elicitation`, the two gates above also arrive as a
-dialog, so the decisions can be made without being asked for:
-
-```
-← elicitation/create "skope · titanic — approve plan.create?\n\n# Plan\n…"
-→ {action:"accept", content:{decision:"approve"}}   # skope sends the op itself
-```
-
 Every call answered at once. Two decisions, two status checks, one unprompted
 ask — no held calls, no timeouts chosen, no logs read.
 
@@ -315,16 +323,8 @@ ask — no held calls, no timeouts chosen, no logs read.
   diffs, and every plan step is committed (`design/18`). Code review happens
   over git on the box.
 - **Autonomy and kernel-reset tools.** The box has a CLI and a TUI.
-- **Channel push** (`notifications/claude/channel`). It is the only path that
-  reaches the host's *model* unprompted, and it is a Claude Code extension in
-  research preview behind an allowlist — a vendor dependency where we chose a
-  standard one. Revisit only if reaching the model, rather than the human,
-  turns out to be the requirement.
-- **Sampling** (`sampling/createMessage`). Standard, but the capability isn't
-  documented for Claude Code, so nothing may depend on it. A parked gate is the
-  same request with the host in control.
-- **Out-of-band notification** (webhook, ntfy, email from the box). The portable
-  way to be woken at 03:00 by any client, and it bypasses MCP entirely. Cheaper
-  than it looks; add it if elicitation turns out not to fire while idle.
+- **Every server→client mechanism**: elicitation (built, then removed),
+  sampling, progress, and channel push. § *Callbacks* records what each costs
+  and which clients have it; the three worth revisiting are listed there.
 - **More than one concurrent agent run.** `design/25`'s single active session
   stands; parallelism is jobs.

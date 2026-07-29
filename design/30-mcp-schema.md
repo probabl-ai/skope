@@ -3,14 +3,13 @@
 The complete surface, one part per section. Decisions and rationale live in
 `design/29-mcp-simple.md`; this is the reference you implement and test against.
 
-Four tools, one envelope, two server→host calls, three states.
+Four tools, one envelope, three states, and nothing sent to the host.
 
 ```
-host (Claude Code)                          skope mcp                daemon
+host (Claude Code, opencode, …)             skope mcp                daemon
   │  initialize / tools/list / tools/call   ─────────►   pump ──► WS ──► journal
   │  ◄─── envelope (structuredContent)                    │
-  │  ◄─── elicitation/create ──── answer ───►             │
-  │  ◄─── notifications/progress                          │
+  │                                          (nothing flows the other way)
 ```
 
 ## 1. Methods
@@ -23,12 +22,16 @@ host (Claude Code)                          skope mcp                daemon
 | host → skope | `tools/list` | yes |
 | host → skope | `tools/call` | yes |
 | host → skope | `notifications/cancelled` | accepted, no-op — no call runs long enough to cancel |
-| skope → host | `elicitation/create` | yes, on a gate, only if the client declared `elicitation` |
 
 Not implemented — a request returns `-32601`, a notification is ignored:
-`resources/*`, `prompts/*`, `completion/*`, `logging/*`, `roots/*`,
-`sampling/createMessage`, `notifications/tools/list_changed`,
-`notifications/progress` (nothing is ever in flight long enough to report on).
+`resources/*`, `prompts/*`, `completion/*`, `logging/*`, `roots/*`.
+
+**skope sends nothing to the host.** No `elicitation/create` (deprecated, and
+absent on opencode), no `sampling/createMessage` (deprecated), no
+`notifications/progress` (nothing is in flight long enough to report on), no
+`notifications/tools/list_changed`. Every message on the wire is a host request
+and skope's reply, which is why stdin is a pure request stream and stdout has a
+single writer.
 
 Shutdown is stdin EOF. The bridge exits; the daemon and kernel keep running.
 
@@ -53,9 +56,8 @@ detached jobs, appear in jobs[], and outlive the run that started them. The \
 kernel and the journal survive restarts of this bridge." }
 ```
 
-skope declares **only** `tools`. `elicitation` is a *client* capability: the
-bridge reads `params.capabilities.elicitation` from the host's `initialize` and
-records whether it may raise elicitations at all.
+skope declares **only** `tools`, and reads nothing out of the client's
+capabilities: it never calls back, so there is nothing to negotiate.
 
 ## 3. Tools
 
@@ -213,44 +215,19 @@ including `idle`.
 
 ## 6. Server → host calls
 
-One, and it is optional.
-
-### `elicitation/create` — a gate needs answering
-
-Sent when a gate opens, if the client declared `elicitation`. It reaches a
-*person* (or their client's auto-responder), never the host's model.
-
-```jsonc
-{ "jsonrpc": "2.0", "id": "skope-1", "method": "elicitation/create",
-  "params": {
-    "message": "skope · titanic — approve plan.create?\n\n# Plan\n1. baseline …",
-    "requestedSchema": { "type": "object", "required": ["decision"],
-      "properties": { "decision": { "type": "string", "enum": ["approve", "deny"] } } } } }
-```
-
-| Answer | Effect |
-|---|---|
-| `{"action":"accept","content":{"decision":"approve"}}` | skope sends the same `Op` as `skope_resolve approve` |
-| `{"action":"accept","content":{"decision":"deny"}}` | deny |
-| `{"action":"decline"}` | deny |
-| `{"action":"cancel"}`, error, or no reply | gate stays pending |
-
-Requested schemas stay flat and primitive-typed, per spec, and the message is
-skope-authored — ids, states, plan markdown. Never job output, never agent prose.
-
-**Nothing depends on this.** It is deprecated as of the `2026-07-28` revision,
-and opencode does not declare the capability at all, so there no elicitation is
-ever sent and the surface reduces to tool calls — the path that works everywhere.
-
-### Why nothing waits
+**None.** The bridge is request/response only.
 
 No portable mechanism lets a server reach a host's model, and the spec is moving
 further from one: server-initiated interaction is being replaced by MRTR
 (`resultType: "input_required"` plus a client retry), long work by polled tasks.
 A held call — the one thing whose *return* re-enters a model — blocks the whole
-agent turn on a client that does not background calls, opencode included. So
-every tool returns at once and `skope_status` is the status channel. `design/29`
-§ *Callbacks* carries the per-client evidence.
+agent turn on a client that does not background calls, opencode included. And
+the two standard methods that reach a *human* (elicitation, sampling) were
+deprecated in the `2026-07-28` revision, with opencode declaring neither.
+
+So every tool returns at once and `skope_status` is the status channel.
+`design/29` § *Callbacks* carries the per-client evidence and the three unbuilt
+options if being told matters more than being able to ask.
 
 ## 7. Errors
 
@@ -278,18 +255,7 @@ Everything else is an outcome, not an error: a denied plan, an exhausted turn
 budget, a rate limit, a failed cell, a job exiting non-zero. All arrive as
 `state: "idle"` with `note` and `since.errors[]`.
 
-## 8. Id spaces
-
-| Origin | Shape | Routing |
-|---|---|---|
-| host requests | any JSON-RPC id | dispatcher → tool |
-| skope requests | `"skope-<n>"`, monotonic | responses go to `HashMap<Id, oneshot>` |
-
-A message arriving on stdin **with** an id the bridge issued is a response to
-skope. A message with any other id, or none, is a call from the host. The prefix
-makes the two unmistakable.
-
-## 9. Test matrix
+## 8. Test matrix
 
 One integration case per row, in `tests/mcp_bridge.rs`:
 
@@ -300,8 +266,7 @@ One integration case per row, in `tests/mcp_bridge.rs`:
 | every tool | answers inside two seconds — the guard against a wait creeping back |
 | `skope_resolve approve` | matching `Op` on the wire; envelope advances |
 | `skope_resolve edit` without `plan` | `isError`, gate still pending |
-| gate with `elicitation` declared, no call in flight | `elicitation/create` on stdout; answer drives the `Op` |
-| gate with no `elicitation` capability | nothing written to stdout |
+| a gate opens with no call in flight | nothing is written to stdout — the bridge never speaks first |
 | job settles | `jobs[]` shows `done` + `exit`; the citing step carries a `result` |
 | job exits non-zero | `since.errors[]` carries `id` + `tail`, unasked |
 | bridge restart mid-gate | gate re-surfaced, `since` empty, `state` correct |

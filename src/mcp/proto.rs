@@ -3,8 +3,9 @@
 //! MCP stdio transport is newline-delimited JSON-RPC: one message per line,
 //! no embedded newlines (`serde_json::to_string` satisfies this). We
 //! implement just the surface the bridge needs — `initialize`, `tools/list`,
-//! `tools/call`, `ping` — plus the `notifications/*` no-ops, and we *call*
-//! two methods in the other direction (see `host.rs`).
+//! `tools/call`, `ping` — plus the `notifications/*` no-ops. Nothing is sent in
+//! the other direction: no portable mechanism reaches a host's model, and the
+//! ones that reach a human are deprecated (`design/29` § *Callbacks*).
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -50,18 +51,8 @@ pub fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
-/// Whether the client declared the `elicitation` capability in its
-/// `initialize` params. Without it skope never asks the other side anything
-/// and the surface reduces to waiting calls plus `skope_status`.
-pub fn client_supports_elicitation(params: &Value) -> bool {
-    params
-        .get("capabilities")
-        .and_then(|c| c.get("elicitation"))
-        .is_some()
-}
-
-/// The `initialize` result. skope declares only `tools`; `elicitation` is a
-/// *client* capability, which we read rather than announce.
+/// The `initialize` result. skope declares only `tools` — it never calls back
+/// into the client, so it needs nothing from it.
 pub fn initialize_result() -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
@@ -105,43 +96,6 @@ pub fn tool_error(message: impl std::fmt::Display) -> Value {
     })
 }
 
-/// Classify one inbound line: a call from the host, or a response to a
-/// request we made.
-pub enum Inbound {
-    /// `{"method": …}` — the host is calling us.
-    Call(Request),
-    /// `{"id": "skope-N", "result"|"error": …}` — an answer to our request.
-    Answer { id: String, result: Value },
-    /// Unparseable, or a response we cannot attribute.
-    Junk(String),
-}
-
-/// Split stdin traffic. A message carrying an id we issued is an answer;
-/// anything with a `method` is a call. See `design/30-mcp-schema.md` § 8.
-pub fn classify(line: &str) -> Inbound {
-    let value: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => return Inbound::Junk(e.to_string()),
-    };
-    if value.get("method").is_some() {
-        return match serde_json::from_value::<Request>(value) {
-            Ok(req) => Inbound::Call(req),
-            Err(e) => Inbound::Junk(e.to_string()),
-        };
-    }
-    let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
-    if id.starts_with(super::host::ID_PREFIX) {
-        // An `error` response means the other side refused; treat it as an
-        // empty answer so the caller's "no decision" path runs.
-        let result = value.get("result").cloned().unwrap_or_else(|| json!({}));
-        return Inbound::Answer {
-            id: id.to_string(),
-            result,
-        };
-    }
-    Inbound::Junk(format!("unattributable message: {line}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,61 +105,24 @@ mod tests {
         let r = initialize_result();
         assert_eq!(r["capabilities"]["tools"]["listChanged"], false);
         assert!(
-            r["capabilities"].get("elicitation").is_none(),
-            "elicitation is a client capability, not ours"
+            r["capabilities"].as_object().map(|c| c.len()) == Some(1),
+            "skope declares tools and nothing else: {r}"
         );
         assert_eq!(r["protocolVersion"], PROTOCOL_VERSION);
     }
 
     #[test]
-    fn elicitation_capability_is_read_from_the_client() {
-        assert!(client_supports_elicitation(
-            &json!({"capabilities": {"elicitation": {}}})
-        ));
-        assert!(!client_supports_elicitation(&json!({"capabilities": {}})));
-        assert!(!client_supports_elicitation(&json!({})));
-    }
+    fn a_request_and_a_notification_are_told_apart() {
+        let req: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+                .expect("parse");
+        assert_eq!(req.method, "tools/list");
+        assert!(!req.is_notification());
 
-    #[test]
-    fn a_call_is_classified_as_a_call() {
-        match classify(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#) {
-            Inbound::Call(req) => {
-                assert_eq!(req.method, "tools/list");
-                assert!(!req.is_notification());
-            }
-            _ => panic!("expected a call"),
-        }
-    }
-
-    #[test]
-    fn our_own_id_comes_back_as_an_answer() {
-        match classify(r#"{"jsonrpc":"2.0","id":"skope-1","result":{"action":"accept"}}"#) {
-            Inbound::Answer { id, result } => {
-                assert_eq!(id, "skope-1");
-                assert_eq!(result["action"], "accept");
-            }
-            _ => panic!("expected an answer"),
-        }
-        // An error response still resolves the wait, with no decision in it.
-        match classify(r#"{"jsonrpc":"2.0","id":"skope-2","error":{"code":-1,"message":"no"}}"#) {
-            Inbound::Answer { id, result } => {
-                assert_eq!(id, "skope-2");
-                assert_eq!(result, json!({}));
-            }
-            _ => panic!("expected an answer"),
-        }
-    }
-
-    #[test]
-    fn a_foreign_response_is_not_mistaken_for_ours() {
-        match classify(r#"{"jsonrpc":"2.0","id":"7","result":{}}"#) {
-            Inbound::Junk(_) => {}
-            _ => panic!("only skope-prefixed ids are ours"),
-        }
-        match classify("not json") {
-            Inbound::Junk(_) => {}
-            _ => panic!("expected junk"),
-        }
+        let note: Request =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+                .expect("parse");
+        assert!(note.is_notification());
     }
 
     #[test]

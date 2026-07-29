@@ -103,15 +103,6 @@ impl Gate {
     pub fn is_plan(&self) -> bool {
         self.kind == GateKind::Plan
     }
-
-    /// One line for an elicitation prompt or a log.
-    pub fn headline(&self) -> String {
-        match (self.kind, self.scope.is_empty()) {
-            (GateKind::Plan, _) => format!("approve {}?", self.tool),
-            (GateKind::Write, false) => format!("allow {} on {}?", self.tool, self.scope),
-            (GateKind::Write, true) => format!("allow {}?", self.tool),
-        }
-    }
 }
 
 /// The plan, always in the envelope. `markdown` only on `skope_status`.
@@ -384,7 +375,6 @@ mod tests {
         );
         assert_eq!(w.kind, GateKind::Write);
         assert!(w.plan_markdown.is_none());
-        assert_eq!(w.headline(), "allow file_edit on src/model.py?");
     }
 
     #[test]
