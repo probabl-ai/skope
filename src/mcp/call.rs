@@ -1,58 +1,38 @@
 //! The four tools, implemented over the pump's shared state.
 //!
-//! `skope_start` and `skope_resolve` **wait** for the next checkpoint — a
-//! gate to answer or the run finishing — so their reply is news rather than a
-//! receipt. `skope_status` and `skope_stop` answer at once. The ceiling on a
-//! wait is a constant, not a parameter: nobody can pick a better number than
-//! "tell me when there is something to tell". See `design/29-mcp-simple.md`.
-
-use std::sync::Arc;
-use std::time::Duration;
+//! **Nothing blocks.** Every tool answers at once and describes what is true
+//! now; the host learns about later changes by asking again, or by whatever
+//! push its client supports (`design/29-mcp-simple.md` § *Callbacks*).
+//!
+//! That is a deliberate reversal of the first cut, which held a call open
+//! until the run reached a checkpoint. A held call blocks the whole turn on a
+//! client without auto-backgrounding, and the MCP spec is moving the other way
+//! — server-initiated interaction is being replaced by "return, and let the
+//! client come back" (`resultType: input_required`, the tasks extension). So
+//! the reply is a snapshot, never a promise to wait.
 
 use anyhow::{bail, Result};
-use serde_json::Value;
-use tokio::sync::watch;
-use tokio::time::Instant;
 
 use crate::transport::proto::Op;
 
 use super::envelope::Envelope;
-use super::host::{Cancel, Host};
 use super::pump::{decision_op, Handle};
 use super::state::Run;
 
-/// Longest a waiting call blocks. Sits inside Claude Code's 30-minute idle
-/// abort for stdio servers, so a wait never dies of silence, and progress
-/// notifications stay optional (`design/29` § *Callbacks*).
-pub const WAIT_CEILING: Duration = Duration::from_secs(1500);
-/// How often a waiting call emits progress, when the host asked for it.
-const PROGRESS_EVERY: Duration = Duration::from_secs(30);
-/// Bound on the daemon applying a plan edit before we give up and report.
-const EDIT_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long `skope_stop` waits for the loop to unwind, so the envelope it
-/// returns is honest rather than optimistic.
-const CANCEL_GRACE: Duration = Duration::from_secs(5);
-
-/// Everything one tool call needs: the pump handle, the host (for progress),
-/// this call's progress token, and its cancellation signal.
+/// Everything one tool call needs. No timeouts, no tokens, no host handle:
+/// nothing here waits and nothing here pushes.
 pub struct Call {
     pub pump: Handle,
-    pub host: Arc<Host>,
-    pub progress_token: Option<Value>,
-    pub cancel: Arc<Cancel>,
-    /// Ceiling on a wait. A field rather than a bare constant so the wait path
-    /// is testable without burning the real 25 minutes.
-    pub ceiling: Duration,
 }
 
 impl Call {
-    /// Give skope work. Waits for the next checkpoint.
+    /// Give skope work. Returns as soon as the op is on its way.
     pub async fn start(&self, prompt: String) -> Result<Envelope> {
         if prompt.trim().is_empty() {
             bail!("prompt is empty — say what skope should do");
         }
         {
-            let mut s = self.pump.state.lock().await;
+            let s = self.pump.state.lock().await;
             match s.run {
                 Run::Gated => bail!(
                     "busy: state=gate — answer the pending gate with skope_resolve, \
@@ -66,18 +46,16 @@ impl Call {
             if s.provider_disabled {
                 bail!("the agent provider is disabled (no or invalid credentials); cannot start");
             }
-            // Optimistic: the daemon has not seen the op yet, so without this
-            // the wait below would return `idle` immediately.
-            s.run = Run::Running;
-            s.op_error = None;
         }
-        // A failed send would otherwise leave that optimistic state behind and
-        // every later call would be refused as busy.
-        if let Err(e) = self.pump.send(Op::AgentRun { prompt }).await {
-            self.pump.state.lock().await.run = Run::Idle;
-            return Err(e);
-        }
-        self.wait().await
+        self.pump.send(Op::AgentRun { prompt }).await?;
+        // Optimistic, and only after the op is queued: the daemon has not
+        // journalled anything yet, so without this the reply would say `idle`
+        // about a run that is starting. A refusal lands in `op_error` and the
+        // next envelope reports it.
+        let mut s = self.pump.state.lock().await;
+        s.run = Run::Running;
+        s.note = Some("run starting".into());
+        Ok(s.checkpoint())
     }
 
     /// Everything readable, right now.
@@ -103,14 +81,21 @@ impl Call {
             let Some(content) = plan else {
                 bail!("decision=edit requires plan (the replacement plan.md text)");
             };
-            let seen = self.pump.state.lock().await.plan_updates;
             self.pump
                 .send(Op::EditPlan {
                     request_id: gate.request_id.clone(),
                     content: content.clone(),
                 })
                 .await?;
-            return self.await_edit(content, seen).await;
+            // The gate stays open by design. Echo back the text just sent so
+            // the host reads what it wrote; the daemon's re-render arrives on
+            // the next envelope.
+            let mut s = self.pump.state.lock().await;
+            if let Some(gate) = s.gate.as_mut() {
+                gate.plan_markdown = Some(content);
+            }
+            s.note = Some("plan edited; still awaiting your decision".into());
+            return Ok(s.checkpoint());
         }
 
         let approve = match decision {
@@ -122,16 +107,14 @@ impl Call {
         // already cleared it would strand the run: the gate's journal entry
         // sits behind our cursor, so no replay brings it back.
         self.pump.send(decision_op(&gate, approve)).await?;
-        {
-            let mut s = self.pump.state.lock().await;
-            s.gate = None;
-            s.run = Run::Running;
-            s.op_error = None;
-        }
-        self.wait().await
+        let mut s = self.pump.state.lock().await;
+        s.gate = None;
+        s.run = Run::Running;
+        s.note = Some(if approve { "approved" } else { "denied" }.into());
+        Ok(s.checkpoint())
     }
 
-    /// Cancel the run, or one job. Answers at once.
+    /// Cancel the run, or one job.
     pub async fn stop(&self, job: Option<String>) -> Result<Envelope> {
         if let Some(job) = job {
             // Detached jobs land with `design/28` § Gap 2; until then there is
@@ -139,297 +122,237 @@ impl Call {
             bail!("no job with id `{job}` (detached jobs are not implemented yet)");
         }
         self.pump.send(Op::AgentCancel).await?;
-        {
-            let mut s = self.pump.state.lock().await;
-            s.gate = None;
-            s.note = Some("cancelled".into());
-        }
-        // Give the loop a moment to unwind so we report what is, not what we
-        // asked for.
-        let deadline = Instant::now() + CANCEL_GRACE;
-        let mut version = self.pump.version.clone();
-        while self.pump.state.lock().await.run == Run::Running {
-            if tokio::time::timeout_at(deadline, version.changed())
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        // No forcing of `idle`: if the loop is still unwinding, say so. A
-        // later `skope_start` is then refused by us, with the state named,
-        // instead of being bounced by the daemon.
-        Ok(self.pump.state.lock().await.checkpoint())
-    }
-
-    // --- the wait primitive --------------------------------------------
-
-    /// Block until the run leaves `running`, then describe where it landed.
-    /// On the ceiling, return `state: running` — not an error: the run is
-    /// alive and the host can look again.
-    async fn wait(&self) -> Result<Envelope> {
-        let started = Instant::now();
-        let deadline = started + self.ceiling;
-        let mut version = self.pump.version.clone();
-
-        // Counted so the pump knows a call is already delivering state and
-        // skips the elicitation that would double-ask. Released on every exit
-        // path, including a cancelled call.
-        self.pump.state.lock().await.waiters += 1;
-        let result = self.wait_inner(&mut version, started, deadline).await;
-        self.pump.state.lock().await.waiters -= 1;
-        result
-    }
-
-    async fn wait_inner(
-        &self,
-        version: &mut watch::Receiver<u64>,
-        started: Instant,
-        deadline: Instant,
-    ) -> Result<Envelope> {
-        loop {
-            {
-                let mut s = self.pump.state.lock().await;
-                if let Some(err) = s.op_error.take() {
-                    s.run = Run::Idle;
-                    bail!("{err}");
-                }
-                if s.run != Run::Running {
-                    return Ok(s.checkpoint());
-                }
-            }
-
-            let tick = (Instant::now() + PROGRESS_EVERY).min(deadline);
-            let woke = tokio::select! {
-                changed = tokio::time::timeout_at(tick, version.changed()) => changed.is_ok(),
-                // The host dropped this call (its background task was
-                // stopped). Stop waiting, so the waiter slot is freed and the
-                // pump can reach the other side about a gate again.
-                _ = self.cancel.wait() => {
-                    return Ok(self.pump.state.lock().await.checkpoint());
-                }
-            };
-            if !woke {
-                if Instant::now() >= deadline {
-                    // Ceiling: still running, and that is the answer.
-                    return Ok(self.pump.state.lock().await.checkpoint());
-                }
-                self.tick(started).await;
-            }
-        }
-    }
-
-    /// One progress notification, if this call carried a token.
-    async fn tick(&self, started: Instant) {
-        let Some(token) = &self.progress_token else {
-            return;
-        };
-        let note = self
-            .pump
-            .state
-            .lock()
-            .await
-            .note
-            .clone()
-            .unwrap_or_else(|| "working".into());
-        self.host
-            .progress(
-                token,
-                started.elapsed().as_secs(),
-                self.ceiling.as_secs(),
-                &note,
-            )
-            .await;
-    }
-
-    /// After `EditPlan` the daemon rewrites `plan.md` and re-broadcasts it but
-    /// keeps the approval open. Wait for that broadcast (bounded), then return
-    /// the same gate carrying the new text.
-    ///
-    /// `seen` is the plan-update count from before the op. Waiting for it to
-    /// move is exact, where comparing rendered markdown against what we sent
-    /// is not: the daemon parses and re-renders, so byte equality is never
-    /// promised.
-    async fn await_edit(&self, content: String, seen: u64) -> Result<Envelope> {
-        let deadline = Instant::now() + EDIT_TIMEOUT;
-        let mut version = self.pump.version.clone();
-        loop {
-            {
-                let mut s = self.pump.state.lock().await;
-                if let Some(err) = s.op_error.take() {
-                    bail!("{err}");
-                }
-                if s.plan_updates > seen {
-                    // Echo back the text the host sent, so what it reads is
-                    // what it wrote, whatever the writer normalised.
-                    if let Some(gate) = s.gate.as_mut() {
-                        gate.plan_markdown = Some(content);
-                    }
-                    return Ok(s.checkpoint());
-                }
-            }
-            if tokio::time::timeout_at(deadline, version.changed())
-                .await
-                .is_err()
-            {
-                // The daemon never broadcast a plan. Report the gate as it
-                // stands, with the plan text, and let the host decide.
-                let mut s = self.pump.state.lock().await;
-                s.note = Some("plan edit not confirmed by the daemon".into());
-                return Ok(s.snapshot());
-            }
-        }
+        let mut s = self.pump.state.lock().await;
+        s.gate = None;
+        s.note = Some("cancelling".into());
+        // The loop unwinds asynchronously and appends its own closing entry;
+        // `run` therefore stays as it is until the pump sees that. Reporting
+        // `idle` here would be a guess.
+        Ok(s.checkpoint())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::envelope::State;
+    use crate::mcp::envelope::{Gate, State};
     use crate::mcp::state::Shared;
+    use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::{mpsc, Mutex};
 
     struct Detached {
         call: Call,
         state: Arc<Mutex<Shared>>,
-        version: watch::Sender<u64>,
         ops: mpsc::Receiver<Op>,
     }
 
-    /// A `Call` wired to nothing — no daemon, no pump task. Enough to drive
-    /// the wait path, which is the one piece an integration test cannot reach
-    /// without burning the real ceiling.
-    fn detached(ceiling: Duration) -> Detached {
+    /// A `Call` wired to a channel instead of a daemon.
+    fn detached() -> Detached {
         let state = Arc::new(Mutex::new(Shared::default()));
-        let (version_tx, version_rx) = watch::channel(0u64);
         let (ops_tx, ops_rx) = mpsc::channel(4);
         Detached {
             call: Call {
-                pump: Handle::for_test(state.clone(), version_rx, ops_tx),
-                host: Arc::new(Host::new(tokio::io::stdout())),
-                progress_token: None,
-                cancel: Arc::new(Cancel::default()),
-                ceiling,
+                pump: Handle::for_test(state.clone(), ops_tx),
             },
             state,
-            version: version_tx,
             ops: ops_rx,
         }
     }
 
-    #[tokio::test]
-    async fn a_wait_returns_running_at_the_ceiling() {
-        let d = detached(Duration::from_millis(50));
-        d.state.lock().await.run = Run::Running;
-
-        let envelope = d.call.wait().await.expect("wait");
-        // Not an error: the run is alive, and saying so is the answer.
-        assert_eq!(envelope.state, State::Running);
-        // The slot is released, so the pump can ask about a gate again.
-        assert_eq!(d.state.lock().await.waiters, 0);
+    fn plan_gate() -> Gate {
+        Gate::new(
+            "r1".into(),
+            "plan.create".into(),
+            String::new(),
+            Some("4 steps".into()),
+            Some("# Plan\n".into()),
+        )
     }
 
-    #[tokio::test]
-    async fn a_wait_returns_as_soon_as_the_run_ends() {
-        let d = detached(Duration::from_secs(30));
-        d.state.lock().await.run = Run::Running;
-
-        let state = d.state.clone();
-        let version = d.version;
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            state.lock().await.run = Run::Idle;
-            version.send_modify(|v| *v += 1);
-        });
-
-        let envelope = tokio::time::timeout(Duration::from_secs(5), d.call.wait())
+    /// Every tool must answer promptly — the whole point of the surface. A
+    /// generous bound still fails loudly if anything starts waiting again.
+    async fn quickly<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(2), f)
             .await
-            .expect("a state change must end the wait")
-            .expect("wait");
-        assert_eq!(envelope.state, State::Idle);
+            .expect("tools must not block")
     }
 
     #[tokio::test]
-    async fn a_cancelled_call_stops_waiting_and_frees_the_slot() {
-        let d = detached(Duration::from_secs(300));
-        d.state.lock().await.run = Run::Running;
+    async fn start_returns_running_without_waiting_for_anything() {
+        let mut d = detached();
 
-        let cancel = d.call.cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            cancel.cancel();
-        });
-
-        let envelope = tokio::time::timeout(Duration::from_secs(5), d.call.wait())
+        let envelope = quickly(d.call.start("compare 3 classifiers".into()))
             .await
-            .expect("cancellation must end the wait")
-            .expect("wait");
+            .expect("start");
         assert_eq!(envelope.state, State::Running);
-        assert_eq!(d.state.lock().await.waiters, 0);
+        // The op really was queued, and it is the run op.
+        match d.ops.try_recv().expect("an op") {
+            Op::AgentRun { prompt } => assert_eq!(prompt, "compare 3 classifiers"),
+            other => panic!("expected agent_run, got {other:?}"),
+        }
     }
 
     #[tokio::test]
-    async fn a_daemon_refusal_becomes_the_tool_error() {
-        let d = detached(Duration::from_secs(30));
+    async fn start_is_refused_while_busy_or_gated() {
+        let d = detached();
+        d.state.lock().await.run = Run::Running;
+        let err = quickly(d.call.start("again".into()))
+            .await
+            .expect_err("busy");
+        assert!(err.to_string().contains("state=running"), "{err}");
+
         {
             let mut s = d.state.lock().await;
-            s.run = Run::Running;
-            s.op_error = Some("an agent run is already in flight".into());
+            s.run = Run::Gated;
+            s.gate = Some(plan_gate());
         }
-
-        let err = d.call.wait().await.expect_err("must surface the refusal");
-        assert!(err.to_string().contains("already in flight"), "{err}");
-        // …and the run stops being reported as live, so the next call is not
-        // wrongly refused as busy.
-        assert_eq!(d.state.lock().await.run, Run::Idle);
-    }
-
-    #[tokio::test]
-    async fn start_puts_the_state_back_when_the_daemon_is_gone() {
-        let mut d = detached(Duration::from_millis(50));
-        d.ops.close(); // the pump is gone: every send fails
-
-        let err = d.call.start("go".into()).await.expect_err("send must fail");
-        assert!(err.to_string().contains("lost its daemon"), "{err}");
-        // Without the rollback this stays `running` and refuses every later
-        // call as busy.
-        assert_eq!(d.state.lock().await.run, Run::Idle);
+        let err = quickly(d.call.start("again".into()))
+            .await
+            .expect_err("gated");
+        assert!(err.to_string().contains("state=gate"), "{err}");
+        assert!(err.to_string().contains("skope_resolve"), "{err}");
     }
 
     #[tokio::test]
     async fn a_blank_prompt_never_reaches_the_daemon() {
-        let mut d = detached(Duration::from_millis(50));
-        let err = d.call.start("   ".into()).await.expect_err("blank prompt");
+        let mut d = detached();
+        let err = quickly(d.call.start("   ".into()))
+            .await
+            .expect_err("blank prompt");
         assert!(err.to_string().contains("empty"), "{err}");
         assert!(d.ops.try_recv().is_err(), "nothing should have been sent");
     }
 
     #[tokio::test]
-    async fn resolve_keeps_the_gate_when_the_send_fails() {
-        let mut d = detached(Duration::from_millis(50));
+    async fn approving_clears_the_gate_and_reports_running() {
+        let mut d = detached();
         {
             let mut s = d.state.lock().await;
-            s.gate = Some(crate::mcp::envelope::Gate::new(
-                "r1".into(),
-                "plan.create".into(),
-                String::new(),
+            s.run = Run::Gated;
+            s.gate = Some(plan_gate());
+        }
+
+        let envelope = quickly(d.call.resolve("approve", None))
+            .await
+            .expect("resolve");
+        assert_eq!(envelope.state, State::Running);
+        assert!(envelope.gate.is_none());
+        assert!(matches!(d.ops.try_recv(), Ok(Op::ApprovePlan { .. })));
+    }
+
+    #[tokio::test]
+    async fn editing_keeps_the_gate_open_with_the_new_text() {
+        let mut d = detached();
+        {
+            let mut s = d.state.lock().await;
+            s.run = Run::Gated;
+            s.gate = Some(plan_gate());
+        }
+
+        let envelope = quickly(d.call.resolve("edit", Some("# Plan\n## 01_x\n".into())))
+            .await
+            .expect("resolve");
+        // Non-terminal: still parked, and carrying what the host just wrote.
+        assert_eq!(envelope.state, State::Gate);
+        let gate = envelope.gate.expect("gate");
+        assert_eq!(gate.plan_markdown.as_deref(), Some("# Plan\n## 01_x\n"));
+        assert!(matches!(d.ops.try_recv(), Ok(Op::EditPlan { .. })));
+    }
+
+    #[tokio::test]
+    async fn edit_is_refused_on_a_write_gate_and_without_text() {
+        let mut d = detached();
+        {
+            let mut s = d.state.lock().await;
+            s.run = Run::Gated;
+            s.gate = Some(Gate::new(
+                "r2".into(),
+                "file_edit".into(),
+                "src/model.py".into(),
                 None,
                 None,
             ));
+        }
+        let err = quickly(d.call.resolve("edit", Some("# Plan".into())))
+            .await
+            .expect_err("write gate");
+        assert!(err.to_string().contains("plan gates only"), "{err}");
+
+        d.state.lock().await.gate = Some(plan_gate());
+        let err = quickly(d.call.resolve("edit", None))
+            .await
+            .expect_err("no text");
+        assert!(err.to_string().contains("requires plan"), "{err}");
+        assert!(d.ops.try_recv().is_err(), "nothing should have been sent");
+    }
+
+    #[tokio::test]
+    async fn resolve_keeps_the_gate_when_the_send_fails() {
+        let mut d = detached();
+        {
+            let mut s = d.state.lock().await;
             s.run = Run::Gated;
+            s.gate = Some(plan_gate());
         }
         d.ops.close();
 
-        let err = d
-            .call
-            .resolve("approve", None)
+        let err = quickly(d.call.resolve("approve", None))
             .await
             .expect_err("send must fail");
         assert!(err.to_string().contains("lost its daemon"), "{err}");
-        // The gate is still ours to resolve: clearing it before a failed send
-        // would strand the run, since its journal entry is behind our cursor.
+        // Still ours to resolve: clearing it before a failed send would strand
+        // the run, since the gate's journal entry is behind our cursor.
         let s = d.state.lock().await;
         assert!(s.gate.is_some());
         assert_eq!(s.run, Run::Gated);
+    }
+
+    #[tokio::test]
+    async fn resolve_without_a_gate_says_so() {
+        let d = detached();
+        let err = quickly(d.call.resolve("approve", None))
+            .await
+            .expect_err("no gate");
+        assert!(err.to_string().contains("no gate pending"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn stop_sends_the_cancel_and_does_not_guess_the_outcome() {
+        let mut d = detached();
+        d.state.lock().await.run = Run::Running;
+
+        let envelope = quickly(d.call.stop(None)).await.expect("stop");
+        assert!(matches!(d.ops.try_recv(), Ok(Op::AgentCancel)));
+        // The loop unwinds asynchronously, so the state is still `running`
+        // rather than an optimistic `idle`.
+        assert_eq!(envelope.state, State::Running);
+        assert_eq!(envelope.note.as_deref(), Some("cancelling"));
+    }
+
+    #[tokio::test]
+    async fn stopping_an_unknown_job_is_an_error_not_a_pretence() {
+        let d = detached();
+        let err = quickly(d.call.stop(Some("j-01JC".into())))
+            .await
+            .expect_err("no such job");
+        assert!(err.to_string().contains("no job with id"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_daemon_refusal_surfaces_in_the_next_envelope() {
+        let d = detached();
+        // The pump records a refusal of an op we sent; nothing is waiting for
+        // it, so the next reply must carry it.
+        d.state.lock().await.op_error = Some("an agent run is already in flight".into());
+
+        let envelope = quickly(d.call.status()).await.expect("status");
+        assert_eq!(envelope.since.errors.len(), 1, "{:?}", envelope.since);
+        assert!(envelope.since.errors[0]
+            .message
+            .contains("already in flight"));
+        // Delivered once, like the rest of the delta.
+        let again = quickly(d.call.status()).await.expect("status");
+        assert!(again.since.errors.is_empty());
     }
 }

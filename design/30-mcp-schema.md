@@ -22,13 +22,13 @@ host (Claude Code)                          skope mcp                daemon
 | host → skope | `ping` | yes → `{}` |
 | host → skope | `tools/list` | yes |
 | host → skope | `tools/call` | yes |
-| host → skope | `notifications/cancelled` | yes — ends the named waiting call, and no reply is sent for it |
-| skope → host | `elicitation/create` | yes, only if the client declared `elicitation` |
-| skope → host | `notifications/progress` | yes, only if the call carried `_meta.progressToken` |
+| host → skope | `notifications/cancelled` | accepted, no-op — no call runs long enough to cancel |
+| skope → host | `elicitation/create` | yes, on a gate, only if the client declared `elicitation` |
 
 Not implemented — a request returns `-32601`, a notification is ignored:
 `resources/*`, `prompts/*`, `completion/*`, `logging/*`, `roots/*`,
-`sampling/createMessage`, `notifications/tools/list_changed`.
+`sampling/createMessage`, `notifications/tools/list_changed`,
+`notifications/progress` (nothing is ever in flight long enough to report on).
 
 Shutdown is stdin EOF. The bridge exits; the daemon and kernel keep running.
 
@@ -66,7 +66,7 @@ ignore structured output.
 ```jsonc
 [
  { "name": "skope_start",
-   "description": "Give skope work, in words. Call it again for each new task. Waits until skope reaches its next checkpoint, so the reply is news: state=gate (answer with skope_resolve), state=idle (finished — read plan.steps[].result and summary), or state=running (25 minutes passed with no checkpoint). Refuses while a run is in flight or a gate is pending.",
+   "description": "Give skope work, in words. Call it again for each new task. Returns immediately with state=running; call skope_status to see where it got to. Refuses while a run is in flight or a gate is pending.",
    "inputSchema": { "type": "object", "additionalProperties": false,
      "required": ["prompt"],
      "properties": {
@@ -77,7 +77,7 @@ ignore structured output.
    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
 
  { "name": "skope_resolve",
-   "description": "Answer the pending gate, or the run stays parked. approve continues (on a write gate it allows that tool+scope for the rest of the session); deny refuses it; edit replaces plan.md and re-returns the same gate. Waits to the next checkpoint, like skope_start.",
+   "description": "Answer the pending gate, or the run stays parked. approve continues (on a write gate it allows that tool+scope for the rest of the session); deny refuses it; edit replaces plan.md and re-returns the same gate, still pending. Returns immediately.",
    "inputSchema": { "type": "object", "additionalProperties": false,
      "required": ["decision"],
      "properties": {
@@ -91,9 +91,9 @@ ignore structured output.
 ]
 ```
 
-`skope_start` and `skope_resolve` wait for the next checkpoint, capped at
-**1500 s** — a constant in the bridge, deliberately not a parameter (§ 6).
-`skope_status` and `skope_stop` answer at once.
+No tool waits for anything. `skope_start` and `skope_resolve` return as soon as
+the op is queued; `state` is what the daemon was doing at that moment, and the
+host learns the rest by asking again (§ 6).
 
 ### 3.1 Parameter semantics
 
@@ -205,7 +205,7 @@ own tail unasked.
 | `state` | Means | Host's move | Refusals |
 |---|---|---|---|
 | `idle` | nothing in flight | read `summary` / `since`, start the next task | `skope_resolve` errors |
-| `running` | agent loop working | leave it — a waiting call will return, or `skope_status` for a snapshot | `skope_start`, `skope_resolve` error |
+| `running` | agent loop working | come back and `skope_status` | `skope_start`, `skope_resolve` error |
 | `gate` | parked on a decision | `skope_resolve` | `skope_start` errors |
 
 Detached jobs are orthogonal: `jobs[]` may hold running jobs in any state,
@@ -213,60 +213,44 @@ including `idle`.
 
 ## 6. Server → host calls
 
-### `elicitation/create` — approval
+One, and it is optional.
 
-Sent when a gate opens, if the client declared `elicitation`.
+### `elicitation/create` — a gate needs answering
+
+Sent when a gate opens, if the client declared `elicitation`. It reaches a
+*person* (or their client's auto-responder), never the host's model.
 
 ```jsonc
 { "jsonrpc": "2.0", "id": "skope-1", "method": "elicitation/create",
   "params": {
-    "message": "skope · titanic — approve plan?\n1. baseline logistic regression\n2. …",
+    "message": "skope · titanic — approve plan.create?\n\n# Plan\n1. baseline …",
     "requestedSchema": { "type": "object", "required": ["decision"],
       "properties": { "decision": { "type": "string", "enum": ["approve", "deny"] } } } } }
 ```
 
 | Answer | Effect |
 |---|---|
-| `{"action":"accept","content":{"decision":"approve"}}` | same `Op` as `skope_resolve approve` |
+| `{"action":"accept","content":{"decision":"approve"}}` | skope sends the same `Op` as `skope_resolve approve` |
 | `{"action":"accept","content":{"decision":"deny"}}` | deny |
 | `{"action":"decline"}` | deny |
 | `{"action":"cancel"}`, error, or no reply | gate stays pending |
 
-### `elicitation/create` — job settled
+Requested schemas stay flat and primitive-typed, per spec, and the message is
+skope-authored — ids, states, plan markdown. Never job output, never agent prose.
 
-```jsonc
-{ "jsonrpc": "2.0", "id": "skope-2", "method": "elicitation/create",
-  "params": {
-    "message": "skope · titanic — job j-01JC… finished, exit 0 (58 min)",
-    "requestedSchema": { "type": "object",
-      "properties": { "ack": { "type": "boolean" } } } } }
-```
+**Nothing depends on this.** It is deprecated as of the `2026-07-28` revision,
+and opencode does not declare the capability at all, so there no elicitation is
+ever sent and the surface reduces to tool calls — the path that works everywhere.
 
-The answer is discarded. Requested schemas stay flat and primitive-typed, per
-spec, and messages carry only skope-authored text — ids, states, plan markdown.
-Never job output, never agent prose.
+### Why nothing waits
 
-### `notifications/progress`
-
-Only while a waiting call (`skope_start` / `skope_resolve`) is blocked, and only
-if that call supplied `_meta.progressToken`. Every 30 s:
-
-```jsonc
-{ "jsonrpc": "2.0", "method": "notifications/progress",
-  "params": { "progressToken": "<from the call>", "progress": 90, "total": 1500,
-              "message": "running 03_catboost.py" } }
-```
-
-Best-effort: it keeps the host's idle timer clear and shows the user what the box
-is doing. Nothing depends on it.
-
-### Why the wait is a constant
-
-The ceiling lives in the bridge, not in a parameter. A host cannot pick a better
-value than "tell me when there is something to tell" — shorter wastes a round
-trip, longer trips the host's idle abort — and a model asked for a timeout guesses
-one. `skope_status` covers the only case a small `wait_s` would have served: an
-immediate snapshot.
+No portable mechanism lets a server reach a host's model, and the spec is moving
+further from one: server-initiated interaction is being replaced by MRTR
+(`resultType: "input_required"` plus a client retry), long work by polled tasks.
+A held call — the one thing whose *return* re-enters a model — blocks the whole
+agent turn on a client that does not background calls, opencode included. So
+every tool returns at once and `skope_status` is the status channel. `design/29`
+§ *Callbacks* carries the per-client evidence.
 
 ## 7. Errors
 
@@ -313,7 +297,7 @@ One integration case per row, in `tests/mcp_bridge.rs`:
 |---|---|
 | `initialize` → `tools/list` | 4 tools, each with `inputSchema` + `outputSchema` |
 | `skope_start` → plan gate | envelope validates against § 4; `state=gate`; `gate.plan_markdown` non-empty |
-| wait ceiling reached | `state=running` returned, `cursor` advanced, no events lost on the next call |
+| every tool | answers inside two seconds — the guard against a wait creeping back |
 | `skope_resolve approve` | matching `Op` on the wire; envelope advances |
 | `skope_resolve edit` without `plan` | `isError`, gate still pending |
 | gate with `elicitation` declared, no call in flight | `elicitation/create` on stdout; answer drives the `Op` |

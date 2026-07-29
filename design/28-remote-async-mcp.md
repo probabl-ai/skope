@@ -38,6 +38,16 @@ security boundary.
 
 ## Gap 1 — advancing tools block forever
 
+> **Superseded.** This section's remedy — a bounded wait — was reversed once the
+> per-client evidence was in: a held call blocks the entire agent turn on a
+> client that does not background calls (opencode), and the `2026-07-28` spec
+> revision replaces server-initiated waiting with client retries and polled
+> tasks. The shipped surface never blocks. See `design/29` § *Callbacks* for the
+> evidence and `design/30` for the wire reference; the four tool names are
+> `skope_start`, `skope_status`, `skope_resolve`, `skope_stop`. What still holds
+> here: the diagnosis that the old bridge could neither report progress nor
+> reach the host between calls, and that its socket was read only inside a call.
+
 `Bridge::drain` folds events until a terminal condition with **no deadline**.
 A 20-minute fit means one MCP call held open for 20 minutes, and the bridge
 reads the WebSocket only *inside* a call, so it can neither report progress nor
@@ -45,9 +55,7 @@ reach the host in between. Hosts also abort a call that goes quiet — Claude Co
 aborts an idle stdio call after 30 minutes — so an unbounded drain eventually
 fails the call instead of reporting anything.
 
-A bounded wait is not merely a workaround: it is what makes a callback possible
-at all. `design/29` § *Callbacks* covers the delivery paths and the exact host
-limits; the numbers there supersede the defaults below.
+The diagnosis holds; the remedy below does not — see the note above.
 
 Fix: make "still working" a first-class outcome.
 
@@ -58,9 +66,7 @@ Fix: make "still working" a first-class outcome.
   nothing is lost or double-counted across calls.
 - New tool **`skope_wait { timeout_s? }`** — sends no `Op`, just drains again.
   This is the poll primitive. (`design/29` folds it into `skope_status`.)
-- Optional `wait_s` on every tool. Default 25 s, cap 1500 s (`design/29`
-  § *Callbacks*). Tool names in this section predate `design/30`, which is the
-  reference: `skope_start`, `skope_status`, `skope_resolve`, `skope_stop`.
+- Optional `wait_s` on every tool.
 - `RunState` gains `Running`. Refusals stay explicit: `skope_task` refuses
   while running or gated, `skope_resolve` only when gated, `skope_wait` only
   when running.

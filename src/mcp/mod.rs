@@ -137,7 +137,7 @@ async fn serve_stdio(target: crate::tui::ConnectTarget, workspace_name: String) 
             proto::Inbound::Call(req) => {
                 let is_notification = req.is_notification();
                 let id = req.id.clone().unwrap_or(Value::Null);
-                let reply = handle(&pump, &host, req).await;
+                let reply = handle(&pump, req).await;
                 if !is_notification {
                     match reply {
                         Some(resp) => host.write(&resp).await?,
@@ -170,7 +170,7 @@ async fn serve_stdio(target: crate::tui::ConnectTarget, workspace_name: String) 
 
 /// Route one request. `None` means "no such method" for a request, or a
 /// notification we deliberately ignore.
-async fn handle(pump: &pump::Handle, host: &Arc<Host>, req: proto::Request) -> Option<Value> {
+async fn handle(pump: &pump::Handle, req: proto::Request) -> Option<Value> {
     let id = req.id.clone().unwrap_or(Value::Null);
     match req.method.as_str() {
         // A second initialize (client restart on the same pipe) is answered
@@ -197,23 +197,8 @@ async fn handle(pump: &pump::Handle, host: &Arc<Host>, req: proto::Request) -> O
             }
             let empty = serde_json::json!({});
             let args = req.params.get("arguments").unwrap_or(&empty).clone();
-            let cancel = host.begin_call(&id).await;
-            let call = Call {
-                pump: pump.clone(),
-                host: host.clone(),
-                progress_token: req.progress_token(),
-                cancel: cancel.clone(),
-                ceiling: call::WAIT_CEILING,
-            };
-            let outcome = tools::call(&call, &name, &args).await;
-            host.end_call(&id).await;
-            // A cancelled request gets no response: the host has already
-            // stopped listening for one.
-            if cancel.is_cancelled() {
-                debug!(tool = %name, "call cancelled by the host; no reply sent");
-                return None;
-            }
-            let payload = match outcome {
+            let call = Call { pump: pump.clone() };
+            let payload = match tools::call(&call, &name, &args).await {
                 Ok(envelope) => match serde_json::to_value(&envelope) {
                     Ok(v) => proto::tool_result(&v),
                     Err(e) => proto::tool_error(format!("serialize envelope: {e}")),
@@ -225,16 +210,8 @@ async fn handle(pump: &pump::Handle, host: &Arc<Host>, req: proto::Request) -> O
             };
             Some(proto::result(id, payload))
         }
-        // The host stopped caring about a call it made. Reach the waiter so
-        // it stops holding its slot; without this a cancelled wait keeps
-        // suppressing the elicitation for up to the wait ceiling.
-        "notifications/cancelled" => {
-            if let Some(target) = req.params.get("requestId") {
-                let reached = host.cancel_call(target).await;
-                debug!(%target, reached, "cancellation notification");
-            }
-            None
-        }
+        // Nothing blocks, so there is nothing to cancel: every call has
+        // already answered by the time a cancellation could arrive.
         m if m.starts_with("notifications/") => None,
         _ => None,
     }

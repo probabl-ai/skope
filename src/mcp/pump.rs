@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
@@ -26,29 +26,19 @@ use super::state::{Run, Shared};
 /// How long to wait for the daemon on a reconnect before giving up.
 const RECONNECT_ATTEMPTS: u32 = 40;
 
-/// Handle the tools hold: shared state, a change signal, and a way to send
-/// `Op`s to the daemon.
+/// What the tools hold: shared state to read, and a way to send `Op`s.
 #[derive(Clone)]
 pub struct Handle {
     pub state: Arc<Mutex<Shared>>,
-    pub version: watch::Receiver<u64>,
     ops: mpsc::Sender<Op>,
 }
 
 impl Handle {
     /// Build a handle without a pump behind it. Tests use this to drive the
-    /// wait path directly; nothing in the binary does.
+    /// tools directly; nothing in the binary does.
     #[cfg(test)]
-    pub fn for_test(
-        state: Arc<Mutex<Shared>>,
-        version: watch::Receiver<u64>,
-        ops: mpsc::Sender<Op>,
-    ) -> Self {
-        Self {
-            state,
-            version,
-            ops,
-        }
+    pub fn for_test(state: Arc<Mutex<Shared>>, ops: mpsc::Sender<Op>) -> Self {
+        Self { state, ops }
     }
 
     /// Queue one `Op` for the daemon.
@@ -72,7 +62,6 @@ pub async fn start(
         .context("connect to skope daemon (auto-spawn may have failed; check daemon.log)")?;
 
     let state = Arc::new(Mutex::new(Shared::default()));
-    let (version_tx, version_rx) = watch::channel(0u64);
     let (ops_tx, ops_rx) = mpsc::channel(16);
 
     prime(&mut conn, &state).await?;
@@ -81,18 +70,13 @@ pub async fn start(
         conn,
         target,
         state: state.clone(),
-        version: version_tx,
         host,
         workspace_name,
         ops: ops_tx.clone(),
     };
     tokio::spawn(pump.run(ops_rx));
 
-    Ok(Handle {
-        state,
-        version: version_rx,
-        ops: ops_tx,
-    })
+    Ok(Handle { state, ops: ops_tx })
 }
 
 /// `Hello` + full `Subscribe`, folded until the `Subscribed` ack. Rebuilds
@@ -127,7 +111,7 @@ async fn prime(conn: &mut Connection, state: &Arc<Mutex<Shared>>) -> Result<()> 
                 }
             }
             Event::JournalEntry { entry } => s.fold_replay(&entry),
-            Event::PlanUpdated { plan, .. } => s.set_plan(plan),
+            Event::PlanUpdated { plan, .. } => s.plan = Some(plan),
             Event::AgentProviderStatus { disabled, .. } => s.provider_disabled = disabled,
             Event::AutonomyChanged { level } => s.autonomy = level,
             Event::Subscribed { .. } => {
@@ -148,7 +132,6 @@ struct Pump {
     conn: Connection,
     target: ConnectTarget,
     state: Arc<Mutex<Shared>>,
-    version: watch::Sender<u64>,
     host: Arc<Host>,
     /// Workspace directory name, so an elicitation says *which* skope asks.
     workspace_name: String,
@@ -171,7 +154,6 @@ impl Pump {
                             // we cannot know whether the bytes landed.
                             self.state.lock().await.op_error =
                                 Some(format!("could not reach the skope daemon: {e}"));
-                            self.bump();
                             if self.reconnect().await.is_err() {
                                 break;
                             }
@@ -228,7 +210,6 @@ impl Pump {
                 }
                 let _ = send(&mut self.conn, &hello()).await;
                 let _ = send(&mut self.conn, &Op::Subscribe { from: None }).await;
-                self.bump();
                 return;
             }
             _ => {}
@@ -257,14 +238,11 @@ impl Pump {
                         super::envelope::Gate::new(request_id, tool, scope, rationale, markdown);
                     s.run = Run::Gated;
                     s.gate = Some(gate.clone());
-                    // Only ask when no tool call is waiting: a waiting call
-                    // already delivers this gate to the host, and a dialog on
-                    // top of it would double-ask.
-                    if s.waiters == 0 {
-                        gate_opened = Some(gate);
-                    }
+                    // Nothing ever waits on a call now, so the only way the
+                    // other side hears about a gate unprompted is this.
+                    gate_opened = Some(gate);
                 }
-                Event::PlanUpdated { plan, .. } => s.set_plan(plan),
+                Event::PlanUpdated { plan, .. } => s.plan = Some(plan),
                 Event::AutonomyChanged { level } => s.autonomy = level,
                 Event::AgentProviderStatus { disabled, .. } => s.provider_disabled = disabled,
                 Event::AgentRateLimited { message, .. } => {
@@ -281,9 +259,13 @@ impl Pump {
                     s.note = Some("turn budget exhausted".into());
                 }
                 Event::Error { message, op } => {
-                    // A refusal of something we sent (`op` names it) is the
-                    // tool's error; anything else is just noise on the wire.
-                    if op.is_some() {
+                    // A refusal of something we sent (`op` names it) rides out
+                    // in the next envelope; anything else is noise on the wire.
+                    if let Some(op) = op {
+                        // The run we optimistically marked never started.
+                        if op == "agent_run" {
+                            s.run = Run::Idle;
+                        }
                         s.op_error = Some(message);
                     }
                 }
@@ -291,7 +273,6 @@ impl Pump {
             }
         }
 
-        self.bump();
         if let Some(gate) = gate_opened {
             self.ask_about(gate);
         }
@@ -305,7 +286,6 @@ impl Pump {
         }
         let host = self.host.clone();
         let state = self.state.clone();
-        let version = self.version.clone();
         let workspace = self.workspace_name.clone();
         let ops = self.ops.clone();
         tokio::spawn(async move {
@@ -342,13 +322,7 @@ impl Pump {
                 s.run = Run::Running;
             }
             let _ = ops.send(op).await;
-            version.send_modify(|v| *v += 1);
         });
-    }
-
-    /// Wake every waiting tool call.
-    fn bump(&self) {
-        self.version.send_modify(|v| *v += 1);
     }
 
     async fn reconnect(&mut self) -> Result<()> {

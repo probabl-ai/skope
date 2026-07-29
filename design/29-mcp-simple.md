@@ -17,7 +17,7 @@ The host asks skope to work, then watches one variable:
 state = idle | running | gate
 ```
 
-- **running** → wait (or come back later).
+- **running** → come back later; `skope_status` says where it got to.
 - **gate** → decide.
 - **idle** → read the result, start the next thing.
 
@@ -26,29 +26,26 @@ which events are terminal, or how gates differ internally. `state` is *what
 the daemon is doing now* — observable, re-derivable from the journal after any
 restart, never event-history-dependent.
 
-A state change reaches the other side one of three ways: a waiting call returns
-the envelope, the host polls for it, or — for the two changes that need someone
-— skope asks with one standard method. See § *Callbacks*.
+A state change reaches the other side by the host asking again, or — where the
+client supports it — by skope asking about a gate. There is no held call and no
+portable push; § *Callbacks* explains why.
 
 ## Tools
 
-| Tool | Input | Waits? | Purpose |
-|---|---|---|---|
-| `skope_start` | `prompt` | yes | Give skope work. Repeatable: one call per task. |
-| `skope_status` | — | no | Everything readable, right now. |
-| `skope_resolve` | `decision`, `plan?` | yes | Answer the pending gate: `approve` / `deny` / `edit`. |
-| `skope_stop` | `job?` | no | Cancel the run, or one job. |
+| Tool | Input | Purpose |
+|---|---|---|
+| `skope_start` | `prompt` | Give skope work. Repeatable: one call per task. |
+| `skope_status` | — | Everything readable, right now. |
+| `skope_resolve` | `decision`, `plan?` | Answer the pending gate: `approve` / `deny` / `edit`. |
+| `skope_stop` | `job?` | Cancel the run, or one job. |
 
-Four tools, four parameters, **no tuning knobs**. Every tool returns the same
-envelope.
+Four tools, four parameters, **no tuning knobs and no timeouts**. Every tool
+returns the same envelope.
 
-**The two advancing tools wait; the two others answer at once.** `skope_start`
-and `skope_resolve` block until skope reaches its next checkpoint — a gate to
-answer, or the run finishing — so their reply is news rather than a receipt.
-`skope_status` and `skope_stop` return immediately. The 25-minute ceiling on a
-wait is a constant, not a parameter (§ *Callbacks*): nobody can pick a better
-number than "tell me when there is something to tell", and a model asked for a
-timeout will guess one.
+**Nothing blocks.** Every call answers at once with what is true now. An earlier
+cut held `skope_start` and `skope_resolve` open until the run reached a
+checkpoint, so their reply was news rather than a receipt; § *Callbacks* records
+why that was wrong and what replaced it.
 
 **`skope_status` is the only read, and it takes no arguments.** It carries state,
 the pending gate, live jobs, the change delta, and the plan — every step with its
@@ -110,147 +107,64 @@ other field is rebuilt from the journal and is complete.
 
 ## Callbacks
 
-skope must be able to reach the other side, not only be polled: a gate needs a
-decision, a fit finishes at 03:00. **One standard method covers both** —
-`elicitation/create` — over a baseline that needs no capability at all: a tool
-call that answers slowly.
+**There is no portable server→model push in MCP, and there is not going to be
+one.** That is the fact the rest of this section is downstream of.
 
-Read the next line before designing against it: **an elicitation is answered by
-the person at the other end, or by their `Elicitation` hook. It never reaches
-the host's model.** The standard method whose answer comes from a model is
-`sampling/createMessage`, and Claude Code does not document it. So "ask the
-other side" means *ask the human*; if the requirement is really "ask the main
-agent", the answer is the waiting call below — the model sees the gate in an
-envelope and decides with `skope_resolve`.
+- `elicitation/create` reaches a *human*, is capability-gated, and was
+  deprecated in the `2026-07-28` revision (twelve-month removal window).
+  opencode does not declare it at all — the capability is commented out in its
+  client — so there it is simply rejected.
+- `sampling/createMessage` returns to the *server*, never into the host's
+  conversation, and is deprecated too.
+- `notifications/message` lands in a log pane the model never reads.
+- `notifications/progress` is bound to an in-flight request, so it dies with the
+  held call, and its content is discarded outright by opencode (an empty
+  `onprogress` hook, installed only to keep the timeout alive).
+- `notifications/claude/channel` *does* wake the model — and is a Claude Code
+  extension in research preview behind an allowlist flag.
 
-### The baseline: the waiting call (no client configuration)
+The `2026-07-28` revision replaces server-initiated interaction with
+**MRTR** — the server answers `resultType: "input_required"` and the *client*
+retries with `inputResponses` — and models long work as **tasks** the client
+polls. Both are "return, and let the client come back". So the direction of
+travel is away from anything that holds a call open.
 
-`skope_start` and `skope_resolve` block until the state changes, and the host
-turns that into a callback by itself: Claude Code moves a main-conversation MCP
-call that runs past **two minutes** into a background task, hands the model the
-task id immediately, and delivers the result as a task notification when the call
-settles (v2.1.212+). The model keeps working meanwhile.
+### What skope does
 
-So `skope_start { prompt }` reads as *"start this and tell me when something
-needs me"*. The numbers that bound the wait, and set the 25-minute ceiling:
+`skope_start` and `skope_resolve` **return as soon as the op is queued**. The
+reply says `state: running`; the host learns the rest by calling `skope_status`,
+which never blocks. Our gate → `skope_resolve` round trip is MRTR's shape one
+layer up: state the decision needed, return, let the host come back with it.
 
-- **Wall clock** — the per-server `timeout` in `.mcp.json`, else
-  `MCP_TOOL_TIMEOUT` (default ~28 h). Progress notifications do not extend it.
-- **Idle abort** — a call that sends no response and no progress notification
-  for the idle window is aborted: 30 min for stdio servers, 5 min for HTTP.
-  Hence the 1500 s ceiling, comfortably inside the stdio window with no reliance
-  on progress notifications arriving.
-- **Progress** — when the host supplies a `progressToken` in a waiting call's
-  `_meta`, the bridge emits `notifications/progress` every 30 s with the current
-  narration. Best-effort polish: it keeps the idle timer clear and shows the
-  user what the box is doing. Correctness never depends on it.
+The first cut held those calls open until the next checkpoint, because a held
+call's *return* is the only thing that re-enters a model unprompted. It worked
+on Claude Code, which backgrounds a call at two minutes and delivers the result
+as a task notification. It is wrong anyway:
 
-Backgrounding is a host feature, so the bridge does nothing here beyond
-answering slowly. It degrades cleanly: a client without backgrounding just
-blocks up to the ceiling, which is the behavior of any long-poll.
+- **opencode never backgrounds.** A held call blocks the entire agent turn for
+  as long as the run takes.
+- Even on Claude Code it costs two minutes of a blocked turn before
+  backgrounding rescues it.
+- It is the pattern the spec is walking away from.
 
-### The one method: `elicitation/create`
+Deleting the wait took the ceiling, progress notifications, the waiter count,
+per-call cancellation, and the state-change watch with it — about 150 lines and
+four concepts, all of which existed only to make waiting safe.
 
-Standard MCP, part of the `2025-06-18` revision the bridge already speaks, and
-the only spec method that carries *both* halves of what we need: it states
-something and it gets an answer back. Two payloads, one code path.
+### What remains, per client
 
-**Approval.** When a gate opens, skope asks:
+| | Reaches | Where |
+|---|---|---|
+| `skope_status` | the host, when it asks | everywhere |
+| `elicitation/create` on a gate | a human, if declared | Claude Code; **not** opencode |
+| `tools/list_changed` with state in the descriptions | the model's next request | Claude Code and opencode (**not built yet**) |
+| out-of-band notification from the box | you | everywhere (**not built yet**) |
+| `notifications/claude/channel` | the model, unprompted | Claude Code only (**not built**) |
 
-```jsonc
-{ "jsonrpc":"2.0", "id":"skope-1", "method":"elicitation/create",
-  "params": {
-    "message": "skope · titanic — approve plan?\n1. baseline …\n2. …",
-    "requestedSchema": {
-      "type":"object",
-      "properties": { "decision": { "type":"string", "enum":["approve","deny"] } },
-      "required":["decision"]
-    }
-  } }
-```
-
-`accept` with `decision` maps to exactly the `Op` that `skope_resolve` sends
-(§ *Gates*). `decline` is a **deny**. `cancel`, an error, or no reply leaves the
-gate **pending** — the safe default, and the state the host still sees in its
-next envelope.
-
-**Job done.** Same method, ack-shaped schema:
-
-```jsonc
-{ "message": "skope · titanic — job j-01JC… finished, exit 0 (58 min)",
-  "requestedSchema": { "type":"object",
-    "properties": { "ack": { "type":"boolean" } } } }
-```
-
-The answer is discarded; the value is the message reaching a person. If the
-answer never comes, nothing breaks — the job's outcome is already in the journal
-and in `jobs[]`.
-
-Constraints that shape both payloads: the requested schema must be **flat and
-primitive-typed** (no nesting), and the spec forbids using elicitation for
-sensitive data. Message text is skope-authored — states, ids, and the plan
-markdown the human must read to decide. Never job stdout, never agent prose.
-
-**Only when nobody is waiting.** A waiting `skope_start` / `skope_resolve` call
-already delivers the gate to the host, so raising a dialog on top of it would
-double-ask. The bridge counts waiting calls and elicits only when that count is
-zero — which is exactly the case the method exists for.
-
-That count is why `notifications/cancelled` must be honored rather than
-ignored: a host that stops a backgrounded call and gets no acknowledgement
-would leave a waiter counted for up to the ceiling, and the gate it was
-supposed to be asked about would stay silent. A cancelled call ends its wait,
-frees the slot, and sends no reply.
-
-**Gates arrive twice, on purpose.** A gate is both a live
-`Event::PermissionPending` and a durable `permission_request` journal entry. The
-bridge folds both: whichever lands first sets the gate, and the other is the
-same gate. Live events are never replayed on re-subscribe — only journal entries
-are — so the durable twin is what keeps a dropped live event from stranding a
-run forever.
-
-**Capability-gated.** The bridge inspects `capabilities.elicitation` in the
-client's `initialize` params. Absent → no elicitation is ever sent, and the
-design reduces to the waiting call and polling, which lose nothing except the
-03:00 wake-up. Present → gates and finished jobs also arrive unprompted.
-
-**One open question, to settle by test, not by argument.** Claude Code documents
-elicitation as a mid-task request. Whether a dialog appears for an elicitation
-sent while *no tool call is in flight* — the case that matters for a job
-finishing overnight — is not documented. Verify it before building the job-done
-half: run `skope mcp` under Claude Code, let a job finish with the session idle,
-see whether a dialog opens. If it does not, the job-done notification degrades to
-the waiting call, and the approval half still works unchanged.
-
-Note also that a call blocked on an open dialog is **not** backgrounded by the
-host, so an elicitation raised inside a waiting call holds that call open. That
-is correct for approval — the run is parked anyway — but it is the reason
-job-done is a separate, unsolicited request rather than something folded into a
-waiting call's reply.
-
-### What this costs in the bridge
-
-Two changes, both small, both prerequisites for any server-initiated method
-(including sampling, if it ever lands).
-
-Today the bridge only reads the WebSocket *inside* a tool call, so it cannot
-notice a gate or a finished job while idle:
-
-```
-WS ──► pump task ──► State { state, gate, jobs, plan, since, cursor } + Notify
-                          │                    ▲             ▲
-     elicitation/progress ┘             tools read     tools await change
-                          └──► stdout writer (Mutex, shared with tool replies)
-```
-
-One always-on task folds journal entries into shared state and raises
-elicitations; a tool call reads that state, and an advancing call awaits the
-notify with a deadline. stdout gets a mutex because two writers now share it.
-
-Second: stdin stops being a pure request stream. A JSON-RPC message arriving
-with an `id` the bridge issued is a **response to us**, not a call — it routes to
-a `HashMap<Id, oneshot::Sender<Value>>`, not to the tool dispatcher. Server-side
-ids get a `skope-` prefix so they can never be confused with the host's.
+Elicitation stays because it costs nothing and is the only mechanism available
+today that reaches anyone unprompted; nothing depends on it, and a client
+without the capability loses only that. The last three rows are the honest
+options if being *told* matters more than being able to ask.
 
 ## Gates: three decisions, one pending gate
 
@@ -334,10 +248,10 @@ Against the code as it stands, this is mostly deletion.
   on `since.errors[]`.
 - `src/mcp/envelope.rs` — flatten `Outcome` to the shape above; drop the
   `status`/`reason` matrix and `allowed_decisions`.
-- `src/mcp/bridge.rs` — `RunState { Idle, Running, Gated }`; the event fold moves
-  into a pump task over shared state plus a `Notify`; a tool call reads state and
-  optionally awaits a change with a deadline; `resolve` drops its `request_id`
-  parameter and maps three decisions.
+- `src/mcp/call.rs` (was `bridge.rs`) — `Run { Idle, Running, Gated }`; the event
+  fold moves into a pump task over shared state; every tool reads that state and
+  returns at once; `resolve` drops its `request_id` parameter and maps three
+  decisions.
 - `src/mcp/mod.rs` — `serve_stdio` shares its stdout behind a mutex (the pump
   writes through it too) and routes `skope-`-prefixed responses to the pending
   map instead of the dispatcher; spawn autonomy `L3` instead of `L2`.
@@ -351,40 +265,46 @@ Against the code as it stands, this is mostly deletion.
 The bridge's plumbing — reconnect, `Event::Lagged` replay, `prime()`, gate
 recovery, changeset folding — is unchanged; it moves into the pump as-is.
 
-Tests: extend `tests/mcp_bridge.rs` (new, per `design/28`) with one case per
-delivery path — a waiting call that returns on a state change; an
-`elicitation/create` written to stdout when a gate opens with no call in flight,
-answered on stdin, driving the matching `Op`; and the same gate with a client
-that declared no `elicitation` capability, asserting nothing is sent.
+Tests: `tests/mcp_bridge.rs` drives the real binary over real pipes — tool
+listing, an instant `skope_status`, every refusal, a gate rebuilt from the
+journal alone, and a bridge restart leaving the daemon untouched. Unit tests in
+`src/mcp/call.rs` assert every tool answers inside two seconds, which is what
+stops a wait from creeping back in.
 
 ## Worked trace
 
 ```
 skope_start("compare 3 classifiers on data/train.csv")
+  → {state:"running", note:"run starting"}      # returns at once
+skope_status()                                  # a moment later
   → {state:"gate", gate:{kind:"plan", plan_markdown:"# Plan…"},
      plan:{progress:"0 done · 4 planned"}}
 skope_resolve("approve")
+  → {state:"running", note:"approved"}
+skope_status()
   → {state:"gate", gate:{kind:"write", tool:"file_create",
                          scope:"experiments/01_baseline.py"}, note:"writing baseline"}
-skope_resolve("approve")                       # session-wide for this tool+scope
-  # past 2 min the host backgrounds this call and keeps working; the result
-  # arrives as a task notification when skope reaches a checkpoint
-  → {state:"idle", summary:"launched 3 fits as jobs",
-     jobs:[{id:"j-01JC…", script:"experiments/03_catboost.py",
-            state:"running", elapsed_s:12}]}
-# … 58 min later, session idle, nothing in flight …
-← elicitation/create "skope · titanic — job j-01JC… finished, exit 0 (58 min)"
-→ {ack:true}                                   # the human is now in the loop
+skope_resolve("approve")                        # session-wide for this tool+scope
+  → {state:"running", note:"approved"}
+# … the model gets on with something else; the run continues on the box …
 skope_status()
-  → {state:"idle", jobs:[{id:"j-01JC…", state:"done", exit:0, elapsed_s:3480}],
+  → {state:"idle", summary:"catboost won, valid AUC 0.871",
      plan:{progress:"4 done", steps:[…,
        {id:"03_catboost", status:"done",
         result:"valid ROC AUC 0.871, best of three", commit:"9f3a1c2"}]}}
 skope_start("write up the comparison in reports/")
 ```
 
-Two decisions, two waiting calls, one unprompted ask. No polling loop, no
-timeout chosen, no log read.
+With a client that declares `elicitation`, the two gates above also arrive as a
+dialog, so the decisions can be made without being asked for:
+
+```
+← elicitation/create "skope · titanic — approve plan.create?\n\n# Plan\n…"
+→ {action:"accept", content:{decision:"approve"}}   # skope sends the op itself
+```
+
+Every call answered at once. Two decisions, two status checks, one unprompted
+ask — no held calls, no timeouts chosen, no logs read.
 
 ## Deferred
 

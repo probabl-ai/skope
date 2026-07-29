@@ -267,9 +267,9 @@ async fn a_cancellation_notification_gets_no_reply_and_does_not_wedge_the_loop()
     };
     let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
 
-    // Cancelling a call that already finished is normal; notifications never
-    // get a reply, so the only proof it was handled is that the next request
-    // still answers.
+    // No call can be in flight long enough to cancel — every tool answers at
+    // once — so this is a no-op. Notifications never get a reply, so the only
+    // proof it was handled is that the next request still answers.
     bridge
         .notify(
             "notifications/cancelled",
@@ -292,8 +292,10 @@ async fn stop_is_safe_when_nothing_is_running() {
     let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
 
     let env = bridge.envelope("skope_stop", json!({})).await;
+    // Nothing was running, so the state is unchanged and the note reports what
+    // was asked for rather than guessing an outcome.
     assert_eq!(env["state"], "idle");
-    assert_eq!(env["note"], "cancelled");
+    assert_eq!(env["note"], "cancelling");
 
     bridge.close().await;
     daemon.shutdown().await;

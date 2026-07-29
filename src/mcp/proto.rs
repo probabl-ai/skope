@@ -27,12 +27,6 @@ impl Request {
     pub fn is_notification(&self) -> bool {
         self.id.is_none()
     }
-
-    /// The progress token this call asked us to report against, if any. Only
-    /// present when the host opted in, so progress stays best-effort.
-    pub fn progress_token(&self) -> Option<Value> {
-        self.params.get("_meta")?.get("progressToken").cloned()
-    }
 }
 
 /// JSON-RPC error codes we use.
@@ -212,21 +206,6 @@ mod tests {
             Inbound::Junk(_) => {}
             _ => panic!("expected junk"),
         }
-    }
-
-    #[test]
-    fn progress_token_is_read_from_meta() {
-        let req: Request = serde_json::from_value(json!({
-            "id": 1, "method": "tools/call",
-            "params": { "name": "skope_start", "_meta": { "progressToken": "abc" } }
-        }))
-        .expect("parse");
-        assert_eq!(req.progress_token(), Some(json!("abc")));
-
-        let plain: Request =
-            serde_json::from_value(json!({"id": 2, "method": "tools/call", "params": {}}))
-                .expect("parse");
-        assert!(plain.progress_token().is_none());
     }
 
     #[test]

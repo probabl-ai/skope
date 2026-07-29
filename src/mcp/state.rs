@@ -46,16 +46,9 @@ pub struct Shared {
     /// Set when a run ends; delivered once, in the next envelope.
     pub summary: Option<String>,
     /// A daemon refusal of an op we sent (`Event::Error` with an `op`).
-    /// Delivered once, as a tool error.
+    /// Nothing waits for it, so it is delivered once in the next envelope's
+    /// `since.errors[]` — a refusal is an outcome, not a protocol failure.
     pub op_error: Option<String>,
-    /// How many tool calls are currently waiting. The pump only raises an
-    /// elicitation when nobody is waiting — otherwise the waiting call
-    /// already delivers the gate and a dialog would double-ask.
-    pub waiters: usize,
-    /// Bumped on every plan the daemon broadcasts. `skope_resolve edit` waits
-    /// for this to move rather than comparing rendered text, which round-trips
-    /// through the markdown writer and need not come back byte-identical.
-    pub plan_updates: u64,
 }
 
 impl Shared {
@@ -74,6 +67,10 @@ impl Shared {
     /// Consumes the one-shot fields (`since`, `summary`) so each is delivered
     /// exactly once, which is what makes `since` a delta.
     fn envelope(&mut self, markdown: bool) -> Envelope {
+        // A refusal the pump picked up asynchronously rides out with the delta.
+        if let Some(err) = self.op_error.take() {
+            self.since.errors.push(ErrorInfo::message(err));
+        }
         Envelope {
             state: match self.run {
                 Run::Idle => State::Idle,
@@ -87,12 +84,6 @@ impl Shared {
             gate: self.gate.clone(),
             since: std::mem::take(&mut self.since),
         }
-    }
-
-    /// Record a fresh plan from the daemon.
-    pub fn set_plan(&mut self, plan: Plan) {
-        self.plan = Some(plan);
-        self.plan_updates += 1;
     }
 
     /// Reset everything the journal owns. Used on a session switch, where
