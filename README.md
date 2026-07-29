@@ -15,28 +15,24 @@ Landlock + seccomp confinement on Linux is the production target
 
 ## Requirements
 
-- Rust **stable** (pinned in `rust-toolchain.toml`)
-- A C compiler (`libgit2`/`zlib` are built from vendored sources)
-- Python on `PATH` at runtime (`python3`/`python` on Unix, `py`/`python` on Windows), or pass `--python`
-- [`just`](https://github.com/casey/just) for repo recipes
+- [`uv`](https://docs.astral.sh/uv/) for the default workspace environment,
+  or pixi for a pixi workspace
+- Rust stable, a C compiler, and `just` only when building from source
 
 ## Quickstart
 
 ```sh
-just build                              # cargo build
-just run -- version                     # run the CLI
-just run -- daemon --workspace . --debug
-# → open http://127.0.0.1:8765/  (override with --http 127.0.0.1:N)
-just run -- tui --workspace .           # terminal client; auto-spawns the
-                                        # daemon on an OS-picked port if none
-                                        # is running. Pass
-                                        # --python / --http / --model /
-                                        # --autonomy to forward to it.
-                                        # See design/24-tui.md.
-just check                              # fmt-check + clippy + tests
+skope login                             # connect a provider (optional)
+skope daemon                            # current directory is the workspace
+# Open the Web UI URL printed by the daemon.
 ```
 
-With `ANTHROPIC_API_KEY` set, the agent is enabled. The header has an L2/L3
+`skope login` supports Probabl, Anthropic, OpenAI Subscription, OpenAI, and
+one custom OpenAI- or Anthropic-compatible endpoint. In agent/CI shells, pass
+the provider explicitly and supply its key through stdin or an environment
+variable; the command returns JSON and never prompts.
+
+With a provider configured, the agent is enabled. The header has an L2/L3
 autonomy toggle: at L2 the agent runs cells and edits files automatically
 but always prompts on `file_delete`; at L3 everything inside the writable
 allow-list is auto-allowed.
@@ -45,7 +41,8 @@ Writable scope: by default the **whole workspace** is writable, except
 skope's own state and machine dirs (`.skope/`, `.git/`, `.venv/`,
 `target/`, `node_modules/`, `dist/`, `build/`). Paths outside the
 workspace are always refused. To clamp writes to specific subtrees, set
-`writable` in `~/.skope/config.json`:
+`writable` in `${XDG_CONFIG_HOME:-~/.config}/skope/config.json` on macOS/Linux
+or `%APPDATA%\skope\config.json` on Windows:
 
 ```json
 { "writable": ["src/", "notebooks/", "pyproject.toml"] }
@@ -78,3 +75,10 @@ Every write tool snapshots the prior state under
 - `design/` — short design docs (read these before changing behavior)
 - `AGENTS.md` — contribution rules (read first)
 - `justfile` — repo recipes
+
+## Development
+
+```sh
+just build
+just check
+```

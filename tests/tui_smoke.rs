@@ -113,10 +113,10 @@ async fn tui_spawn_daemon_starts_then_shuts_down() {
     use skope::fs::session::WorkspacePaths;
     use skope::tui::{spawn_daemon, SpawnOptions};
 
-    if skope::kernel::find_python().is_err() {
+    let Ok(python) = skope::kernel::find_python() else {
         eprintln!("skip: python interpreter not available");
         return;
-    }
+    };
 
     let exe = PathBuf::from(env!("CARGO_BIN_EXE_skope"));
     let short = &ulid::Ulid::new().to_string()[..8];
@@ -140,6 +140,8 @@ async fn tui_spawn_daemon_starts_then_shuts_down() {
 
     let opts = SpawnOptions {
         binary: Some(exe),
+        python: Some(python.as_path().to_path_buf()),
+        config_home: Some(workspace.join("user-config")),
         ..Default::default()
     };
     let (target, mut child) = spawn_daemon(&workspace, &opts).expect("spawn daemon");
@@ -178,9 +180,9 @@ fn tui_spawn_daemon_reports_occupied_explicit_address_promptly() {
     use skope::fs::session::WorkspacePaths;
     use skope::tui::{spawn_daemon, SpawnOptions};
 
-    if skope::kernel::find_python().is_err() {
+    let Ok(python) = skope::kernel::find_python() else {
         return;
-    }
+    };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let workspace = std::env::temp_dir().join(format!("skope-conflict-{}", ulid::Ulid::new()));
@@ -189,6 +191,8 @@ fn tui_spawn_daemon_reports_occupied_explicit_address_promptly() {
     let options = SpawnOptions {
         binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_skope"))),
         http: Some(addr),
+        python: Some(python.as_path().to_path_buf()),
+        config_home: Some(workspace.join("user-config")),
         ..Default::default()
     };
 
@@ -209,9 +213,9 @@ fn concurrent_auto_spawns_produce_one_daemon() {
 
     use skope::tui::{spawn_daemon, SpawnOptions};
 
-    if skope::kernel::find_python().is_err() {
+    let Ok(python) = skope::kernel::find_python() else {
         return;
-    }
+    };
     let short = &ulid::Ulid::new().to_string()[..8];
     #[cfg(target_os = "macos")]
     let workspace = PathBuf::from(format!("/tmp/skope-race-{short}"));
@@ -220,6 +224,8 @@ fn concurrent_auto_spawns_produce_one_daemon() {
     std::fs::create_dir_all(&workspace).unwrap();
     let options = SpawnOptions {
         binary: Some(PathBuf::from(env!("CARGO_BIN_EXE_skope"))),
+        python: Some(python.as_path().to_path_buf()),
+        config_home: Some(workspace.join("user-config")),
         ..Default::default()
     };
     let barrier = Arc::new(Barrier::new(2));

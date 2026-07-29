@@ -13,7 +13,7 @@
 //! - **Refresh** on demand via `grant_type=refresh_token`, triggered
 //!   when the access-token JWT `exp` is within five minutes.
 //!
-//! Tokens are persisted to `~/.skope/auth/chatgpt.json` (mode 0600). The
+//! Tokens are persisted to the platform auth directory (mode 0600 on Unix). The
 //! file is rewritten atomically (tempfile + rename) on every successful
 //! refresh.
 
@@ -101,18 +101,8 @@ impl ChatGptAuth {
             let _ = std::fs::set_permissions(&dir, perm);
         }
         let path = config::auth_file(ProviderKind::ChatGpt);
-        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_vec_pretty(self).context("serialize auth")?;
-        std::fs::write(&tmp, json).with_context(|| format!("write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            let mut perm = std::fs::metadata(&tmp)?.permissions();
-            perm.set_mode(0o600);
-            std::fs::set_permissions(&tmp, perm)?;
-        }
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-        Ok(())
+        config::write_atomic(&path, &json)
     }
 
     /// Refresh the access token if it expires within the refresh window.
@@ -218,7 +208,7 @@ struct TokenResponse {
 
 /// Run the interactive PKCE login flow end to end. Prints the authorize
 /// URL to stderr, opens the browser, waits for the callback, exchanges
-/// the code for tokens, writes `~/.skope/auth/chatgpt.json`.
+/// the code for tokens, writes `chatgpt.json` in the skope auth directory.
 pub async fn run_login_flow(auth_base_url: &str) -> Result<()> {
     let (listener, port) = bind_loopback().await?;
     let redirect_uri = format!("http://localhost:{port}/auth/callback");
@@ -432,8 +422,9 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/c", "start", "", url])
+        std::process::Command::new("rundll32")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(url)
             .status()?;
         return Ok(());
     }
