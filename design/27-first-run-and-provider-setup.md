@@ -55,8 +55,9 @@ OpenAI Subscription uses the existing browser PKCE flow and therefore reports
 | `custom` | Custom | OpenAI or Anthropic | protocol API key |
 
 Probabl is a named profile over the existing OpenAI implementation. Its
-default base URL is `https://inference.eks.probabl.dev/openai/v1`; it honors
-`PROBABL_API_KEY` and `PROBABL_BASE_URL`.
+default base URL is `https://inference.eks.probabl.dev/v1` and its default
+model is `openrouter/openai/gpt-5.6-luna`; it honors `PROBABL_API_KEY` and
+`PROBABL_BASE_URL`.
 
 Custom supports one profile in v0. It requires `protocol` (`openai` or
 `anthropic`), `base_url`, and `model`. Arbitrary headers and auth schemes are

@@ -27,13 +27,13 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-4-8";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-5.5";
 pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.5";
-pub const DEFAULT_PROBABL_MODEL: &str = DEFAULT_OPENAI_MODEL;
+pub const DEFAULT_PROBABL_MODEL: &str = "openrouter/openai/gpt-5.6-luna";
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_CHATGPT_AUTH_BASE_URL: &str = "https://auth.openai.com";
-pub const DEFAULT_PROBABL_BASE_URL: &str = "https://inference.eks.probabl.dev/openai/v1";
+pub const DEFAULT_PROBABL_BASE_URL: &str = "https://inference.eks.probabl.dev/v1";
 
 pub const DEFAULT_AUTONOMY: &str = "L2";
 pub const DEFAULT_GIT_INTEGRATION: bool = true;
