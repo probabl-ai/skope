@@ -234,6 +234,10 @@ pub struct ScriptRunResult {
 
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
+    /// Current context occupancy and rollover policy.
+    ContextStatus {
+        context: crate::agent::reducer::ContextStatus,
+    },
     CellStdout {
         cell_id: String,
         chunk: String,
@@ -369,6 +373,9 @@ struct Inner {
     /// is cheaper than dragging in `arc-swap` (which can't hold a
     /// `dyn Trait` directly anyway: `RefCnt` requires `Sized`).
     provider: std::sync::Mutex<Option<Arc<dyn Provider>>>,
+    /// Provider model retained for operational context status if validation
+    /// later disables the provider.
+    context_model: String,
     /// Latest `AgentProviderStatus` we've emitted. Cached because
     /// `tokio::sync::broadcast` does not replay history to subscribers
     /// that connect after the send — the WS driver reads this on every
@@ -385,6 +392,12 @@ struct Inner {
     current_script: Mutex<Option<crate::scripts::ScriptHandle>>,
     agent_in_flight: AtomicBool,
     agent_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    rollover_pending: AtomicBool,
+    handoff_in_progress: AtomicBool,
+    /// Serializes cell admission with handoff admission. A successful handoff
+    /// admission means no cell can acquire the execution slot afterward.
+    handoff_gate: std::sync::Mutex<()>,
+    latest_context_usage: AtomicU64,
     started_at: Instant,
     next_client_id: AtomicU64,
     gate: Gate,
@@ -418,6 +431,32 @@ impl SessionHandle {
     ) -> Result<Self> {
         let journal_path = workspace.journal_file(&session);
         let writer = JournalWriter::for_session(&workspace, &session)?;
+        let context_model = provider
+            .as_ref()
+            .map(|provider| provider.model().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        // A completed rollover is terminal for its predecessor. Older
+        // journals lack `estimated`, so retain compatibility while scanning.
+        let pending_usage = read_all(&journal_path).ok().and_then(|entries| {
+            let mut pending = None;
+            for entry in entries {
+                match entry.kind {
+                    EntryKind::RolloverPending {
+                        observed_tokens,
+                        effective_limit,
+                        estimated,
+                    } => {
+                        pending = Some((observed_tokens, effective_limit, estimated));
+                    }
+                    EntryKind::ContextReduced {
+                        mode: crate::fs::journal::ContextReductionMode::Rollover,
+                        ..
+                    } => pending = None,
+                    _ => {}
+                }
+            }
+            pending
+        });
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
@@ -443,11 +482,21 @@ impl SessionHandle {
                 live: live_tx,
                 kernel: std::sync::RwLock::new(kernel),
                 provider: std::sync::Mutex::new(provider),
+                context_model,
                 last_provider_status: std::sync::Mutex::new(None),
                 cell_in_flight: AtomicBool::new(false),
                 current_script: Mutex::new(None),
                 agent_in_flight: AtomicBool::new(false),
                 agent_cancel: Mutex::new(None),
+                rollover_pending: AtomicBool::new(pending_usage.is_some()),
+                handoff_in_progress: AtomicBool::new(false),
+                handoff_gate: std::sync::Mutex::new(()),
+                latest_context_usage: AtomicU64::new(pending_usage.map_or(
+                    0,
+                    |(observed, limit, estimated)| {
+                        ((estimated as u64) << 63) | ((observed as u64) << 32) | limit as u64
+                    },
+                )),
                 started_at: Instant::now(),
                 next_client_id: AtomicU64::new(0),
                 gate,
@@ -730,10 +779,83 @@ impl SessionHandle {
         *guard = None;
     }
 
+    /// Install a reserved cancellation token after a rollover promotion.
+    pub async fn adopt_agent(&self, cancel: Arc<tokio::sync::Notify>) {
+        let mut guard = self.inner.agent_cancel.lock().await;
+        self.inner.agent_in_flight.store(true, Ordering::SeqCst);
+        *guard = Some(cancel);
+    }
+
+    pub fn rollover_pending(&self) -> bool {
+        self.inner.rollover_pending.load(Ordering::SeqCst)
+    }
+
+    /// Whether a rollover has frozen this source session's mutation boundary.
+    pub fn handoff_in_progress(&self) -> bool {
+        self.inner.handoff_in_progress.load(Ordering::SeqCst)
+    }
+
+    /// Freeze mutations only when no cell owns the execution slot.
+    pub fn try_begin_handoff(&self) -> bool {
+        let _guard = self
+            .inner
+            .handoff_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.handoff_in_progress() || self.inner.cell_in_flight.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.inner.handoff_in_progress.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn end_handoff(&self) {
+        self.inner
+            .handoff_in_progress
+            .store(false, Ordering::SeqCst);
+    }
+
+    pub fn mark_rollover_pending(&self, usage: crate::agent::reducer::ContextUsage) {
+        self.inner.rollover_pending.store(true, Ordering::SeqCst);
+        self.record_context_usage(usage);
+    }
+
+    pub fn record_context_usage(&self, usage: crate::agent::reducer::ContextUsage) {
+        self.inner.latest_context_usage.store(
+            ((usage.estimated as u64) << 63)
+                | ((usage.observed_tokens as u64) << 32)
+                | usage.effective_limit as u64,
+            Ordering::SeqCst,
+        );
+        self.emit_live(LiveEvent::ContextStatus {
+            context: self.context_status(),
+        });
+    }
+
+    pub fn context_usage(&self) -> Option<crate::agent::reducer::ContextUsage> {
+        let raw = self.inner.latest_context_usage.load(Ordering::SeqCst);
+        (raw != 0).then_some(crate::agent::reducer::ContextUsage {
+            observed_tokens: ((raw & !(1 << 63)) >> 32) as u32,
+            effective_limit: raw as u32,
+            estimated: raw & (1 << 63) != 0,
+        })
+    }
+
+    /// Current context occupancy, based only on the latest normal request.
+    pub fn context_status(&self) -> crate::agent::reducer::ContextStatus {
+        crate::agent::reducer::ContextStatus::new(
+            &self.inner.context_model,
+            self.context_usage(),
+            self.rollover_pending(),
+        )
+    }
+
     /// Signal cancellation to the active agent run, if any.
     pub async fn cancel_agent(&self) {
         if let Some(n) = self.inner.agent_cancel.lock().await.as_ref() {
-            n.notify_waiters();
+            // `notify_one` retains a permit if promotion has not started the
+            // successor yet. `notify_waiters` loses that cancellation gap.
+            n.notify_one();
         }
     }
 
@@ -799,7 +921,15 @@ impl SessionHandle {
     /// Reserve the kernel for one cell. Returns `false` if another cell is
     /// already running.
     pub fn try_acquire_cell(&self) -> bool {
-        !self.inner.cell_in_flight.swap(true, Ordering::SeqCst)
+        let _guard = self
+            .inner
+            .handoff_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.handoff_in_progress() || self.inner.cell_in_flight.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        true
     }
 
     pub fn release_cell(&self) {
@@ -845,6 +975,25 @@ impl SessionHandle {
         // Best-effort: the channel may have no receivers, that's fine.
         let _ = self.inner.broadcast.send(entry.clone());
         Ok(entry)
+    }
+
+    /// Append only when the durable journal tail still matches `expected`.
+    /// Holding the writer lock across the check and append closes the gap for
+    /// dispatches that passed their pre-freeze check before handoff admission.
+    pub async fn append_if_tail(&self, expected: &str, kind: EntryKind) -> Result<Option<Entry>> {
+        let entry = Entry::new(kind)?;
+        let writer = self.inner.writer.lock().await;
+        let matches = read_all(&self.inner.journal_path)?
+            .last()
+            .map(|entry| entry.id.as_str())
+            == (!expected.is_empty()).then_some(expected);
+        if !matches {
+            return Ok(None);
+        }
+        writer.append(&entry)?;
+        drop(writer);
+        let _ = self.inner.broadcast.send(entry.clone());
+        Ok(Some(entry))
     }
 
     /// Read the journal from disk, surfacing any I/O/parse error.

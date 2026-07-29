@@ -85,6 +85,10 @@ override). The model can force a prompt at any level by setting
 Every write tool snapshots the prior state under
 `.skope/sessions/<session-id>/snapshots/<step_id>/` for future revert support.
 
+Long agent sessions roll over automatically between top-level tasks. Skope
+keeps the prior session journal and writes the validated handoff artifact under
+`.skope/sessions/<session-id>/handoffs/`.
+
 ## Layout
 
 - `src/` — Rust source (single crate at root for v0)

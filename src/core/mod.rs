@@ -257,9 +257,7 @@ where
         let _ = std::fs::remove_file(&sock);
     }
     drop(tcp_listener);
-    // Shut down the *current* kernel — the boot-time `kernel` may have been
-    // replaced by a reset or session switch during the daemon's lifetime.
-    if let Err(e) = daemon.current().kernel().shutdown().await {
+    if let Err(e) = daemon.shutdown().await {
         warn!(error = %e, "kernel shutdown failed");
     }
     Ok(())

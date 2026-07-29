@@ -34,6 +34,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [29](29-mcp-simple.md) | The simple MCP surface | Historical bridge surface; superseded by [31](31-mcp-daemon-endpoint.md) |
 | [30](30-mcp-schema.md) | MCP wire schema | Historical bridge schema; superseded by [31](31-mcp-daemon-endpoint.md) |
 | [31](31-mcp-daemon-endpoint.md) | MCP daemon endpoint | Stateless MCP HTTP hosted by `skope daemon`; supersedes the bridge docs |
+| [32](32-context-rollover.md) | Context rollover | Two-stage validated handoff at task boundaries; emergency compaction as a last resort |
 
 ## What we believe
 

@@ -109,6 +109,11 @@ impl WorkspacePaths {
         self.session_dir(id).join("plan.md")
     }
 
+    /// Immutable context-reduction artifacts for a session.
+    pub fn handoffs_dir(&self, id: &SessionId) -> PathBuf {
+        self.session_dir(id).join("handoffs")
+    }
+
     /// Workspace-scoped backlog file. Lives at the workspace root so it
     /// ships in git diffs alongside source. See `design/17-backlog.md`.
     pub fn backlog_file(&self) -> PathBuf {

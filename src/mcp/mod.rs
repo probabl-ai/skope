@@ -209,7 +209,9 @@ fn snapshot(state: &SessionHandle) -> Value {
     let (plan, _) = state.plan_store().current().unwrap_or_default();
     let mut value = json!({
         "state": if gate.is_some() { "gate" } else if running { "running" } else { "idle" },
+        "session": { "id": state.session_id().as_str() },
         "plan": plan_view(&plan),
+        "context": context_view(&state.context_status()),
     });
     if let Some(gate) = gate {
         value["gate"] = serde_json::to_value(gate).unwrap_or_default();
@@ -227,6 +229,10 @@ fn snapshot(state: &SessionHandle) -> Value {
         value["error"] = json!(error);
     }
     value
+}
+
+fn context_view(context: &crate::agent::reducer::ContextStatus) -> Value {
+    serde_json::to_value(context).unwrap_or_default()
 }
 
 fn latest_agent_text(entries: &[crate::fs::journal::Entry]) -> Option<String> {
@@ -396,5 +402,30 @@ fn valid_origin(headers: &[(String, String)]) -> bool {
         Some(origin) => ["http://localhost", "http://127.0.0.1", "http://[::1]"]
             .into_iter()
             .any(|allowed| origin == allowed || origin.starts_with(&format!("{allowed}:"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_snapshot_has_operational_fields() {
+        let context = crate::agent::reducer::ContextStatus::new(
+            "openrouter/openai/gpt-5.6",
+            Some(crate::agent::reducer::ContextUsage {
+                observed_tokens: 12_000,
+                effective_limit: 1_031_568,
+                estimated: false,
+            }),
+            true,
+        );
+        let value = context_view(&context);
+        assert_eq!(value["model"], "openrouter/openai/gpt-5.6");
+        assert_eq!(value["observed_tokens"], 12_000);
+        assert_eq!(value["effective_limit_tokens"], 1_031_568);
+        assert_eq!(value["rollover_pending"], true);
+        assert_eq!(value["rollover_threshold"], json!(1.0 / 3.0));
+        assert_eq!(value["compaction_threshold"], json!(3.0 / 7.0));
     }
 }

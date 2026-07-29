@@ -104,6 +104,9 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 // recipients clear local state and re-send hello + subscribe.
 {"event": "session_list",       "current": "2026-…", "sessions": [{"id": "…", "last_active": "…", "entries": 87, "title": "…"}]}
 {"event": "session_changed",    "session_id": "2026-…-calm-river"}
+// welcome and status include context; this live event updates it after each
+// normal provider request or rollover transition.
+{"event": "context_status", "context": {"model":"openrouter/openai/gpt-5.6", "observed_tokens":12000, "effective_limit_tokens":1031568, "usage_ratio":0.0116, "estimated":false, "rollover_pending":false, "rollover_threshold":0.333333, "compaction_threshold":0.428571}}
 ```
 
 That's the whole protocol. Everything that happens in the agent appears as a `journal_entry` event with the matching JSONL entry as payload.

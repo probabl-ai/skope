@@ -138,6 +138,8 @@ pub struct Snapshot {
     /// `agent_disabled` the agent is still configured — the user may
     /// switch model or wait for the reset. Cleared on the next prompt.
     pub agent_notice: Option<String>,
+    /// Latest prompt occupancy and rollover policy from the daemon.
+    pub context: crate::agent::reducer::ContextStatus,
 }
 
 /// In-memory state for the TUI.
@@ -324,6 +326,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             version,
             plan,
             backlog,
+            context,
             ..
         } => {
             // If we reconnected onto a *different* session than we were
@@ -338,6 +341,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.snapshot.version = version.clone();
             app.snapshot.plan = plan.clone();
             app.snapshot.backlog = backlog.clone();
+            app.snapshot.context = context.clone();
         }
         Event::Subscribed { .. } => {
             app.replaying = false;
@@ -352,6 +356,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             uptime_ms,
             clients,
             entries_in_session,
+            context,
             ..
         } => {
             let secs = uptime_ms / 1000;
@@ -365,6 +370,7 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.snapshot.footer_note = Some(format!(
                 "status: pid {pid} · up {uptime} · {clients} client(s) · {entries_in_session} entries"
             ));
+            app.snapshot.context = context.clone();
         }
         Event::Error { message, op } => {
             let label = match op {
@@ -392,6 +398,9 @@ pub fn apply_event(app: &mut App, event: &Event) -> bool {
             app.streaming_agent
                 .get_or_insert_with(String::new)
                 .push_str(delta);
+        }
+        Event::ContextStatus { context } => {
+            app.snapshot.context = context.clone();
         }
         Event::AgentProviderRequest { .. } | Event::AgentProviderResponse { .. } => {
             // Debug-only on web; ignored in v0 TUI.
@@ -668,6 +677,7 @@ mod tests {
                 plan_warnings: Vec::new(),
                 backlog: None,
                 backlog_warnings: Vec::new(),
+                context: crate::agent::reducer::ContextStatus::default(),
             },
         );
         assert_eq!(app.snapshot.session_id, "S");
@@ -1018,6 +1028,7 @@ mod tests {
                 uptime_ms: 125_000,
                 clients: 2,
                 entries_in_session: 17,
+                context: crate::agent::reducer::ContextStatus::default(),
             },
         );
         let note = app
@@ -1044,6 +1055,7 @@ mod tests {
                 plan_warnings: Vec::new(),
                 backlog: None,
                 backlog_warnings: Vec::new(),
+                context: crate::agent::reducer::ContextStatus::default(),
             },
         );
         // Some transcript accrues.
@@ -1065,6 +1077,7 @@ mod tests {
                 plan_warnings: Vec::new(),
                 backlog: None,
                 backlog_warnings: Vec::new(),
+                context: crate::agent::reducer::ContextStatus::default(),
             },
         );
         assert!(app.entries.is_empty(), "stale transcript must be cleared");

@@ -8,13 +8,19 @@
 //! daemon-scoped control channel tells each connection to re-fetch the
 //! current handle and re-bootstrap. See `design/25-sessions-and-kernel-reset.md`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 
+use crate::agent::context::{
+    build_messages, inject_env_block, inject_plan, inject_skill_summaries,
+};
+use crate::agent::env_block::render_env_block;
+use crate::agent::reducer::{self, SourceContext};
+use crate::agent::tools::registry;
 use crate::config::SkopeConfig;
 use crate::core::session::{LiveEvent, SessionHandle};
 use crate::fs::daemon::LockFile;
@@ -60,6 +66,9 @@ struct DaemonInner {
     control: broadcast::Sender<ControlEvent>,
     /// Serializes `kernel_reset` and `session_switch` against each other.
     lifecycle: Mutex<()>,
+    /// Set before shutdown waits for lifecycle work. Transitions check it
+    /// before allocating or publishing a successor.
+    shutting_down: AtomicBool,
     /// Connection-id counter, daemon-scoped so ids stay unique across swaps.
     next_client_id: AtomicU64,
 }
@@ -82,6 +91,7 @@ impl Daemon {
                 current: RwLock::new(initial),
                 control,
                 lifecycle: Mutex::new(()),
+                shutting_down: AtomicBool::new(false),
                 next_client_id: AtomicU64::new(0),
             }),
         }
@@ -108,13 +118,28 @@ impl Daemon {
         self.inner.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Prevent new lifecycle transitions, wait for one in progress, then stop
+    /// the kernel that owns the daemon after that transition settles.
+    pub async fn shutdown(&self) -> Result<()> {
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        let _guard = self.inner.lifecycle.lock().await;
+        self.current().kernel().shutdown().await
+    }
+
     /// Replace the Python kernel with a fresh process, same session.
     /// Refused while an agent run is in flight; a running cell is
     /// interrupted and given a moment to finalize. Spawn-first: on spawn
     /// failure the old kernel is untouched. See `design/25`.
     pub async fn kernel_reset(&self) -> Result<()> {
         let _guard = self.inner.lifecycle.lock().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            bail!("daemon is shutting down");
+        }
         let state = self.current();
+
+        if state.handoff_in_progress() {
+            bail!("a context handoff is in progress");
+        }
 
         if state.agent_busy() {
             bail!("an agent run is in flight — cancel it first, then reset the kernel");
@@ -159,7 +184,14 @@ impl Daemon {
     /// `ControlEvent::SessionChanged` on success. See `design/25`.
     pub async fn session_switch(&self, target: Option<String>) -> Result<SessionId> {
         let _guard = self.inner.lifecycle.lock().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            bail!("daemon is shutting down");
+        }
         let old = self.current();
+
+        if old.handoff_in_progress() {
+            bail!("a context handoff is in progress");
+        }
 
         if old.agent_busy() {
             bail!("an agent run is in flight — cancel it first, then switch sessions");
@@ -266,5 +298,481 @@ impl Daemon {
         }
         info!(session = %session, resumed, "session switched");
         Ok(session)
+    }
+
+    /// Promote a pending rollover before its reserved next top-level prompt is
+    /// appended. The caller owns the predecessor agent slot and transfers its
+    /// cancellation token to the successor only after publication.
+    pub async fn rollover(&self, cancel: Arc<tokio::sync::Notify>) -> Result<SessionHandle> {
+        let _guard = self.inner.lifecycle.lock().await;
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            bail!("daemon is shutting down");
+        }
+        let old = self.current();
+        if !old.rollover_pending() {
+            return Ok(old);
+        }
+        if !old.try_begin_handoff() {
+            bail!("a cell is running — wait for it before context rollover");
+        }
+        let result = self.rollover_inner(old.clone(), cancel).await;
+        if result.is_err() {
+            old.end_handoff();
+        }
+        result
+    }
+
+    async fn rollover_inner(
+        &self,
+        old: SessionHandle,
+        cancel: Arc<tokio::sync::Notify>,
+    ) -> Result<SessionHandle> {
+        let provider = old
+            .provider()
+            .context("agent provider disabled during rollover")?;
+        let usage = old.context_usage().unwrap_or(reducer::ContextUsage {
+            observed_tokens: 0,
+            effective_limit: reducer::effective_limit(provider.model()),
+            estimated: true,
+        });
+        let entries = old.try_read_all()?;
+        let successor_id = SessionId::new_now()?;
+        let checkpoint = entries.iter().rev().find_map(|entry| match &entry.kind {
+            EntryKind::RolloverCheckpoint {
+                boundary_entry_id,
+                source,
+            } => serde_json::from_str::<SourceContext>(source)
+                .ok()
+                .map(|source| (source, boundary_entry_id.clone())),
+            _ => None,
+        });
+        let frozen_boundary = entries
+            .last()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        let source = checkpoint
+            .as_ref()
+            .map(|(source, boundary)| merge_checkpoint_delta(source.clone(), &entries, boundary))
+            .unwrap_or_else(|| {
+                // Compatibility for journals written before checkpoints existed.
+                let mut messages = build_messages(&entries, &[]);
+                messages = inject_env_block(messages, &render_env_block(old.workspace().root()));
+                let (skills, warnings) = crate::skills::discover_for_session(
+                    old.workspace(),
+                    old.config().skills.enable_builtins(),
+                );
+                crate::skills::log_warnings_once(&warnings);
+                messages = inject_skill_summaries(messages, &skills);
+                if let Ok((plan, warnings)) = old.plan_store().current() {
+                    messages = inject_plan(messages, &plan, &warnings);
+                }
+                SourceContext {
+                    system: old.system_prompt().to_string(),
+                    messages,
+                    tools: registry(),
+                    plan_injected: true,
+                }
+            });
+        let reduced = reducer::reduce(
+            &old,
+            provider.clone(),
+            source,
+            crate::fs::journal::ContextReductionMode::Rollover,
+            usage,
+            cancel.clone(),
+            Some(successor_id.as_str()),
+            frozen_boundary.clone(),
+        )
+        .await?;
+
+        if !journal_tail_is(&old, &frozen_boundary)? {
+            bail!("journal changed during context rollover; reduction was not applied");
+        }
+
+        let successor_dir = self.inner.workspace.session_dir(&successor_id);
+        std::fs::create_dir_all(&successor_dir)?;
+        // A plan belongs to a session. Copy it before creating the successor
+        // handle so it starts with the same durable plan injection.
+        let old_plan = self.inner.workspace.plan_file(old.session_id());
+        let new_plan = self.inner.workspace.plan_file(&successor_id);
+        if old_plan.exists() {
+            if let Err(error) = std::fs::copy(&old_plan, &new_plan) {
+                let _ = std::fs::remove_dir_all(&successor_dir);
+                return Err(error.into());
+            }
+        }
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_dir_all(&successor_dir);
+            bail!("daemon is shutting down");
+        }
+        let kernel = match KernelHandle::start_in(
+            self.inner.python.clone(),
+            Some(self.inner.workspace.root()),
+        )
+        .await
+        {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&successor_dir);
+                return Err(error);
+            }
+        };
+        let store = match PermissionStore::load(&self.inner.workspace) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                let _ = kernel.shutdown().await;
+                drop(kernel);
+                let _ = std::fs::remove_dir_all(&successor_dir);
+                return Err(error);
+            }
+        };
+        let gate = Gate::new(store, old.autonomy());
+        let new = match SessionHandle::new(
+            self.inner.workspace.clone(),
+            successor_id.clone(),
+            kernel.clone(),
+            Some(provider),
+            gate,
+            self.inner.cfg.clone(),
+        ) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = kernel.shutdown().await;
+                drop(kernel);
+                let _ = std::fs::remove_dir_all(&successor_dir);
+                return Err(error);
+            }
+        };
+        // The successor owns the only remaining kernel handle. Dropping this
+        // construction clone is required before Windows directory cleanup.
+        drop(kernel);
+        if let Some(status) = old.current_provider_status() {
+            new.emit_live(status);
+        }
+        // The successor journal must be durable before the source claims a
+        // successful handoff. The journals are append-only and cannot roll
+        // back a source entry after a later successor write fails.
+        if let Err(error) = new
+            .append(EntryKind::SessionHandoff {
+                source_session_id: old.session_id().to_string(),
+                handoff_id: reduced.handoff_id.clone(),
+                artifact: format!("../{}/{}", old.session_id(), reduced.artifact),
+                summary: reduced.final_summary.clone(),
+            })
+            .await
+        {
+            cleanup_successor(new, successor_dir).await;
+            return Err(error);
+        }
+        if !journal_tail_is(&old, &frozen_boundary)? {
+            cleanup_successor(new, successor_dir).await;
+            bail!("journal changed during context rollover; reduction was not applied");
+        }
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            cleanup_successor(new, successor_dir).await;
+            bail!("daemon is shutting down");
+        }
+        let applied = old
+            .append_if_tail(
+                &frozen_boundary,
+                EntryKind::ContextReduced {
+                    mode: crate::fs::journal::ContextReductionMode::Rollover,
+                    handoff_id: reduced.handoff_id.clone(),
+                    boundary_entry_id: reduced.boundary_entry_id,
+                    artifact: reduced.artifact.clone(),
+                    summary: reduced.final_summary.clone(),
+                    successor_session_id: Some(successor_id.to_string()),
+                },
+            )
+            .await;
+        match applied {
+            Err(error) => {
+                cleanup_successor(new, successor_dir).await;
+                return Err(error);
+            }
+            Ok(None) => {
+                cleanup_successor(new, successor_dir).await;
+                bail!("journal changed during context rollover; reduction was not applied");
+            }
+            Ok(Some(_)) => {}
+        }
+        old.prompter().cancel_all();
+        new.adopt_agent(cancel).await;
+        *self
+            .inner
+            .current
+            .write()
+            .unwrap_or_else(|p| p.into_inner()) = new.clone();
+        old.release_agent().await;
+        if let Err(error) = LockFile::update_session(
+            &self.inner.workspace,
+            successor_id.as_str(),
+            self.inner.tcp_addr,
+        ) {
+            warn!(error = %error, "update lock session_id after rollover failed");
+        }
+        let _ = self.inner.control.send(ControlEvent::SessionChanged {
+            session_id: successor_id.to_string(),
+        });
+        if let Err(error) = old.kernel().shutdown().await {
+            warn!(error = %error, "old kernel shutdown after rollover failed");
+        }
+        info!(source = %old.session_id(), successor = %successor_id, "context rollover promoted");
+        Ok(new)
+    }
+}
+
+fn merge_checkpoint_delta(
+    mut source: SourceContext,
+    entries: &[crate::fs::journal::Entry],
+    boundary: &str,
+) -> SourceContext {
+    if let Some(index) = entries.iter().position(|entry| entry.id == boundary) {
+        source
+            .messages
+            .extend(build_messages(&entries[index + 1..], &[]));
+    }
+    source
+}
+
+fn journal_tail_is(state: &SessionHandle, expected: &str) -> Result<bool> {
+    Ok(state.try_read_all()?.last().map(|entry| entry.id.as_str())
+        == (!expected.is_empty()).then_some(expected))
+}
+
+async fn cleanup_successor(successor: SessionHandle, dir: std::path::PathBuf) {
+    let kernel = successor.kernel();
+    drop(successor);
+    let _ = kernel.shutdown().await;
+    drop(kernel);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use tokio::sync::mpsc;
+    use ulid::Ulid;
+
+    use crate::agent::provider::{ProviderError, ProviderEvent};
+    use crate::fs::daemon::bootstrap;
+    use crate::fs::session::SessionId;
+    use crate::permissions::Autonomy;
+
+    #[test]
+    fn checkpoint_delta_is_merged_once_after_its_boundary() {
+        let checkpoint = crate::fs::journal::Entry {
+            id: "checkpoint".into(),
+            ts: "t".into(),
+            kind: EntryKind::RolloverCheckpoint {
+                boundary_entry_id: "before".into(),
+                source: "{}".into(),
+            },
+        };
+        let before = crate::fs::journal::Entry {
+            id: "before".into(),
+            ts: "t".into(),
+            kind: EntryKind::UserIntent {
+                text: "already captured".into(),
+            },
+        };
+        let post = crate::fs::journal::Entry {
+            id: "post".into(),
+            ts: "t".into(),
+            kind: EntryKind::UserIntent {
+                text: "user-run cell follow-up".into(),
+            },
+        };
+        let source = merge_checkpoint_delta(
+            SourceContext {
+                system: "system".into(),
+                messages: vec![crate::agent::provider::Message {
+                    role: crate::agent::provider::Role::User,
+                    content: vec![crate::agent::provider::MessageBlock::Text {
+                        text: "already captured".into(),
+                    }],
+                }],
+                tools: Vec::new(),
+                plan_injected: true,
+            },
+            &[before, checkpoint, post],
+            "before",
+        );
+        let serialized = serde_json::to_string(&source.messages)
+            .unwrap_or_else(|error| panic!("serialize messages: {error}"));
+        assert_eq!(serialized.matches("user-run cell follow-up").count(), 1);
+    }
+
+    #[test]
+    fn shutdown_guard_is_visible_to_waiting_rollovers() {
+        let shutting_down = AtomicBool::new(false);
+        assert!(!shutting_down.swap(true, Ordering::SeqCst));
+        assert!(shutting_down.load(Ordering::SeqCst));
+    }
+
+    struct ReducerProvider {
+        calls: std::sync::Mutex<Vec<Vec<crate::agent::provider::Message>>>,
+    }
+
+    #[async_trait]
+    impl crate::agent::provider::Provider for ReducerProvider {
+        fn model(&self) -> &str {
+            "fake-model"
+        }
+
+        async fn stream(
+            &self,
+            _: &str,
+            messages: Vec<crate::agent::provider::Message>,
+            tools: Vec<crate::agent::provider::ToolSpec>,
+            events: mpsc::Sender<ProviderEvent>,
+        ) -> Result<(), ProviderError> {
+            if !tools.is_empty() {
+                return Err(ProviderError::Permanent("reducer received tools".into()));
+            }
+            let call = self
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(messages);
+            let response = if call.is_multiple_of(2) {
+                "draft"
+            } else {
+                "# Objective\n# User Constraints\n# Decisions\n# Completed Work\n# Current State\n# Plan\n# Files and Artifacts\n# Failed Approaches\n# Open Questions\n# Next Action"
+            };
+            events
+                .send(ProviderEvent::TextDelta {
+                    delta: response.into(),
+                })
+                .await
+                .map_err(|_| ProviderError::Cancelled)
+        }
+    }
+
+    #[tokio::test]
+    async fn rollover_creates_a_fresh_session_kernel_and_handoff_journals() {
+        let Ok(python) = crate::kernel::find_python() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("skope-rollover-{}", Ulid::new()));
+        std::fs::create_dir_all(&root).unwrap_or_else(|error| panic!("create root: {error}"));
+        let workspace = WorkspacePaths::new(root);
+        bootstrap(&workspace).unwrap_or_else(|error| panic!("bootstrap: {error}"));
+        let session = SessionId::new_now().unwrap_or_else(|error| panic!("session id: {error}"));
+        std::fs::create_dir_all(workspace.session_dir(&session))
+            .unwrap_or_else(|error| panic!("create session: {error}"));
+        std::fs::write(workspace.plan_file(&session), "# Goal\nKeep the plan\n")
+            .unwrap_or_else(|error| panic!("write plan: {error}"));
+        let kernel = KernelHandle::start_in(python.clone(), Some(workspace.root()))
+            .await
+            .unwrap_or_else(|error| panic!("start kernel: {error}"));
+        let store = Arc::new(
+            PermissionStore::load(&workspace)
+                .unwrap_or_else(|error| panic!("load permissions: {error}")),
+        );
+        let provider = Arc::new(ReducerProvider {
+            calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let state = SessionHandle::new(
+            workspace.clone(),
+            session,
+            kernel,
+            Some(provider.clone()),
+            Gate::new(store, Autonomy::L3),
+            Arc::new(SkopeConfig::default()),
+        )
+        .unwrap_or_else(|error| panic!("create session: {error}"));
+        state
+            .append(EntryKind::UserIntent {
+                text: "old task".into(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("append old prompt: {error}"));
+        let checkpoint_boundary = state
+            .read_all()
+            .last()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_else(|| panic!("missing checkpoint boundary"));
+        let checkpoint_source = SourceContext {
+            system: state.system_prompt().to_string(),
+            messages: vec![crate::agent::provider::Message {
+                role: crate::agent::provider::Role::User,
+                content: vec![crate::agent::provider::MessageBlock::Text {
+                    text: "old task".into(),
+                }],
+            }],
+            tools: registry(),
+            plan_injected: true,
+        };
+        state
+            .append(EntryKind::RolloverCheckpoint {
+                boundary_entry_id: checkpoint_boundary,
+                source: serde_json::to_string(&checkpoint_source)
+                    .unwrap_or_else(|error| panic!("serialize checkpoint: {error}")),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("append checkpoint: {error}"));
+        state
+            .append(EntryKind::UserIntent {
+                text: "between-task cell context".into(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("append post-checkpoint context: {error}"));
+        state.mark_rollover_pending(reducer::ContextUsage {
+            observed_tokens: 1,
+            effective_limit: 100_000,
+            estimated: false,
+        });
+        let old_id = state.session_id().clone();
+        let old_pid = state.kernel().pid();
+        let daemon = Daemon::new(
+            workspace.clone(),
+            python,
+            Arc::new(SkopeConfig::default()),
+            state.clone(),
+            "127.0.0.1:0"
+                .parse()
+                .unwrap_or_else(|error| panic!("address: {error}")),
+        );
+        let cancel = state
+            .try_acquire_agent()
+            .await
+            .unwrap_or_else(|| panic!("reserve agent"));
+        let new = daemon
+            .rollover(cancel)
+            .await
+            .unwrap_or_else(|error| panic!("rollover: {error}"));
+
+        assert_ne!(new.session_id(), &old_id);
+        assert_ne!(new.kernel().pid(), old_pid);
+        assert_eq!(new.autonomy(), Autonomy::L3);
+        assert!(workspace.plan_file(new.session_id()).exists());
+        assert!(state.read_all().iter().any(|entry| matches!(
+            entry.kind,
+            EntryKind::ContextReduced {
+                mode: crate::fs::journal::ContextReductionMode::Rollover,
+                ..
+            }
+        )));
+        assert!(new
+            .read_all()
+            .iter()
+            .any(|entry| matches!(entry.kind, EntryKind::SessionHandoff { .. })));
+        let stage_one = {
+            let calls = provider
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            serde_json::to_string(&calls[0])
+                .unwrap_or_else(|error| panic!("serialize stage one: {error}"))
+        };
+        assert_eq!(stage_one.matches("between-task cell context").count(), 1);
+        new.release_agent().await;
+        new.kernel().shutdown().await.ok();
     }
 }

@@ -59,9 +59,16 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                 plan_warnings,
                 backlog,
                 backlog_warnings,
+                context: state.context_status(),
             }])
         }
         Op::Subscribe { from } => subscribe(state, from),
+        Op::Append { entry: _ } if state.handoff_in_progress() => {
+            OpOutcome::Send(vec![Event::Error {
+                message: "a context handoff is in progress".into(),
+                op: Some("append".into()),
+            }])
+        }
         Op::Append { entry } => match state.append(*entry).await {
             Ok(entry) => {
                 debug!(
@@ -86,12 +93,19 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             uptime_ms: state.uptime().as_millis() as u64,
             clients: state.client_count(),
             entries_in_session: state.read_all().len(),
+            context: state.context_status(),
         }]),
         Op::CellRun {
             cell_id,
             language,
             code,
         } => {
+            if state.handoff_in_progress() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a context handoff is in progress".into(),
+                    op: Some("cell_run".into()),
+                }]);
+            }
             // The user explicitly typed and ran this cell, so we treat it
             // as inherently approved by their click. We still respect the
             // cell-in-flight flag for serialization with agent cells.
@@ -132,7 +146,7 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             OpOutcome::Send(Vec::new())
         }
         Op::AgentRun { prompt } => {
-            let Some(provider) = state.provider() else {
+            let Some(_provider) = state.provider() else {
                 return OpOutcome::Send(vec![Event::Error {
                     message: format!("agent disabled — {}", crate::core::AGENT_DISABLED_HINT),
                     op: Some("agent_run".into()),
@@ -145,13 +159,39 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                 }]);
             };
             let s = state.clone();
-            let cfg = crate::agent::AgentConfig::from_skope(provider, state.config());
+            let daemon = daemon.clone();
             tokio::spawn(async move {
-                if let Err(e) = crate::agent::run_agent(s.clone(), cfg, prompt, cancel).await {
+                let target = if s.rollover_pending() {
+                    match daemon.rollover(cancel.clone()).await {
+                        Ok(target) => target,
+                        Err(e) => {
+                            error!(error = %e, "context rollover failed");
+                            if let Err(append_err) = s
+                                .append(crate::fs::journal::EntryKind::Error {
+                                    message: format!("context rollover failed: {e}"),
+                                    source: Some("agent".into()),
+                                })
+                                .await
+                            {
+                                error!(error = %append_err, "failed to journal rollover failure");
+                            }
+                            s.release_agent().await;
+                            return;
+                        }
+                    }
+                } else {
+                    s.clone()
+                };
+                let Some(provider) = target.provider() else {
+                    target.release_agent().await;
+                    return;
+                };
+                let cfg = crate::agent::AgentConfig::from_skope(provider, target.config());
+                if let Err(e) = crate::agent::run_agent(target.clone(), cfg, prompt, cancel).await {
                     error!(error = %e, "agent run failed");
                     // Best-effort: without a journal entry the run dies
                     // invisibly and clients show "agent: running" forever.
-                    if let Err(append_err) = s
+                    if let Err(append_err) = target
                         .append(crate::fs::journal::EntryKind::Error {
                             message: format!("agent run failed: {e}"),
                             source: Some("agent".into()),
@@ -161,7 +201,7 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                         error!(error = %append_err, "failed to journal agent run failure");
                     }
                 }
-                s.release_agent().await;
+                target.release_agent().await;
             });
             OpOutcome::Send(Vec::new())
         }
@@ -174,6 +214,12 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             request_id,
             decision,
         } => {
+            if state.handoff_in_progress() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a context handoff is in progress".into(),
+                    op: Some("approve_permission".into()),
+                }]);
+            }
             debug!(request_id = %request_id, ?decision, "approve_permission");
             let decision = match decision {
                 PermissionDecisionKind::AllowOnce => Decision::AllowOnce,
@@ -191,6 +237,12 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             OpOutcome::Send(Vec::new())
         }
         Op::ApprovePlan { request_id, action } => {
+            if state.handoff_in_progress() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a context handoff is in progress".into(),
+                    op: Some("approve_plan".into()),
+                }]);
+            }
             debug!(request_id = %request_id, ?action, "approve_plan");
             let decision = match action {
                 PlanApprovalAction::Approve => Decision::AllowOnce,
@@ -209,6 +261,12 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             request_id,
             content,
         } => {
+            if state.handoff_in_progress() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a context handoff is in progress".into(),
+                    op: Some("edit_plan".into()),
+                }]);
+            }
             debug!(request_id = %request_id, "edit_plan");
             // Non-terminal: rewrite plan.md + re-broadcast, approval stays
             // pending. Does not resolve the prompter.
@@ -222,6 +280,12 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             OpOutcome::Send(Vec::new())
         }
         Op::SetAutonomy { level } => {
+            if state.handoff_in_progress() {
+                return OpOutcome::Send(vec![Event::Error {
+                    message: "a context handoff is in progress".into(),
+                    op: Some("set_autonomy".into()),
+                }]);
+            }
             let parsed = match Autonomy::parse(&level) {
                 Some(l) => l,
                 None => {
@@ -423,6 +487,46 @@ mod tests {
         }
         assert_eq!(d.current().read_all().len(), 1);
         d.current().kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_rejects_mutations_but_status_remains_available() {
+        let Some(d) = tmp_daemon().await else {
+            return;
+        };
+        assert!(d.current().try_begin_handoff());
+        let append = dispatch(
+            &d,
+            Op::Append {
+                entry: Box::new(EntryKind::UserIntent {
+                    text: "race".into(),
+                }),
+            },
+        )
+        .await;
+        assert!(
+            matches!(append, OpOutcome::Send(events) if matches!(events.as_slice(), [Event::Error { op: Some(op), .. }] if op == "append"))
+        );
+        assert!(
+            matches!(dispatch(&d, Op::Status).await, OpOutcome::Send(events) if matches!(events.as_slice(), [Event::Status { .. }]))
+        );
+        d.current().end_handoff();
+        d.current().kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_admission_rejects_an_occupied_cell_and_blocks_new_cells() {
+        let Some(d) = tmp_daemon().await else {
+            return;
+        };
+        let state = d.current();
+        assert!(state.try_acquire_cell());
+        assert!(!state.try_begin_handoff());
+        state.release_cell();
+        assert!(state.try_begin_handoff());
+        assert!(!state.try_acquire_cell());
+        state.end_handoff();
+        state.kernel().shutdown().await.ok();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

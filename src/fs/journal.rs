@@ -82,6 +82,10 @@ impl EntryKind {
             EntryKind::TurnBudgetExhausted { .. } => "turn_budget_exhausted",
             EntryKind::BacklogRead { .. } => "backlog_read",
             EntryKind::KernelRestarted { .. } => "kernel_restarted",
+            EntryKind::ContextReduced { .. } => "context_reduced",
+            EntryKind::SessionHandoff { .. } => "session_handoff",
+            EntryKind::RolloverPending { .. } => "rollover_pending",
+            EntryKind::RolloverCheckpoint { .. } => "rollover_checkpoint",
         }
     }
 }
@@ -463,6 +467,46 @@ pub enum EntryKind {
         old_pid: Option<u32>,
         new_pid: u32,
     },
+    /// A validated context reduction. The journal remains append-only; the
+    /// artifact retains the exact source context and both model outputs.
+    ContextReduced {
+        mode: ContextReductionMode,
+        handoff_id: String,
+        boundary_entry_id: String,
+        artifact: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        successor_session_id: Option<String>,
+    },
+    /// Seed entry for a session created by a validated rollover.
+    SessionHandoff {
+        source_session_id: String,
+        handoff_id: String,
+        artifact: String,
+        summary: String,
+    },
+    /// Durable sticky marker set after a normal prompt crosses the rollover
+    /// threshold. It is intentionally not provider-visible context.
+    RolloverPending {
+        observed_tokens: u32,
+        effective_limit: u32,
+        #[serde(default)]
+        estimated: bool,
+    },
+    /// Exact provider-neutral context retained while a rollover is pending.
+    /// Newer checkpoints supersede older ones; the journal remains append-only.
+    RolloverCheckpoint {
+        boundary_entry_id: String,
+        source: String,
+    },
+}
+
+/// Context reduction mode recorded in journal entries and artifacts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextReductionMode {
+    Rollover,
+    EmergencyCompaction,
 }
 
 /// Wire form of the user's decision on a permission prompt. Mirrors

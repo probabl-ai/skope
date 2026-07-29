@@ -138,6 +138,7 @@ impl Event {
     pub fn name(&self) -> &'static str {
         match self {
             Event::Welcome { .. } => "welcome",
+            Event::ContextStatus { .. } => "context_status",
             Event::JournalEntry { .. } => "journal_entry",
             Event::Subscribed { .. } => "subscribed",
             Event::Pong => "pong",
@@ -185,6 +186,9 @@ pub enum Event {
         backlog: Option<crate::backlog::Backlog>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backlog_warnings: Vec<crate::backlog::BacklogWarning>,
+        /// Latest prompt occupancy and context rollover policy.
+        #[serde(default)]
+        context: crate::agent::reducer::ContextStatus,
     },
     JournalEntry {
         entry: Box<Entry>,
@@ -201,6 +205,12 @@ pub enum Event {
         uptime_ms: u64,
         clients: usize,
         entries_in_session: usize,
+        #[serde(default)]
+        context: crate::agent::reducer::ContextStatus,
+    },
+    /// Latest prompt occupancy and context rollover policy.
+    ContextStatus {
+        context: crate::agent::reducer::ContextStatus,
     },
     Error {
         message: String,
@@ -382,6 +392,7 @@ impl From<crate::core::session::LiveEvent> for Event {
     fn from(ev: crate::core::session::LiveEvent) -> Self {
         use crate::core::session::LiveEvent as L;
         match ev {
+            L::ContextStatus { context } => Event::ContextStatus { context },
             L::CellStdout { cell_id, chunk } => Event::CellStdout { cell_id, chunk },
             L::CellStderr { cell_id, chunk } => Event::CellStderr { cell_id, chunk },
             L::ScriptStdout { script_id, chunk } => Event::ScriptStdout { script_id, chunk },
@@ -661,6 +672,7 @@ mod tests {
                 plan_warnings: Vec::new(),
                 backlog: None,
                 backlog_warnings: Vec::new(),
+                context: crate::agent::reducer::ContextStatus::default(),
             },
             Event::Subscribed {
                 from: None,
@@ -673,6 +685,7 @@ mod tests {
                 uptime_ms: 1234,
                 clients: 1,
                 entries_in_session: 0,
+                context: crate::agent::reducer::ContextStatus::default(),
             },
             Event::Error {
                 message: "x".into(),
@@ -696,6 +709,30 @@ mod tests {
     fn event_uses_event_discriminator() {
         let s = serde_json::to_string(&Event::Pong).unwrap();
         assert!(s.contains("\"event\":\"pong\""), "got {s}");
+    }
+
+    #[test]
+    fn context_status_roundtrips_and_old_welcome_defaults_it() {
+        let context = crate::agent::reducer::ContextStatus::new(
+            "openrouter/openai/gpt-5.6",
+            Some(crate::agent::reducer::ContextUsage {
+                observed_tokens: 12_000,
+                effective_limit: 1_031_568,
+                estimated: true,
+            }),
+            true,
+        );
+        let event = Event::ContextStatus {
+            context: context.clone(),
+        };
+        let wire = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), event);
+
+        let old = r#"{"event":"welcome","session_id":"s","pid":1,"version":"0.0.1"}"#;
+        let parsed: Event = serde_json::from_str(old).unwrap();
+        assert!(
+            matches!(parsed, Event::Welcome { context: parsed_context, .. } if parsed_context == crate::agent::reducer::ContextStatus::default())
+        );
     }
 
     #[test]

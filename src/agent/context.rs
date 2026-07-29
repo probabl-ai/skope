@@ -308,14 +308,63 @@ fn render_unchanged_stub(tool_name: &str, key: &str, survivor_id: &str) -> Strin
 
 /// Translate a sequence of journal entries into provider messages.
 pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Message> {
+    let out: Vec<Message> = Vec::new();
+    let mut pending_user: Vec<MessageBlock> = Vec::new();
+
+    // An emergency reduction replaces only the provider-facing prefix. The
+    // source journal is never shortened; entries after the recorded boundary
+    // remain visible after the validated summary.
+    let reduction = entries
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, entry)| match &entry.kind {
+            EntryKind::ContextReduced {
+                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                summary,
+                boundary_entry_id,
+                ..
+            } => Some((i, summary.clone(), boundary_entry_id.clone())),
+            _ => None,
+        });
+    if let Some((_, summary, boundary)) = reduction {
+        if let Some(start) = entries
+            .iter()
+            .position(|entry| entry.id == boundary)
+            .map(|i| i + 1)
+        {
+            pending_user.push(MessageBlock::Text { text: summary });
+            // The marker itself is an audit record, not provider context: F
+            // already replaces it. Every entry after the boundary is retained once.
+            let post = entries[start..]
+                .iter()
+                .filter(|entry| {
+                    !matches!(
+                        entry.kind,
+                        EntryKind::ContextReduced {
+                            mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            return build_messages_from(&post, traces, out, pending_user);
+        }
+    }
+    build_messages_from(entries, traces, out, pending_user)
+}
+
+fn build_messages_from(
+    entries: &[Entry],
+    traces: &[ToolCallTrace],
+    mut out: Vec<Message>,
+    mut pending_user: Vec<MessageBlock>,
+) -> Vec<Message> {
     let mut trace_by_id: HashMap<&str, &ToolCallTrace> = HashMap::new();
     for t in traces {
         trace_by_id.insert(t.entry_id.as_str(), t);
     }
-
-    let mut out: Vec<Message> = Vec::new();
-    let mut pending_user: Vec<MessageBlock> = Vec::new();
-
     let flush_user = |out: &mut Vec<Message>, pending: &mut Vec<MessageBlock>| {
         if !pending.is_empty() {
             out.push(Message {
@@ -324,7 +373,6 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
             });
         }
     };
-
     let mut i = 0;
     while i < entries.len() {
         let e = &entries[i];
@@ -456,6 +504,75 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].role, Role::User);
         assert!(matches!(msgs[0].content[0], MessageBlock::Text { .. }));
+    }
+
+    #[test]
+    fn emergency_reduction_uses_summary_and_post_boundary_entries() {
+        let old = Entry {
+            id: "old".into(),
+            ts: "t".into(),
+            kind: EntryKind::UserIntent {
+                text: "old context".into(),
+            },
+        };
+        let boundary = Entry {
+            id: "boundary".into(),
+            ts: "t".into(),
+            kind: EntryKind::AgentText {
+                text: "old answer".into(),
+            },
+        };
+        let reduced = Entry {
+            id: "reduced".into(),
+            ts: "t".into(),
+            kind: EntryKind::ContextReduced {
+                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                handoff_id: "h".into(),
+                boundary_entry_id: "boundary".into(),
+                artifact: "handoffs/h.json".into(),
+                summary: "# Objective\nvalidated".into(),
+                successor_session_id: None,
+            },
+        };
+        let after = Entry {
+            id: "after".into(),
+            ts: "t".into(),
+            kind: EntryKind::UserIntent {
+                text: "new context".into(),
+            },
+        };
+        let rendered =
+            serde_json::to_string(&build_messages(&[old, boundary, reduced, after], &[])).unwrap();
+        assert!(rendered.contains("validated") && rendered.contains("new context"));
+        assert!(!rendered.contains("old context") && !rendered.contains("old answer"));
+        assert_eq!(rendered.matches("validated").count(), 1);
+    }
+
+    #[test]
+    fn malformed_emergency_boundary_keeps_the_full_journal_visible() {
+        let original = Entry {
+            id: "original".into(),
+            ts: "t".into(),
+            kind: EntryKind::UserIntent {
+                text: "do not hide this".into(),
+            },
+        };
+        let malformed = Entry {
+            id: "reduced".into(),
+            ts: "t".into(),
+            kind: EntryKind::ContextReduced {
+                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                handoff_id: "h".into(),
+                boundary_entry_id: "missing".into(),
+                artifact: "handoffs/h.json".into(),
+                summary: "untrusted summary".into(),
+                successor_session_id: None,
+            },
+        };
+        let rendered = serde_json::to_string(&build_messages(&[original, malformed], &[]))
+            .unwrap_or_else(|error| panic!("serialize messages: {error}"));
+        assert!(rendered.contains("do not hide this"));
+        assert!(rendered.contains("untrusted summary"));
     }
 
     #[test]
