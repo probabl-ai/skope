@@ -85,7 +85,7 @@ async fn handle_request(daemon: &Daemon, request: &Request) -> Option<Value> {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
                 "serverInfo": { "name": "skope", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": "skope is a persistent Python data-science agent hosted by this daemon. Use skope_start for work, skope_status to read the complete current state, skope_resolve for the pending approval, and skope_stop to cancel a run. The daemon owns the Python kernel and the journal."
+                "instructions": "skope is a persistent Python data-science agent hosted by this daemon. Use task_start for work, task_status to read the complete current state, task_resolve for the pending approval, and task_stop to cancel a run. The daemon owns the Python kernel and the journal."
             }),
         )),
         "notifications/initialized" | "notifications/cancelled" => Some(Value::Null),
@@ -124,21 +124,21 @@ async fn tool_call(daemon: &Daemon, request: &Request) -> Value {
 async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Value> {
     let state = daemon.current();
     match name {
-        "skope_start" => {
+        "task_start" => {
             let prompt = string_arg(args, "prompt")?;
             if prompt.trim().is_empty() {
                 bail!("prompt is empty");
             }
             if pending_gate(&state).is_some() || state.agent_busy() {
-                bail!("busy: call skope_status or skope_stop");
+                bail!("busy: call task_status or task_stop");
             }
             if state.provider().is_none() {
                 bail!("the agent provider is disabled; configure credentials first");
             }
             dispatch_checked(daemon, Op::AgentRun { prompt }).await?;
         }
-        "skope_status" => {}
-        "skope_resolve" => {
+        "task_status" => {}
+        "task_resolve" => {
             let gate = pending_gate(&state).context("no gate pending")?;
             let decision = string_arg(args, "decision")?;
             match decision.as_str() {
@@ -182,7 +182,7 @@ async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Valu
                 _ => bail!("decision must be approve, deny, or edit"),
             }
         }
-        "skope_stop" => {
+        "task_stop" => {
             dispatch_checked(daemon, Op::AgentCancel).await?;
         }
         _ => bail!("unknown tool `{name}`"),
@@ -335,10 +335,10 @@ impl Gate {
 
 fn tool_definitions() -> Value {
     json!([
-        { "name": "skope_start", "description": "Start one task. Returns the complete current daemon state.", "inputSchema": { "type": "object", "required": ["prompt"], "additionalProperties": false, "properties": { "prompt": { "type": "string" } } } },
-        { "name": "skope_status", "description": "Read the complete current daemon state. Never blocks.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
-        { "name": "skope_resolve", "description": "Resolve the pending plan or write gate. Approve, deny, or edit a plan.", "inputSchema": { "type": "object", "required": ["decision"], "additionalProperties": false, "properties": { "decision": { "type": "string", "enum": ["approve", "deny", "edit"] }, "plan": { "type": "string" } } } },
-        { "name": "skope_stop", "description": "Cancel the current agent run.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } }
+        { "name": "task_start", "description": "Start one task. Returns the complete current daemon state.", "inputSchema": { "type": "object", "required": ["prompt"], "additionalProperties": false, "properties": { "prompt": { "type": "string" } } } },
+        { "name": "task_status", "description": "Read the complete current daemon state. Never blocks.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
+        { "name": "task_resolve", "description": "Resolve the pending plan or write gate. Approve, deny, or edit a plan.", "inputSchema": { "type": "object", "required": ["decision"], "additionalProperties": false, "properties": { "decision": { "type": "string", "enum": ["approve", "deny", "edit"] }, "plan": { "type": "string" } } } },
+        { "name": "task_stop", "description": "Cancel the current agent run.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } }
     ])
 }
 

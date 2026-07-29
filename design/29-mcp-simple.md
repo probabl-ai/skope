@@ -17,7 +17,7 @@ The host asks skope to work, then watches one variable:
 state = idle | running | gate
 ```
 
-- **running** → come back later; `skope_status` says where it got to.
+- **running** → come back later; `task_status` says where it got to.
 - **gate** → decide.
 - **idle** → read the result, start the next thing.
 
@@ -34,20 +34,20 @@ portable push; § *Callbacks* explains why.
 
 | Tool | Input | Purpose |
 |---|---|---|
-| `skope_start` | `prompt` | Give skope work. Repeatable: one call per task. |
-| `skope_status` | — | Everything readable, right now. |
-| `skope_resolve` | `decision`, `plan?` | Answer the pending gate: `approve` / `deny` / `edit`. |
-| `skope_stop` | `job?` | Cancel the run, or one job. |
+| `task_start` | `prompt` | Give skope work. Repeatable: one call per task. |
+| `task_status` | — | Everything readable, right now. |
+| `task_resolve` | `decision`, `plan?` | Answer the pending gate: `approve` / `deny` / `edit`. |
+| `task_stop` | `job?` | Cancel the run, or one job. |
 
 Four tools, four parameters, **no tuning knobs and no timeouts**. Every tool
 returns the same envelope.
 
 **Nothing blocks.** Every call answers at once with what is true now. An earlier
-cut held `skope_start` and `skope_resolve` open until the run reached a
+cut held `task_start` and `task_resolve` open until the run reached a
 checkpoint, so their reply was news rather than a receipt; § *Callbacks* records
 why that was wrong and what replaced it.
 
-**`skope_status` is the only read, and it takes no arguments.** It carries state,
+**`task_status` is the only read, and it takes no arguments.** It carries state,
 the pending gate, live jobs, the change delta, and the plan — every step with its
 `status` and its one-line `result`. When a run finishes, that *is* the report;
 the results are already there, with no second call. Two consequences:
@@ -91,12 +91,12 @@ tool, no direct cell execution. See *Deferred* for why.
                         "question":"does a logistic baseline beat majority?",
                         "result":"acc 0.79, +0.17 over majority",
                         "refs":["01JB…"], "commit":"a1b2c3d"} ],
-            "markdown": "# Plan\n…" },          // only on skope_status replies
+            "markdown": "# Plan\n…" },          // only on task_status replies
   "summary": "catboost won, acc=0.84"           // only when a run just ended
 }
 ```
 
-One field carries a body — `plan.markdown`, and only on `skope_status`.
+One field carries a body — `plan.markdown`, and only on `task_status`.
 Everything else is a line or a count, so no reply is large: `steps[].result` is
 one sentence per step by construction (`design/16`).
 
@@ -131,9 +131,9 @@ travel is away from anything that holds a call open.
 
 ### What skope does
 
-`skope_start` and `skope_resolve` **return as soon as the op is queued**. The
-reply says `state: running`; the host learns the rest by calling `skope_status`,
-which never blocks. Our gate → `skope_resolve` round trip is MRTR's shape one
+`task_start` and `task_resolve` **return as soon as the op is queued**. The
+reply says `state: running`; the host learns the rest by calling `task_status`,
+which never blocks. Our gate → `task_resolve` round trip is MRTR's shape one
 layer up: state the decision needed, return, let the host come back with it.
 
 The first cut held those calls open until the next checkpoint, because a held
@@ -157,8 +157,8 @@ The bridge makes **no** server→client calls. Elicitation was built and then
 removed, for reasons worth recording:
 
 - Once nothing waits, it **races the host.** It fired on every gate while the
-  model was independently about to see that gate in its next `skope_status` and
-  answer with `skope_resolve`. The daemon's first-response-wins keeps that
+ model was independently about to see that gate in its next `task_status` and
+  answer with `task_resolve`. The daemon's first-response-wins keeps that
   correct, but it leaves a stale dialog open for a decision already made. While
   calls still waited, a waiter count suppressed exactly this; with no waiters,
   double-asking becomes the default rather than the exception.
@@ -227,7 +227,7 @@ them with its `job_run` tool, the run then ends, and the job outlives it. So the
 host has no job-launch verb — it says "train a catboost baseline", gets `idle`
 back in a minute, and watches `jobs[]` across later calls. A job that fails
 brings its log tail with it in `since.errors[]`; one that succeeds is summarised
-by the plan step whose `result` cites it. `skope_stop { job: "j-…" }` kills one.
+by the plan step whose `result` cites it. `task_stop { job: "j-…" }` kills one.
 
 ## Errors
 
@@ -235,9 +235,9 @@ Only three things are `isError`; everything else is a normal envelope.
 
 | Condition | Message |
 |---|---|
-| `skope_start` while `running` or `gate` | `busy: state=running — call skope_status or skope_stop` |
-| `skope_resolve` with no gate pending | `no gate pending (state=idle)` |
-| unknown `job` in `skope_stop` | `no job with id …` |
+| `task_start` while `running` or `gate` | `busy: state=running — call task_status or task_stop` |
+| `task_resolve` with no gate pending | `no gate pending (state=idle)` |
+| unknown `job` in `task_stop` | `no job with id …` |
 
 A denied plan, an exhausted turn budget, a rate limit, a failed cell, a job
 that exits non-zero: all of those are `state: "idle"` with `note` and
@@ -260,8 +260,8 @@ Against the code as it stands, this is mostly deletion.
 
 - `src/mcp/tools.rs` — 12 definitions become 4. Delete `skope_read_change`,
   `skope_changes`, `skope_run_cell`, `skope_set_autonomy`,
-  `skope_reset_kernel`. Rename `skope_task` → `skope_start` and `skope_cancel`
-  → `skope_stop`. `skope_get_plan` becomes the `plan` field of every envelope;
+  `skope_reset_kernel`. Rename `skope_task` → `task_start` and `skope_cancel`
+  → `task_stop`. `skope_get_plan` becomes the `plan` field of every envelope;
   `skope_read_cell` disappears into `plan.steps[].result` plus the failure tail
   on `since.errors[]`.
 - `src/mcp/envelope.rs` — flatten `Outcome` to the shape above; drop the
@@ -282,7 +282,7 @@ The bridge's plumbing — reconnect, `Event::Lagged` replay, `prime()`, gate
 recovery, changeset folding — is unchanged; it moves into the pump as-is.
 
 Tests: `tests/mcp_bridge.rs` drives the real binary over real pipes — tool
-listing, an instant `skope_status`, every refusal, a gate rebuilt from the
+listing, an instant `task_status`, every refusal, a gate rebuilt from the
 journal alone, and a bridge restart leaving the daemon untouched. Unit tests in
 `src/mcp/call.rs` assert every tool answers inside two seconds, which is what
 stops a wait from creeping back in.
@@ -290,25 +290,25 @@ stops a wait from creeping back in.
 ## Worked trace
 
 ```
-skope_start("compare 3 classifiers on data/train.csv")
+task_start("compare 3 classifiers on data/train.csv")
   → {state:"running", note:"run starting"}      # returns at once
-skope_status()                                  # a moment later
+task_status()                                  # a moment later
   → {state:"gate", gate:{kind:"plan", plan_markdown:"# Plan…"},
      plan:{progress:"0 done · 4 planned"}}
-skope_resolve("approve")
+task_resolve("approve")
   → {state:"running", note:"approved"}
-skope_status()
+task_status()
   → {state:"gate", gate:{kind:"write", tool:"file_create",
                          scope:"experiments/01_baseline.py"}, note:"writing baseline"}
-skope_resolve("approve")                        # session-wide for this tool+scope
+task_resolve("approve")                        # session-wide for this tool+scope
   → {state:"running", note:"approved"}
 # … the model gets on with something else; the run continues on the box …
-skope_status()
+task_status()
   → {state:"idle", summary:"catboost won, valid AUC 0.871",
      plan:{progress:"4 done", steps:[…,
        {id:"03_catboost", status:"done",
         result:"valid ROC AUC 0.871, best of three", commit:"9f3a1c2"}]}}
-skope_start("write up the comparison in reports/")
+task_start("write up the comparison in reports/")
 ```
 
 Every call answered at once. Two decisions, two status checks, one unprompted

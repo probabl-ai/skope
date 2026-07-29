@@ -44,14 +44,14 @@ Shutdown is stdin EOF. The bridge exits; the daemon and kernel keep running.
   "capabilities": { "tools": { "listChanged": false } },
   "serverInfo": { "name": "skope", "version": "<CARGO_PKG_VERSION>" },
   "instructions": "skope is a persistent Python data-science agent on this \
-machine, in one of three states: idle, running, gate. skope_start gives it work \
+machine, in one of three states: idle, running, gate. task_start gives it work \
 — call it again for each new task — and waits until there is news: a gate to \
-answer or the run finishing. At a gate, answer with skope_resolve (approve, \
-deny, or edit the plan) or the run stays parked. skope_status answers at once \
+answer or the run finishing. At a gate, answer with task_resolve (approve, \
+ deny, or edit the plan) or the run stays parked. task_status answers at once \
 with everything readable: state, the pending gate, live jobs, what changed, and \
 the plan with every step's status and result — after a run finishes that is the \
 whole report, so do not ask for logs. A failed step or job brings its own output \
-tail in since.errors[]. skope_stop cancels the run, or one job. Long fits run as \
+tail in since.errors[]. task_stop cancels the run, or one job. Long fits run as \
 detached jobs, appear in jobs[], and outlive the run that started them. The \
 kernel and the journal survive restarts of this bridge." }
 ```
@@ -67,18 +67,18 @@ ignore structured output.
 
 ```jsonc
 [
- { "name": "skope_start",
-   "description": "Give skope work, in words. Call it again for each new task. Returns immediately with state=running; call skope_status to see where it got to. Refuses while a run is in flight or a gate is pending.",
+ { "name": "task_start",
+   "description": "Give skope work, in words. Call it again for each new task. Returns immediately with state=running; call task_status to see where it got to. Refuses while a run is in flight or a gate is pending.",
    "inputSchema": { "type": "object", "additionalProperties": false,
      "required": ["prompt"],
      "properties": {
        "prompt": { "type": "string", "description": "What skope should do." } } } },
 
- { "name": "skope_status",
+ { "name": "task_status",
    "description": "Everything readable, right now: state, the pending gate, live jobs, what changed since your last envelope, and the plan with every step's status and one-line result. After a run finishes this is the whole report — no log fetch needed. Never blocks, never advances anything.",
    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
 
- { "name": "skope_resolve",
+ { "name": "task_resolve",
    "description": "Answer the pending gate, or the run stays parked. approve continues (on a write gate it allows that tool+scope for the rest of the session); deny refuses it; edit replaces plan.md and re-returns the same gate, still pending. Returns immediately.",
    "inputSchema": { "type": "object", "additionalProperties": false,
      "required": ["decision"],
@@ -86,14 +86,14 @@ ignore structured output.
        "decision": { "type": "string", "enum": ["approve", "deny", "edit"] },
        "plan": { "type": "string", "description": "Replacement plan.md text. Required when decision is edit." } } } },
 
- { "name": "skope_stop",
+ { "name": "task_stop",
    "description": "Cancel the in-flight run, or one detached job by id. Jobs keep running when a run is cancelled; cancelling a job leaves the run alone.",
    "inputSchema": { "type": "object", "additionalProperties": false,
      "properties": { "job": { "type": "string", "description": "Job id, e.g. j-01JC…. Omit to cancel the run." } } } }
 ]
 ```
 
-No tool waits for anything. `skope_start` and `skope_resolve` return as soon as
+No tool waits for anything. `task_start` and `task_resolve` return as soon as
 the op is queued; `state` is what the daemon was doing at that moment, and the
 host learns the rest by asking again (§ 6).
 
@@ -145,7 +145,7 @@ than sent as empty husks.
             "refs":     { "type": "array", "items": { "type": "string" },
                           "description": "Journal entry ids that produced the outcome." },
             "commit":   { "type": "string", "description": "Short SHA committed on done, when the step changed files." } } } },
-        "markdown": { "type": "string", "description": "The full plan.md text. On skope_status replies only." } } },
+        "markdown": { "type": "string", "description": "The full plan.md text. On task_status replies only." } } },
 
     "gate": { "type": "object", "additionalProperties": false,
       "required": ["kind", "tool"],
@@ -194,10 +194,10 @@ than sent as empty husks.
 ```
 
 `jobs[]` is absent until detached jobs land (`design/28` § *Gap 2*); until then
-`skope_stop { job }` reports that no such id exists rather than pretending.
+`task_stop { job }` reports that no such id exists rather than pretending.
 
 `+` and `-` are the literal keys — this envelope is polled, and brevity is the
-point. One field carries a body — `plan.markdown`, on `skope_status` replies
+point. One field carries a body — `plan.markdown`, on `task_status` replies
 only. Results travel as `plan.steps[].result`, one line each, so a finished run
 needs no log fetch; a *failure* is the exception, and `since.errors[]` brings its
 own tail unasked.
@@ -206,9 +206,9 @@ own tail unasked.
 
 | `state` | Means | Host's move | Refusals |
 |---|---|---|---|
-| `idle` | nothing in flight | read `summary` / `since`, start the next task | `skope_resolve` errors |
-| `running` | agent loop working | come back and `skope_status` | `skope_start`, `skope_resolve` error |
-| `gate` | parked on a decision | `skope_resolve` | `skope_start` errors |
+| `idle` | nothing in flight | read `summary` / `since`, start the next task | `task_resolve` errors |
+| `running` | agent loop working | come back and `task_status` | `task_start`, `task_resolve` error |
+| `gate` | parked on a decision | `task_resolve` | `task_start` errors |
 
 Detached jobs are orthogonal: `jobs[]` may hold running jobs in any state,
 including `idle`.
@@ -225,7 +225,7 @@ agent turn on a client that does not background calls, opencode included. And
 the two standard methods that reach a *human* (elicitation, sampling) were
 deprecated in the `2026-07-28` revision, with opencode declaring neither.
 
-So every tool returns at once and `skope_status` is the status channel.
+So every tool returns at once and `task_status` is the status channel.
 `design/29` § *Callbacks* carries the per-client evidence and the three unbuilt
 options if being told matters more than being able to ask.
 
@@ -236,11 +236,11 @@ recover:
 
 | Condition | Message |
 |---|---|
-| `skope_start` while `running` / `gate` | `busy: state=running — call skope_status or skope_stop` |
-| `skope_resolve` with no gate pending | `no gate pending (state=idle)` |
-| `skope_resolve edit` without `plan` | `decision=edit requires plan` |
-| `skope_resolve` on a write gate with `edit` | `edit applies to plan gates only` |
-| unknown `job` in `skope_stop` | `no job with id <id>` |
+| `task_start` while `running` / `gate` | `busy: state=running — call task_status or task_stop` |
+| `task_resolve` with no gate pending | `no gate pending (state=idle)` |
+| `task_resolve edit` without `plan` | `decision=edit requires plan` |
+| `task_resolve` on a write gate with `edit` | `edit applies to plan gates only` |
+| unknown `job` in `task_stop` | `no job with id <id>` |
 | daemon unreachable after reconnect attempts | `skope daemon unreachable — see .skope/daemon.log` |
 
 Protocol-level JSON-RPC errors:
@@ -262,10 +262,10 @@ One integration case per row, in `tests/mcp_bridge.rs`:
 | Case | Asserts |
 |---|---|
 | `initialize` → `tools/list` | 4 tools, each with `inputSchema` + `outputSchema` |
-| `skope_start` → plan gate | envelope validates against § 4; `state=gate`; `gate.plan_markdown` non-empty |
+| `task_start` → plan gate | envelope validates against § 4; `state=gate`; `gate.plan_markdown` non-empty |
 | every tool | answers inside two seconds — the guard against a wait creeping back |
-| `skope_resolve approve` | matching `Op` on the wire; envelope advances |
-| `skope_resolve edit` without `plan` | `isError`, gate still pending |
+| `task_resolve approve` | matching `Op` on the wire; envelope advances |
+| `task_resolve edit` without `plan` | `isError`, gate still pending |
 | a gate opens with no call in flight | nothing is written to stdout — the bridge never speaks first |
 | job settles | `jobs[]` shows `done` + `exit`; the citing step carries a `result` |
 | job exits non-zero | `since.errors[]` carries `id` + `tail`, unasked |

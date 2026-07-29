@@ -44,7 +44,7 @@ security boundary.
 > revision replaces server-initiated waiting with client retries and polled
 > tasks. The shipped surface never blocks. See `design/29` § *Callbacks* for the
 > evidence and `design/30` for the wire reference; the four tool names are
-> `skope_start`, `skope_status`, `skope_resolve`, `skope_stop`. What still holds
+> `task_start`, `task_status`, `task_resolve`, `task_stop`. What still holds
 > here: the diagnosis that the old bridge could neither report progress nor
 > reach the host between calls, and that its socket was read only inside a call.
 
@@ -65,12 +65,12 @@ Fix: make "still working" a first-class outcome.
   deadline: return `running`. The cursor only advances as entries fold, so
   nothing is lost or double-counted across calls.
 - New tool **`skope_wait { timeout_s? }`** — sends no `Op`, just drains again.
-  This is the poll primitive. (`design/29` folds it into `skope_status`.)
+  This is the poll primitive. (`design/29` folds it into `task_status`.)
 - Optional `wait_s` on every tool.
 - `RunState` gains `Running`. Refusals stay explicit: `skope_task` refuses
-  while running or gated, `skope_resolve` only when gated, `skope_wait` only
+  while running or gated, `task_resolve` only when gated, `skope_wait` only
   when running.
-- `skope_status` reports `running` + elapsed + last narration. It works after
+- `task_status` reports `running` + elapsed + last narration. It works after
   a bridge restart because `prime()` folds the journal first.
 
 Files: `src/mcp/bridge.rs`, `src/mcp/envelope.rs`, `src/mcp/tools.rs`. No
@@ -107,7 +107,7 @@ outside the execution slot, addressed by id.
   experiments") sees the job table at the head of its first message without
   the host having to explain it.
 - MCP surface: `skope_jobs`, `skope_job_log`, a jobs summary in
-  `skope_status`, and `changed.jobs[]` in the outcome envelope.
+  `task_status`, and `changed.jobs[]` in the outcome envelope.
 - Permissions: gate tool name `job_run`, scope = the script path — same shape
   as `script_run`, so an `allow_session` on `experiments/*.py` covers both.
 - `script_run` stays for short foreground runs where the agent wants the

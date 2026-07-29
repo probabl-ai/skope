@@ -27,13 +27,13 @@ standard initialized/cancelled notifications.
 
 The endpoint exposes four tools:
 
-- `skope_start { prompt }`
-- `skope_status {}`
-- `skope_resolve { decision, plan? }`
-- `skope_stop {}`
+- `task_start { prompt }`
+- `task_status {}`
+- `task_resolve { decision, plan? }`
+- `task_stop {}`
 
 Tool calls dispatch directly through `core::ops`, the same path used by the
-WebSocket clients. `skope_status` and every successful tool call return the
+WebSocket clients. `task_status` and every successful tool call return the
 complete current snapshot:
 
 ```json

@@ -109,7 +109,7 @@ async fn daemon_serves_http_and_websocket() {
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "skope_status", "arguments": {} }
+            "params": { "name": "task_status", "arguments": {} }
         }),
     )
     .await;
@@ -180,7 +180,7 @@ async fn mcp_requests_follow_the_daemons_current_session_without_reinitializing(
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": { "name": "skope_status", "arguments": {} }
+            "params": { "name": "task_status", "arguments": {} }
         }),
     )
     .await;
@@ -206,7 +206,7 @@ async fn mcp_requests_follow_the_daemons_current_session_without_reinitializing(
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "skope_status", "arguments": {} }
+            "params": { "name": "task_status", "arguments": {} }
         }),
     )
     .await;
