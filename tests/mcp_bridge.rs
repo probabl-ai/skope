@@ -204,8 +204,9 @@ async fn status_answers_at_once_on_a_fresh_session() {
         "cursor is always present: {env}"
     );
     assert!(env.get("gate").is_none(), "nothing is pending: {env}");
-    // No plan yet, and no fabricated progress line for one.
-    assert_eq!(env["plan"], json!({}));
+    // No plan yet, no delta, and no empty husks of either.
+    assert!(env.get("plan").is_none(), "{env}");
+    assert!(env.get("since").is_none(), "{env}");
 
     bridge.close().await;
     daemon.shutdown().await;

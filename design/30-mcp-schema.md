@@ -113,7 +113,8 @@ nothing for a model to guess.
 ## 4. The envelope
 
 Returned by every tool. `state` and `cursor` are always present; everything else
-appears when it applies.
+appears when it applies — including `plan` and `since`, which are omitted rather
+than sent as empty husks.
 
 ```jsonc
 { "type": "object", "additionalProperties": false,
@@ -126,7 +127,7 @@ appears when it applies.
     "summary":{ "type": "string", "description": "The agent's closing text. Present only when a run ended in this call." },
 
     "plan": { "type": "object", "additionalProperties": false,
-      "description": "Always present. Mirrors src/plans/types.rs.",
+      "description": "The report. Mirrors src/plans/types.rs. Absent when the session has no plan yet.",
       "properties": {
         "progress": { "type": "string", "description": "e.g. \"2 done · 1 in_progress · 1 planned\"." },
         "steps": { "type": "array", "items": {

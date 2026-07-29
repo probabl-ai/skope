@@ -32,12 +32,16 @@ pub struct Envelope {
     /// The agent's closing text. Present only when a run ended in this call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// Always present: every step with its status and one-line result.
+    /// Every step with its status and one-line result — the report. Absent
+    /// only when the session has no plan yet.
+    #[serde(skip_serializing_if = "PlanView::is_empty")]
     pub plan: PlanView,
     /// Present only when `state` is `gate`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<Gate>,
-    /// Delta since the envelope this host last received.
+    /// Delta since the envelope this host last received. Absent when nothing
+    /// happened in between.
+    #[serde(skip_serializing_if = "Since::is_empty")]
     pub since: Since,
 }
 
@@ -123,6 +127,12 @@ pub struct PlanView {
     pub markdown: Option<String>,
 }
 
+impl PlanView {
+    pub fn is_empty(&self) -> bool {
+        self.progress.is_none() && self.steps.is_empty() && self.markdown.is_none()
+    }
+}
+
 /// One plan step. Mirrors `crate::plans::PlanStep`, minus the fields the
 /// host has no use for.
 #[derive(Debug, Serialize, JsonSchema)]
@@ -157,7 +167,6 @@ pub struct Since {
     pub errors: Vec<ErrorInfo>,
 }
 
-#[cfg(test)]
 impl Since {
     pub fn is_empty(&self) -> bool {
         self.cells.is_empty() && self.files.is_empty() && self.errors.is_empty()
@@ -347,9 +356,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_plan_serializes_to_an_empty_object() {
-        let v = serde_json::to_value(plan_view(None, true)).expect("serialize");
-        assert_eq!(v, serde_json::json!({}));
+    fn an_absent_plan_is_absent_from_the_envelope() {
+        assert!(plan_view(None, true).is_empty());
+        // …and a plan with steps is not, even before any of them is done.
+        assert!(!plan_view(Some(&plan()), false).is_empty());
     }
 
     #[test]

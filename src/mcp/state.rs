@@ -108,10 +108,19 @@ impl Shared {
         self.run = Run::Idle;
     }
 
-    /// Fold one journal entry. `live` is false during the replay that
-    /// rebuilds state on (re)connect, where nothing is a fresh delta and
-    /// run/gate state is inferred rather than observed.
-    pub fn fold(&mut self, entry: &Entry, live: bool) {
+    /// Fold an entry that just happened: its work counts toward the delta the
+    /// next envelope reports.
+    pub fn fold_live(&mut self, entry: &Entry) {
+        self.fold(entry, true)
+    }
+
+    /// Fold an entry from the replay that rebuilds state on (re)connect. It is
+    /// history, not news, so it must not become a delta.
+    pub fn fold_replay(&mut self, entry: &Entry) {
+        self.fold(entry, false)
+    }
+
+    fn fold(&mut self, entry: &Entry, live: bool) {
         self.cursor = Some(entry.id.clone());
         match &entry.kind {
             EntryKind::UserIntent { .. } => {
@@ -207,27 +216,31 @@ impl Shared {
                     self.since.errors.push(ErrorInfo::message(message.clone()));
                 }
             }
-            EntryKind::DoomLoop { tool, repeats, .. } => {
-                if live {
-                    self.since.errors.push(ErrorInfo::message(format!(
-                        "doom loop: {tool} repeated {repeats}×"
-                    )));
+            EntryKind::DoomLoop { tool, repeats, .. } if live => {
+                self.since.errors.push(ErrorInfo::message(format!(
+                    "doom loop: {tool} repeated {repeats}×"
+                )));
+            }
+            EntryKind::GitCommitFailed { reason, .. } if live => {
+                self.since
+                    .errors
+                    .push(ErrorInfo::message(format!("commit failed: {reason}")));
+            }
+            kind @ (EntryKind::FileCreated { .. }
+            | EntryKind::FileEdited { .. }
+            | EntryKind::FileDeleted { .. }
+            | EntryKind::FileMoved { .. }
+            | EntryKind::FileAuthored { .. })
+                if live =>
+            {
+                if let Some(change) = file_change(kind) {
+                    self.since.files.push(change);
                 }
             }
-            EntryKind::GitCommitFailed { reason, .. } => {
-                if live {
-                    self.since
-                        .errors
-                        .push(ErrorInfo::message(format!("commit failed: {reason}")));
-                }
-            }
-            _ => {
-                if live {
-                    if let Some(change) = file_change(&entry.kind) {
-                        self.since.files.push(change);
-                    }
-                }
-            }
+            // Everything else is journal detail the host has no decision to
+            // make about: reads, globs, greps, plan bookkeeping, kernel
+            // restarts, token accounting.
+            _ => {}
         }
     }
 }

@@ -156,9 +156,10 @@ impl Call {
                 break;
             }
         }
-        let mut s = self.pump.state.lock().await;
-        s.run = Run::Idle;
-        Ok(s.checkpoint())
+        // No forcing of `idle`: if the loop is still unwinding, say so. A
+        // later `skope_start` is then refused by us, with the state named,
+        // instead of being bounced by the daemon.
+        Ok(self.pump.state.lock().await.checkpoint())
     }
 
     // --- the wait primitive --------------------------------------------

@@ -126,7 +126,7 @@ async fn prime(conn: &mut Connection, state: &Arc<Mutex<Shared>>) -> Result<()> 
                     s.plan = plan;
                 }
             }
-            Event::JournalEntry { entry } => s.fold(&entry, false),
+            Event::JournalEntry { entry } => s.fold_replay(&entry),
             Event::PlanUpdated { plan, .. } => s.set_plan(plan),
             Event::AgentProviderStatus { disabled, .. } => s.provider_disabled = disabled,
             Event::AutonomyChanged { level } => s.autonomy = level,
@@ -164,13 +164,16 @@ impl Pump {
                     Some(op) => {
                         if let Err(e) = send(&mut self.conn, &op).await {
                             warn!(error = %e, "op send failed; reconnecting");
+                            // Tell whoever is waiting. Silence here would
+                            // block a waiting call to the ceiling for an op
+                            // the daemon never saw — and a blind resend after
+                            // reconnecting could instead apply it twice, since
+                            // we cannot know whether the bytes landed.
+                            self.state.lock().await.op_error =
+                                Some(format!("could not reach the skope daemon: {e}"));
+                            self.bump();
                             if self.reconnect().await.is_err() {
                                 break;
-                            }
-                            // Retry once on the fresh socket; the daemon is
-                            // durable, so a resend is safe.
-                            if let Err(e) = send(&mut self.conn, &op).await {
-                                warn!(error = %e, "op send failed after reconnect");
                             }
                         }
                     }
@@ -235,7 +238,7 @@ impl Pump {
         {
             let mut s = self.state.lock().await;
             match ev {
-                Event::JournalEntry { entry } => s.fold(&entry, true),
+                Event::JournalEntry { entry } => s.fold_live(&entry),
                 Event::PermissionPending {
                     request_id,
                     tool,
