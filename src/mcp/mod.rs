@@ -8,11 +8,11 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::core::ops::dispatch;
+use crate::core::ops::{dispatch, OpOutcome};
 use crate::core::{Daemon, SessionHandle};
 use crate::fs::journal::{EntryKind, PermissionDecisionKind};
 use crate::plans::Plan;
-use crate::transport::proto::{Op, PlanApprovalAction};
+use crate::transport::proto::{Event, Op, PlanApprovalAction};
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
@@ -135,7 +135,7 @@ async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Valu
             if state.provider().is_none() {
                 bail!("the agent provider is disabled; configure credentials first");
             }
-            dispatch(daemon, Op::AgentRun { prompt }).await;
+            dispatch_checked(daemon, Op::AgentRun { prompt }).await?;
         }
         "skope_status" => {}
         "skope_resolve" => {
@@ -147,14 +147,14 @@ async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Valu
                         bail!("edit applies to plan gates only");
                     }
                     let plan = string_arg(args, "plan")?;
-                    dispatch(
+                    dispatch_checked(
                         daemon,
                         Op::EditPlan {
                             request_id: gate.request_id,
                             content: plan,
                         },
                     )
-                    .await;
+                    .await?;
                 }
                 "approve" | "deny" => {
                     let approve = decision == "approve";
@@ -177,17 +177,29 @@ async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Valu
                             },
                         }
                     };
-                    dispatch(daemon, op).await;
+                    dispatch_checked(daemon, op).await?;
                 }
                 _ => bail!("decision must be approve, deny, or edit"),
             }
         }
         "skope_stop" => {
-            dispatch(daemon, Op::AgentCancel).await;
+            dispatch_checked(daemon, Op::AgentCancel).await?;
         }
         _ => bail!("unknown tool `{name}`"),
     }
     Ok(snapshot(&daemon.current()))
+}
+
+async fn dispatch_checked(daemon: &Daemon, op: Op) -> Result<()> {
+    if let OpOutcome::Send(events) = dispatch(daemon, op).await {
+        if let Some(Event::Error { message, .. }) = events
+            .into_iter()
+            .find(|event| matches!(event, Event::Error { .. }))
+        {
+            bail!("{message}");
+        }
+    }
+    Ok(())
 }
 
 fn snapshot(state: &SessionHandle) -> Value {
@@ -381,9 +393,8 @@ fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
 fn valid_origin(headers: &[(String, String)]) -> bool {
     match header(headers, "Origin") {
         None => true,
-        Some(origin) => matches!(
-            origin,
-            "http://localhost" | "http://127.0.0.1" | "http://[::1]"
-        ),
+        Some(origin) => ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+            .into_iter()
+            .any(|allowed| origin == allowed || origin.starts_with(&format!("{allowed}:"))),
     }
 }
