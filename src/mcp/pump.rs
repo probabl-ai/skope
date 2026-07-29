@@ -36,6 +36,21 @@ pub struct Handle {
 }
 
 impl Handle {
+    /// Build a handle without a pump behind it. Tests use this to drive the
+    /// wait path directly; nothing in the binary does.
+    #[cfg(test)]
+    pub fn for_test(
+        state: Arc<Mutex<Shared>>,
+        version: watch::Receiver<u64>,
+        ops: mpsc::Sender<Op>,
+    ) -> Self {
+        Self {
+            state,
+            version,
+            ops,
+        }
+    }
+
     /// Queue one `Op` for the daemon.
     pub async fn send(&self, op: Op) -> Result<()> {
         self.ops
@@ -112,7 +127,7 @@ async fn prime(conn: &mut Connection, state: &Arc<Mutex<Shared>>) -> Result<()> 
                 }
             }
             Event::JournalEntry { entry } => s.fold(&entry, false),
-            Event::PlanUpdated { plan, .. } => s.plan = Some(plan),
+            Event::PlanUpdated { plan, .. } => s.set_plan(plan),
             Event::AgentProviderStatus { disabled, .. } => s.provider_disabled = disabled,
             Event::AutonomyChanged { level } => s.autonomy = level,
             Event::Subscribed { .. } => {
@@ -246,7 +261,7 @@ impl Pump {
                         gate_opened = Some(gate);
                     }
                 }
-                Event::PlanUpdated { plan, .. } => s.plan = Some(plan),
+                Event::PlanUpdated { plan, .. } => s.set_plan(plan),
                 Event::AutonomyChanged { level } => s.autonomy = level,
                 Event::AgentProviderStatus { disabled, .. } => s.provider_disabled = disabled,
                 Event::AgentRateLimited { message, .. } => {

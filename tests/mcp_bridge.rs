@@ -103,6 +103,19 @@ impl Bridge {
         }
     }
 
+    /// Send a notification: no id, so no reply is expected or read.
+    async fn notify(&mut self, method: &str, params: Value) {
+        let line = format!(
+            "{}\n",
+            json!({ "jsonrpc": "2.0", "method": method, "params": params })
+        );
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .expect("write notification");
+        self.stdin.flush().await.expect("flush");
+    }
+
     /// Call a tool and return the envelope it produced. Panics if the call
     /// came back as an error, so a test failure names the tool.
     async fn envelope(&mut self, tool: &str, args: Value) -> Value {
@@ -240,6 +253,30 @@ async fn refusals_name_the_state_and_the_way_out() {
         )
         .await;
     assert_eq!(resp["error"]["code"], -32602, "{resp}");
+
+    bridge.close().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancellation_notification_gets_no_reply_and_does_not_wedge_the_loop() {
+    let Some(daemon) = common::Daemon::spawn().await else {
+        eprintln!("skipping: no python interpreter");
+        return;
+    };
+    let mut bridge = Bridge::attach(daemon.tcp_addr, false).await;
+
+    // Cancelling a call that already finished is normal; notifications never
+    // get a reply, so the only proof it was handled is that the next request
+    // still answers.
+    bridge
+        .notify(
+            "notifications/cancelled",
+            json!({ "requestId": 99, "reason": "user stopped the task" }),
+        )
+        .await;
+    let pong = bridge.request("ping", json!({})).await;
+    assert_eq!(pong["result"], json!({}), "{pong}");
 
     bridge.close().await;
     daemon.shutdown().await;

@@ -22,7 +22,7 @@ host (Claude Code)                          skope mcp                daemon
 | host → skope | `ping` | yes → `{}` |
 | host → skope | `tools/list` | yes |
 | host → skope | `tools/call` | yes |
-| host → skope | `notifications/cancelled` | accepted, no-op |
+| host → skope | `notifications/cancelled` | yes — ends the named waiting call, and no reply is sent for it |
 | skope → host | `elicitation/create` | yes, only if the client declared `elicitation` |
 | skope → host | `notifications/progress` | yes, only if the call carried `_meta.progressToken` |
 

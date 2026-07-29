@@ -7,7 +7,7 @@
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::bridge::Call;
+use super::call::Call;
 use super::envelope::Envelope;
 
 /// The `outputSchema` every tool shares: the envelope, derived from the type

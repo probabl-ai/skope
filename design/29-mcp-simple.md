@@ -196,6 +196,12 @@ already delivers the gate to the host, so raising a dialog on top of it would
 double-ask. The bridge counts waiting calls and elicits only when that count is
 zero — which is exactly the case the method exists for.
 
+That count is why `notifications/cancelled` must be honored rather than
+ignored: a host that stops a backgrounded call and gets no acknowledgement
+would leave a waiter counted for up to the ceiling, and the gate it was
+supposed to be asked about would stay silent. A cancelled call ends its wait,
+frees the slot, and sends no reply.
+
 **Gates arrive twice, on purpose.** A gate is both a live
 `Event::PermissionPending` and a durable `permission_request` journal entry. The
 bridge folds both: whichever lands first sets the gate, and the other is the

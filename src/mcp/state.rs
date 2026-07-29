@@ -52,12 +52,28 @@ pub struct Shared {
     /// elicitation when nobody is waiting — otherwise the waiting call
     /// already delivers the gate and a dialog would double-ask.
     pub waiters: usize,
+    /// Bumped on every plan the daemon broadcasts. `skope_resolve edit` waits
+    /// for this to move rather than comparing rendered text, which round-trips
+    /// through the markdown writer and need not come back byte-identical.
+    pub plan_updates: u64,
 }
 
 impl Shared {
-    /// Build the reply. Consumes the one-shot fields (`since`, `summary`) so
-    /// each is delivered exactly once, which is what makes `since` a delta.
-    pub fn envelope(&mut self, markdown: bool) -> Envelope {
+    /// The reply to a waiting call: no `plan.markdown`, because a wait may
+    /// return many times over a run and the text does not change per call.
+    pub fn checkpoint(&mut self) -> Envelope {
+        self.envelope(false)
+    }
+
+    /// The reply to `skope_status`: everything readable, including the full
+    /// `plan.md`.
+    pub fn snapshot(&mut self) -> Envelope {
+        self.envelope(true)
+    }
+
+    /// Consumes the one-shot fields (`since`, `summary`) so each is delivered
+    /// exactly once, which is what makes `since` a delta.
+    fn envelope(&mut self, markdown: bool) -> Envelope {
         Envelope {
             state: match self.run {
                 Run::Idle => State::Idle,
@@ -71,6 +87,12 @@ impl Shared {
             gate: self.gate.clone(),
             since: std::mem::take(&mut self.since),
         }
+    }
+
+    /// Record a fresh plan from the daemon.
+    pub fn set_plan(&mut self, plan: Plan) {
+        self.plan = Some(plan);
+        self.plan_updates += 1;
     }
 
     /// Reset everything the journal owns. Used on a session switch, where
