@@ -1,5 +1,10 @@
 # Provider auth
 
+> The current CLI/storage contract is defined in
+> [27](27-first-run-and-provider-setup.md). `skope login` is the single setup
+> entry point; API keys live in provider-specific files under the platform
+> config directory, and OpenAI Subscription uses the browser PKCE flow.
+
 How the daemon obtains a credential for the OpenAI provider. Two sources:
 a plain API key (env var, like Anthropic) and a **ChatGPT-subscription
 OAuth login** (the flow Codex CLI / opencode use to let a paid ChatGPT

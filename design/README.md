@@ -29,6 +29,7 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
 | [24](24-tui.md) | TUI client | Terminal alternative to the web view; same WS protocol |
 | [26](26-mcp-bridge.md) | MCP bridge | `skope mcp` — host LLM drives the plan loop; skope is the subagent |
+| [27](27-first-run-and-provider-setup.md) | First run and provider setup | Zero-friction daemon startup, login, config paths, uv/pixi |
 
 ## What we believe
 

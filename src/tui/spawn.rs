@@ -44,6 +44,8 @@ pub struct SpawnOptions {
     pub base_url: Option<String>,
     pub autonomy: Option<String>,
     pub debug: bool,
+    /// Override the user config root for isolated subprocess tests.
+    pub config_home: Option<PathBuf>,
     /// Override the binary used to start the daemon. Defaults to
     /// `std::env::current_exe()`. Tests use this to point at the
     /// cargo-built `skope` binary without having to shell out.
@@ -194,6 +196,9 @@ pub fn spawn_daemon(
     }
     if options.debug {
         cmd.arg("--debug");
+    }
+    if let Some(config_home) = &options.config_home {
+        cmd.env("SKOPE_HOME", config_home);
     }
 
     info!(

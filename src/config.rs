@@ -1,9 +1,9 @@
 //! Skope-wide configuration.
 //!
-//! Owns the on-disk layout under `~/.skope/`:
+//! Owns the per-user config and credential layout:
 //!
 //! ```text
-//! ~/.skope/
+//! ~/.config/skope/             (macOS and Linux)
 //! ├── config.json       (this module)
 //! └── auth/             (provider-specific credentials, 0600)
 //! ```
@@ -14,23 +14,26 @@
 //! The config file is optional. Missing fields fall through to the next
 //! step in the cascade, so a partial file is fine.
 //!
-//! Path discovery honors `$SKOPE_HOME` for tests and unusual layouts;
-//! otherwise the directory is `$HOME/.skope`.
+//! Path discovery honors `$SKOPE_HOME`; otherwise macOS and Linux use
+//! `$XDG_CONFIG_HOME/skope` (falling back to `$HOME/.config/skope`) and
+//! Windows uses `%APPDATA%\skope`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-4-8";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-5.5";
 pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.5";
+pub const DEFAULT_PROBABL_MODEL: &str = DEFAULT_OPENAI_MODEL;
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_CHATGPT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub const DEFAULT_CHATGPT_AUTH_BASE_URL: &str = "https://auth.openai.com";
+pub const DEFAULT_PROBABL_BASE_URL: &str = "https://inference.eks.probabl.dev/openai/v1";
 
 pub const DEFAULT_AUTONOMY: &str = "L2";
 pub const DEFAULT_GIT_INTEGRATION: bool = true;
@@ -45,44 +48,54 @@ pub const DEFAULT_STDOUT_CAP_BYTES: usize = 32 * 1024;
 /// Which LLM provider backs the agent for this daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
+    Probabl,
     Anthropic,
     OpenAi,
     ChatGpt,
+    Custom,
 }
 
 impl ProviderKind {
     pub fn id(self) -> &'static str {
         match self {
+            Self::Probabl => "probabl",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
             Self::ChatGpt => "chatgpt",
+            Self::Custom => "custom",
         }
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
         match s {
+            "probabl" => Ok(Self::Probabl),
             "anthropic" => Ok(Self::Anthropic),
             "openai" => Ok(Self::OpenAi),
-            "chatgpt" => Ok(Self::ChatGpt),
+            "chatgpt" | "openai-subscription" => Ok(Self::ChatGpt),
+            "custom" => Ok(Self::Custom),
             other => Err(format!(
-                "unknown provider `{other}` (expected anthropic, openai, or chatgpt)"
+                "unknown provider `{other}` (expected probabl, anthropic, openai-subscription, openai, or custom)"
             )),
         }
     }
 
     pub fn default_model(self) -> &'static str {
         match self {
+            Self::Probabl => DEFAULT_PROBABL_MODEL,
             Self::Anthropic => DEFAULT_ANTHROPIC_MODEL,
             Self::OpenAi => DEFAULT_OPENAI_MODEL,
             Self::ChatGpt => DEFAULT_CHATGPT_MODEL,
+            Self::Custom => "",
         }
     }
 
     pub fn default_base_url(self) -> &'static str {
         match self {
+            Self::Probabl => DEFAULT_PROBABL_BASE_URL,
             Self::Anthropic => DEFAULT_ANTHROPIC_BASE_URL,
             Self::OpenAi => DEFAULT_OPENAI_BASE_URL,
             Self::ChatGpt => DEFAULT_CHATGPT_BASE_URL,
+            Self::Custom => "",
         }
     }
 
@@ -93,26 +106,39 @@ impl ProviderKind {
     /// accept both.
     pub fn base_url_env_vars(self) -> &'static [&'static str] {
         match self {
+            Self::Probabl => &["PROBABL_BASE_URL"],
             Self::Anthropic => &["ANTHROPIC_BASE_URL"],
             Self::OpenAi => &["OPENAI_BASE_URL", "OPENAI_API_BASE"],
             Self::ChatGpt => &["CHATGPT_BASE_URL"],
+            Self::Custom => &[],
+        }
+    }
+
+    pub fn api_key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Probabl => Some("PROBABL_API_KEY"),
+            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
+            Self::OpenAi => Some("OPENAI_API_KEY"),
+            Self::ChatGpt | Self::Custom => None,
         }
     }
 }
 
 /// Per-provider configuration block in `config.json`. Every field is
 /// optional so partial files work.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ProviderConfig {
     pub model: Option<String>,
     pub base_url: Option<String>,
+    /// Wire protocol for the `custom` profile (`openai` or `anthropic`).
+    pub protocol: Option<String>,
     /// Only meaningful for `chatgpt`: overrides the OAuth issuer.
     pub auth_base_url: Option<String>,
 }
 
 /// Skills discovery settings.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SkillsSettings {
     /// Master switch for built-in skills bundled into the binary.
@@ -133,7 +159,7 @@ pub const DEFAULT_SKILLS_ENABLE_BUILTINS: bool = true;
 
 /// Agent / execution settings. All fields optional so an empty block (or
 /// a partial one) keeps today's hardcoded defaults.
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentSettings {
     /// Tool-iteration budget per "window" before the loop soft-resets.
@@ -172,7 +198,7 @@ impl AgentSettings {
     }
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SkopeConfig {
     /// Used by `main.rs` when `--provider` is not given on the CLI.
@@ -201,10 +227,11 @@ pub struct SkopeConfig {
 }
 
 impl SkopeConfig {
-    /// Read `~/.skope/config.json`. A missing file is not an error —
+    /// Read the platform config file. A missing file is not an error —
     /// returns an empty config so callers fall through to built-in
     /// defaults.
     pub fn load() -> Result<Self> {
+        migrate_legacy_layout()?;
         let path = config_path();
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
@@ -250,22 +277,41 @@ pub fn resolve_autonomy(cli: Option<&str>, cfg: &SkopeConfig) -> String {
     DEFAULT_AUTONOMY.to_string()
 }
 
-/// `$SKOPE_HOME` if set, else `$HOME/.skope` (`%USERPROFILE%\.skope` on
-/// Windows, which has no `$HOME`). Falls back to `.skope` in the current
-/// directory if no home var is present (degenerate but keeps us
-/// crash-free on exotic systems).
+/// `$SKOPE_HOME` if set, otherwise the platform config directory.
 pub fn skope_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("SKOPE_HOME") {
+    if let Some(d) = nonempty_env("SKOPE_HOME") {
         return PathBuf::from(d);
     }
-    if let Some(home) = home_dir() {
-        return PathBuf::from(home).join(".skope");
+
+    #[cfg(windows)]
+    {
+        return dirs::config_dir()
+            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("skope");
     }
-    PathBuf::from(".skope")
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = nonempty_env("XDG_CONFIG_HOME") {
+            let path = PathBuf::from(xdg);
+            if path.is_absolute() {
+                return path.join("skope");
+            }
+        }
+        home_dir()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".config")
+            .join("skope")
+    }
 }
 
 pub(crate) fn home_dir() -> Option<std::ffi::OsString> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+}
+
+fn nonempty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
 pub fn auth_dir() -> PathBuf {
@@ -278,6 +324,114 @@ pub fn config_path() -> PathBuf {
 
 pub fn auth_file(kind: ProviderKind) -> PathBuf {
     auth_dir().join(format!("{}.json", kind.id()))
+}
+
+/// Update only the fields owned by `skope login`, preserving unrelated JSON.
+pub fn save_login_config(kind: ProviderKind, custom: Option<(&str, &str, &str)>) -> Result<()> {
+    migrate_legacy_layout()?;
+    let path = config_path();
+    let mut value = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .with_context(|| format!("parse {}", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            serde_json::Value::Object(serde_json::Map::new())
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let root = value
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("{} must contain a JSON object", path.display()))?;
+    root.insert(
+        "default_provider".into(),
+        serde_json::Value::String(kind.id().into()),
+    );
+    if let Some((protocol, base_url, model)) = custom {
+        let providers = root
+            .entry("providers")
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| {
+                anyhow::anyhow!("`providers` in {} must be an object", path.display())
+            })?;
+        providers.insert(
+            "custom".into(),
+            serde_json::json!({
+                "protocol": protocol,
+                "base_url": base_url,
+                "model": model,
+            }),
+        );
+    }
+    let bytes = serde_json::to_vec_pretty(&value).context("serialize config")?;
+    write_atomic(&path, &bytes)
+}
+
+/// Copy known config/auth files from the shipped `~/.skope` layout.
+pub fn migrate_legacy_layout() -> Result<()> {
+    if nonempty_env("SKOPE_HOME").is_some() {
+        return Ok(());
+    }
+    let Some(home) = home_dir().map(PathBuf::from) else {
+        return Ok(());
+    };
+    let legacy = home.join(".skope");
+    let current = skope_dir();
+    if legacy == current || !legacy.exists() {
+        return Ok(());
+    }
+    copy_if_missing(&legacy.join("config.json"), &current.join("config.json"))?;
+    for name in ["anthropic.json", "openai.json", "chatgpt.json"] {
+        copy_if_missing(
+            &legacy.join("auth").join(name),
+            &current.join("auth").join(name),
+        )?;
+    }
+    Ok(())
+}
+
+fn copy_if_missing(source: &Path, destination: &Path) -> Result<()> {
+    if !source.is_file() || destination.exists() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(source).with_context(|| format!("read {}", source.display()))?;
+    let parent = destination
+        .parent()
+        .context("config destination has no parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(&bytes)
+                .with_context(|| format!("write {}", destination.display()))?;
+            file.sync_all()
+                .with_context(|| format!("sync {}", destination.display()))?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("create {}", destination.display()))
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("config path has no parent")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let tmp = parent.join(format!(".skope-config-{}.tmp", ulid::Ulid::new()));
+    if let Err(error) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("write {}", tmp.display()));
+    }
+    if let Err(error) = crate::platform::replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error)
+            .with_context(|| format!("replace {} with {}", path.display(), tmp.display()));
+    }
+    Ok(())
 }
 
 /// Resolve the model id for `kind` via CLI → config → built-in default.
@@ -473,6 +627,7 @@ mod tests {
             ProviderConfig {
                 model: None,
                 base_url: Some("https://config.example/v1".into()),
+                protocol: None,
                 auth_base_url: None,
             },
         );

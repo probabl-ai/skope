@@ -1,5 +1,10 @@
 # Providers
 
+> Provider names, Probabl/custom profiles, and login behavior are superseded
+> by [27](27-first-run-and-provider-setup.md). The current public OpenAI API
+> implementation uses Chat Completions; OpenAI Subscription uses the Codex
+> Responses backend.
+
 Skope talks to one LLM provider per daemon. Anthropic shipped first; this
 note adds OpenAI as a second provider and defines how the daemon picks
 between them. The `Provider` trait (`agent::provider`) already keeps the
