@@ -28,11 +28,12 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [21](21-provider-auth.md) | Provider auth | API key + ChatGPT-subscription OAuth (PKCE), token store |
 | [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
 | [24](24-tui.md) | TUI client | Terminal alternative to the web view; same WS protocol |
-| [26](26-mcp-bridge.md) | MCP bridge | `skope mcp` — host LLM drives the plan loop; skope is the subagent |
+| [26](26-mcp-bridge.md) | MCP bridge | Historical stdio bridge design; superseded by [31](31-mcp-daemon-endpoint.md) |
 | [27](27-first-run-and-provider-setup.md) | First run and provider setup | Zero-friction daemon startup, login, config paths, uv/pixi |
-| [28](28-remote-async-mcp.md) | Remote async over MCP | Non-blocking checkpoints, detached jobs, unattended autonomy |
-| [29](29-mcp-simple.md) | The simple MCP surface | Six tools, three states, one envelope; supersedes 26 § Tools |
-| [30](30-mcp-schema.md) | MCP wire schema | The reference: methods, tool schemas, envelope, elicitation, errors |
+| [28](28-remote-async-mcp.md) | Remote async over MCP | Historical bridge analysis; superseded by [31](31-mcp-daemon-endpoint.md) |
+| [29](29-mcp-simple.md) | The simple MCP surface | Historical bridge surface; superseded by [31](31-mcp-daemon-endpoint.md) |
+| [30](30-mcp-schema.md) | MCP wire schema | Historical bridge schema; superseded by [31](31-mcp-daemon-endpoint.md) |
+| [31](31-mcp-daemon-endpoint.md) | MCP daemon endpoint | Stateless MCP HTTP hosted by `skope daemon`; supersedes the bridge docs |
 
 ## What we believe
 

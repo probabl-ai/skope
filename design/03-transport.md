@@ -1,13 +1,20 @@
 # Transport
 
-One transport: **WebSocket**. All clients connect the same way; multiple clients can attach simultaneously.
+Skope clients use **WebSocket**. MCP consumers use the daemon's stateless
+Streamable HTTP endpoint at `/mcp`. Both run on the same loopback listener;
+multiple clients can attach simultaneously.
 
-## Why WebSocket (not HTTP+SSE, not stdio)
+## Why WebSocket for skope clients
 
 - **Bidirectional in one connection.** Client commands + server events flow through the same socket. Approvals are natural request/response.
 - **One protocol per client.** No "POST for commands + SSE for events" split.
 - **Same wire for every client.** Web UI, VS Code extension, sub-agent host — identical setup.
-- **Cheap to implement.** No header machinery, no reconnect-with-Last-Event-ID semantics.
+- **Cheap to implement.** No header machinery or reconnect-with-Last-Event-ID
+  semantics is needed for the core client protocol.
+
+MCP uses Streamable HTTP because Claude Code and OpenCode already support it.
+The MCP adapter is stateless: it does not expose SSE, assign MCP session ids,
+or keep client cursors. Every request reads the current daemon state.
 
 opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP editor wrappers, TUI in Go, web). Skope's scope is narrower; WebSocket fits.
 

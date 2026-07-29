@@ -5,6 +5,7 @@ mod common;
 use std::net::SocketAddr;
 
 use common::{next_event, send_op, Daemon};
+use serde_json::{json, Value};
 use skope::transport::proto::{Event, Op};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,6 +26,39 @@ async fn http_get(addr: SocketAddr, target: &str) -> (u16, Vec<u8>) {
     (status, buf[head_end + 4..].to_vec())
 }
 
+async fn http_post(addr: SocketAddr, target: &str, body: Value) -> (u16, Value) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let body = serde_json::to_vec(&body).unwrap();
+    let req = format!(
+        "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    s.write_all(&body).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("no header terminator");
+    let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+    let status: u16 = head
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let value = if buf.len() == head_end + 4 {
+        Value::Null
+    } else {
+        serde_json::from_slice(&buf[head_end + 4..]).unwrap()
+    };
+    (status, value)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_serves_http_and_websocket() {
     let Some(daemon) = Daemon::spawn().await else {
@@ -39,6 +73,52 @@ async fn daemon_serves_http_and_websocket() {
     assert_eq!(http_get(addr, "/app.js").await.0, 200);
     assert_eq!(http_get(addr, "/style.css").await.0, 200);
     assert_eq!(http_get(addr, "/missing").await.0, 404);
+
+    let (status, initialize) = http_post(
+        addr,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(initialize["result"]["serverInfo"]["name"], "skope");
+
+    let (status, tools) = http_post(
+        addr,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
+
+    let (status, snapshot) = http_post(
+        addr,
+        "/mcp",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "skope_status", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(snapshot["result"]["structuredContent"]["state"], "idle");
+
+    let (status, _) = http_post(
+        addr,
+        "/mcp",
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    assert_eq!(status, 202);
+    assert_eq!(http_get(addr, "/mcp").await.0, 405);
 
     let mut ws = daemon.ws_tcp().await;
     send_op(

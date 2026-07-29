@@ -27,6 +27,23 @@ skope daemon                            # current directory is the workspace
 # Open the Web UI URL printed by the daemon.
 ```
 
+The daemon hosts both the Web UI and MCP endpoint. The printed URLs are:
+
+```text
+http://127.0.0.1:<port>/       Web UI
+http://127.0.0.1:<port>/mcp    MCP
+```
+
+For a remote workspace, forward the daemon port over SSH:
+
+```sh
+ssh -L 8765:127.0.0.1:8765 user@remote-host
+```
+
+Then configure Claude Code with `claude mcp add --transport http skope
+http://127.0.0.1:8765/mcp`, or add the same URL as a remote MCP server in
+OpenCode. Keep `skope daemon` running in the remote SSH session.
+
 `skope login` supports Probabl, Anthropic, OpenAI Subscription, OpenAI, and
 one custom OpenAI- or Anthropic-compatible endpoint. In agent/CI shells, pass
 the provider explicitly and supply its key through stdin or an environment

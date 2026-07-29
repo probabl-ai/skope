@@ -1,176 +1,389 @@
-//! MCP bridge: expose skope to an MCP host (Claude Code, opencode, anything)
-//! as four tools over three states, so a remote box can be driven
-//! asynchronously — start work, come back, read the finished plan.
+//! Stateless MCP Streamable HTTP endpoint hosted by the daemon.
 //!
-//! The bridge is a client of skope's own `Op`/`Event` protocol on one side and
-//! an MCP server on the other. It holds no policy and no LLM: it folds the
-//! journal and translates. Specified in `design/29-mcp-simple.md`, with the
-//! wire reference in `design/30-mcp-schema.md`.
-//!
-//! Every tool answers at once, so this is a plain request/response loop: one
-//! JSON object per line in, one per line out, nothing ever pushed. The pump
-//! task keeps state current in the background, so an answer is always ready.
+//! MCP is deliberately a thin adapter here. The daemon owns the session,
+//! journal, approvals, and Python kernel; every request reads that state and
+//! dispatches through the same `Op` path as the WebSocket clients.
 
-mod call;
-mod envelope;
-mod proto;
-mod pump;
-mod state;
-mod tools;
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-use std::net::SocketAddr;
-use std::path::PathBuf;
+use crate::core::ops::dispatch;
+use crate::core::{Daemon, SessionHandle};
+use crate::fs::journal::{EntryKind, PermissionDecisionKind};
+use crate::plans::Plan;
+use crate::transport::proto::{Op, PlanApprovalAction};
 
-use anyhow::{Context, Result};
-use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tracing::{debug, info, warn};
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
-use crate::tui::SpawnOptions;
-use call::Call;
-
-/// Arguments for `skope mcp`.
-#[derive(Debug, Clone, Default)]
-pub struct McpArgs {
-    /// Workspace root. Defaults to the current directory.
-    pub workspace: Option<PathBuf>,
-    /// Force-connect to this TCP address; skips lock-file discovery and
-    /// auto-spawn.
-    pub addr: Option<SocketAddr>,
-    /// Refuse to auto-spawn a daemon when none is running.
-    pub no_spawn: bool,
-    /// Flags forwarded to the daemon when we auto-spawn it. Autonomy is
-    /// always L3 (see below) regardless of what's passed here.
-    pub spawn: SpawnOptions,
+/// HTTP response returned by the MCP adapter.
+pub struct Response {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
 }
 
-/// Entry point: resolve (or spawn) the daemon, start the pump, then serve MCP
-/// over stdio until stdin closes.
-pub async fn run(args: McpArgs) -> Result<()> {
-    let workspace = match args.workspace.clone() {
-        Some(p) => std::path::absolute(p).context("resolve workspace path")?,
-        None => std::env::current_dir().context("get current dir")?,
+#[derive(Debug, Deserialize)]
+struct Request {
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+impl Request {
+    fn notification(&self) -> bool {
+        self.id.is_none()
+    }
+}
+
+/// Handle one MCP HTTP request. GET is intentionally unsupported: this server
+/// has no server-to-client stream and does not need MCP session state.
+pub async fn handle(
+    daemon: &Daemon,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Response {
+    if !valid_origin(headers) {
+        return error_response(403, "origin is not allowed");
+    }
+    if method != "POST" {
+        return error_response(405, "only POST is supported at /mcp");
+    }
+    if let Some(version) = header(headers, "MCP-Protocol-Version") {
+        if version != PROTOCOL_VERSION {
+            return error_response(400, "unsupported MCP protocol version");
+        }
+    }
+
+    let request: Request = match serde_json::from_slice(body) {
+        Ok(request) => request,
+        Err(error) => {
+            return json_response(400, jsonrpc_error(Value::Null, -32700, error.to_string()))
+        }
     };
-
-    let mut spawn = args.spawn.clone();
-    // L3, always. Unattended operation is the point of this surface, and a
-    // daemon that stalls on every `file_create` is broken by design. A human
-    // who wants to supervise attaches the web UI or the TUI to the same
-    // daemon. See `design/29-mcp-simple.md` § *Autonomy*.
-    spawn.autonomy = Some("L3".into());
-    let (target, owned) =
-        crate::tui::resolve_or_spawn(&workspace, args.addr, args.no_spawn, &spawn)?;
-    if let Some(child) = owned {
-        info!(pid = child.pid(), "spawned background daemon at L3");
-        child.detach();
+    let notification = request.notification();
+    let id = request.id.clone().unwrap_or(Value::Null);
+    let result = match handle_request(daemon, &request).await {
+        Some(result) => result,
+        None if notification => return accepted_response(),
+        None => jsonrpc_error(id, -32601, "method not found"),
+    };
+    if notification {
+        return accepted_response();
     }
-
-    let pump = pump::start(target)
-        .await
-        .context("attach to skope daemon")?;
-    info!("skope mcp bridge ready");
-    serve_stdio(&pump).await
+    json_response(200, result)
 }
 
-/// The newline-delimited JSON-RPC loop. One request per line in, one response
-/// per line out (notifications get no reply). Logs go to stderr (see
-/// `main.rs`) so stdout stays a clean protocol channel.
-async fn serve_stdio(pump: &pump::Handle) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    let mut out = tokio::io::stdout();
-
-    while let Some(line) = lines.next_line().await.context("read stdin")? {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let req: proto::Request = match serde_json::from_str(&line) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(error = %e, "malformed JSON-RPC line");
-                write_line(
-                    &mut out,
-                    &proto::error(Value::Null, proto::code::PARSE_ERROR, e.to_string()),
-                )
-                .await?;
-                continue;
-            }
-        };
-
-        let is_notification = req.is_notification();
-        let id = req.id.clone().unwrap_or(Value::Null);
-        let response = handle(pump, req).await;
-
-        // Notifications never get a reply; everything else does.
-        if !is_notification {
-            match response {
-                Some(resp) => write_line(&mut out, &resp).await?,
-                None => {
-                    write_line(
-                        &mut out,
-                        &proto::error(id, proto::code::METHOD_NOT_FOUND, "method not found"),
-                    )
-                    .await?
-                }
-            }
-        }
-    }
-    info!("stdin closed; bridge exiting (daemon left running)");
-    Ok(())
-}
-
-/// Route one request. `None` means "no such method" for a request, or a
-/// notification we deliberately ignore.
-async fn handle(pump: &pump::Handle, req: proto::Request) -> Option<Value> {
-    let id = req.id.clone().unwrap_or(Value::Null);
-    match req.method.as_str() {
-        "initialize" => Some(proto::result(id, proto::initialize_result())),
-        "ping" => Some(proto::result(id, serde_json::json!({}))),
-        "tools/list" => Some(proto::result(
-            id,
-            serde_json::json!({ "tools": tools::definitions() }),
+async fn handle_request(daemon: &Daemon, request: &Request) -> Option<Value> {
+    match request.method.as_str() {
+        "initialize" => Some(jsonrpc_result(
+            request.id.clone().unwrap_or(Value::Null),
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": { "listChanged": false } },
+                "serverInfo": { "name": "skope", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "skope is a persistent Python data-science agent hosted by this daemon. Use skope_start for work, skope_status to read the complete current state, skope_resolve for the pending approval, and skope_stop to cancel a run. The daemon owns the Python kernel and the journal."
+            }),
         )),
-        "tools/call" => {
-            let name = req
-                .params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            if !tools::is_known(&name) {
-                return Some(proto::error(
-                    id,
-                    proto::code::INVALID_PARAMS,
-                    format!("unknown tool `{name}`"),
-                ));
-            }
-            let empty = serde_json::json!({});
-            let args = req.params.get("arguments").unwrap_or(&empty).clone();
-            let call = Call { pump: pump.clone() };
-            let payload = match tools::call(&call, &name, &args).await {
-                Ok(envelope) => match serde_json::to_value(&envelope) {
-                    Ok(v) => proto::tool_result(&v),
-                    Err(e) => proto::tool_error(format!("serialize envelope: {e}")),
-                },
-                Err(e) => {
-                    debug!(tool = %name, error = %e, "tool call returned error");
-                    proto::tool_error(e)
-                }
-            };
-            Some(proto::result(id, payload))
-        }
-        // Notifications (initialized, cancelled, …) and anything else we don't
-        // implement: no-op. Nothing here blocks, so there is never a call for a
-        // cancellation to reach.
-        m if m.starts_with("notifications/") => None,
+        "notifications/initialized" | "notifications/cancelled" => Some(Value::Null),
+        "ping" => Some(jsonrpc_result(
+            request.id.clone().unwrap_or(Value::Null),
+            json!({}),
+        )),
+        "tools/list" => Some(jsonrpc_result(
+            request.id.clone().unwrap_or(Value::Null),
+            json!({ "tools": tool_definitions() }),
+        )),
+        "tools/call" => Some(tool_call(daemon, request).await),
         _ => None,
     }
 }
 
-async fn write_line<W: AsyncWriteExt + Unpin>(out: &mut W, value: &Value) -> Result<()> {
-    let mut line = serde_json::to_string(value).context("serialize response")?;
-    line.push('\n');
-    out.write_all(line.as_bytes())
-        .await
-        .context("write stdout")?;
-    out.flush().await.context("flush stdout")
+async fn tool_call(daemon: &Daemon, request: &Request) -> Value {
+    let id = request.id.clone().unwrap_or(Value::Null);
+    let name = request
+        .params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let args = request
+        .params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let result = match dispatch_tool(daemon, name, &args).await {
+        Ok(snapshot) => tool_result(snapshot),
+        Err(error) => tool_error(error.to_string()),
+    };
+    jsonrpc_result(id, result)
+}
+
+async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Value> {
+    let state = daemon.current();
+    match name {
+        "skope_start" => {
+            let prompt = string_arg(args, "prompt")?;
+            if prompt.trim().is_empty() {
+                bail!("prompt is empty");
+            }
+            if pending_gate(&state).is_some() || state.agent_busy() {
+                bail!("busy: call skope_status or skope_stop");
+            }
+            if state.provider().is_none() {
+                bail!("the agent provider is disabled; configure credentials first");
+            }
+            dispatch(daemon, Op::AgentRun { prompt }).await;
+        }
+        "skope_status" => {}
+        "skope_resolve" => {
+            let gate = pending_gate(&state).context("no gate pending")?;
+            let decision = string_arg(args, "decision")?;
+            match decision.as_str() {
+                "edit" => {
+                    if !gate.is_plan() {
+                        bail!("edit applies to plan gates only");
+                    }
+                    let plan = string_arg(args, "plan")?;
+                    dispatch(
+                        daemon,
+                        Op::EditPlan {
+                            request_id: gate.request_id,
+                            content: plan,
+                        },
+                    )
+                    .await;
+                }
+                "approve" | "deny" => {
+                    let approve = decision == "approve";
+                    let op = if gate.is_plan() {
+                        Op::ApprovePlan {
+                            request_id: gate.request_id,
+                            action: if approve {
+                                PlanApprovalAction::Approve
+                            } else {
+                                PlanApprovalAction::Deny
+                            },
+                        }
+                    } else {
+                        Op::ApprovePermission {
+                            request_id: gate.request_id,
+                            decision: if approve {
+                                PermissionDecisionKind::AllowSession
+                            } else {
+                                PermissionDecisionKind::Deny
+                            },
+                        }
+                    };
+                    dispatch(daemon, op).await;
+                }
+                _ => bail!("decision must be approve, deny, or edit"),
+            }
+        }
+        "skope_stop" => {
+            dispatch(daemon, Op::AgentCancel).await;
+        }
+        _ => bail!("unknown tool `{name}`"),
+    }
+    Ok(snapshot(&daemon.current()))
+}
+
+fn snapshot(state: &SessionHandle) -> Value {
+    let entries = state.read_all();
+    let gate = pending_gate(state);
+    let running = state.agent_busy();
+    let (plan, _) = state.plan_store().current().unwrap_or_default();
+    let mut value = json!({
+        "state": if gate.is_some() { "gate" } else if running { "running" } else { "idle" },
+        "plan": plan_view(&plan),
+    });
+    if let Some(gate) = gate {
+        value["gate"] = serde_json::to_value(gate).unwrap_or_default();
+    }
+    if let Some(text) = latest_agent_text(&entries) {
+        value["note"] = json!(text);
+        if !running && value["state"] == "idle" {
+            value["summary"] = json!(text);
+        }
+    }
+    if let Some(error) = entries.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::Error { message, .. } => Some(message.clone()),
+        _ => None,
+    }) {
+        value["error"] = json!(error);
+    }
+    value
+}
+
+fn latest_agent_text(entries: &[crate::fs::journal::Entry]) -> Option<String> {
+    entries.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::AgentText { text } => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn plan_view(plan: &Plan) -> Value {
+    json!({
+        "progress": progress_line(plan),
+        "steps": plan.steps.iter().map(|step| json!({
+            "id": step.id,
+            "status": step.status.as_str(),
+            "question": step.question,
+            "result": (!step.result.is_empty()).then_some(step.result.clone()),
+            "reason": (!step.reason.is_empty()).then_some(step.reason.clone()),
+            "refs": step.refs,
+            "commit": (!step.commit_sha.is_empty()).then_some(step.commit_sha.clone()),
+        })).collect::<Vec<_>>(),
+        "markdown": crate::plans::render(plan),
+    })
+}
+
+fn progress_line(plan: &Plan) -> String {
+    let (done, in_progress, planned, abandoned) = plan.progress();
+    let mut parts = vec![
+        format!("{done} done"),
+        format!("{in_progress} in_progress"),
+        format!("{planned} planned"),
+    ];
+    if abandoned > 0 {
+        parts.push(format!("{abandoned} abandoned"));
+    }
+    parts.join(" · ")
+}
+
+fn pending_gate(state: &SessionHandle) -> Option<crate::mcp::Gate> {
+    let mut pending = std::collections::HashMap::new();
+    for entry in state.read_all() {
+        match entry.kind {
+            EntryKind::PermissionRequest {
+                request_id,
+                tool,
+                scope,
+                rationale,
+            } => {
+                pending.insert(request_id, (tool, scope, rationale));
+            }
+            EntryKind::PermissionDecision { request_id, .. } => {
+                pending.remove(&request_id);
+            }
+            _ => {}
+        }
+    }
+    let (request_id, (tool, scope, why)) = pending.into_iter().last()?;
+    let plan_markdown = if tool.starts_with("plan.") {
+        state
+            .plan_store()
+            .current()
+            .ok()
+            .map(|(plan, _)| crate::plans::render(&plan))
+    } else {
+        None
+    };
+    Some(crate::mcp::Gate {
+        kind: if tool.starts_with("plan.") {
+            "plan"
+        } else {
+            "write"
+        }
+        .into(),
+        tool,
+        scope,
+        why,
+        plan_markdown,
+        request_id,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct Gate {
+    kind: String,
+    tool: String,
+    scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plan_markdown: Option<String>,
+    #[serde(skip)]
+    request_id: String,
+}
+
+impl Gate {
+    fn is_plan(&self) -> bool {
+        self.kind == "plan"
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        { "name": "skope_start", "description": "Start one task. Returns the complete current daemon state.", "inputSchema": { "type": "object", "required": ["prompt"], "additionalProperties": false, "properties": { "prompt": { "type": "string" } } } },
+        { "name": "skope_status", "description": "Read the complete current daemon state. Never blocks.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
+        { "name": "skope_resolve", "description": "Resolve the pending plan or write gate. Approve, deny, or edit a plan.", "inputSchema": { "type": "object", "required": ["decision"], "additionalProperties": false, "properties": { "decision": { "type": "string", "enum": ["approve", "deny", "edit"] }, "plan": { "type": "string" } } } },
+        { "name": "skope_stop", "description": "Cancel the current agent run.", "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } }
+    ])
+}
+
+fn tool_result(value: Value) -> Value {
+    json!({ "content": [{ "type": "text", "text": value.to_string() }], "structuredContent": value, "isError": false })
+}
+
+fn tool_error(message: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": message }], "isError": true })
+}
+
+fn string_arg(args: &Value, key: &str) -> Result<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .with_context(|| format!("missing required string argument `{key}`"))
+}
+
+fn jsonrpc_result(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn jsonrpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+fn json_response(status: u16, value: Value) -> Response {
+    Response {
+        status,
+        content_type: "application/json",
+        body: serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec()),
+    }
+}
+
+fn error_response(status: u16, message: &str) -> Response {
+    Response {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        body: message.as_bytes().to_vec(),
+    }
+}
+
+fn accepted_response() -> Response {
+    Response {
+        status: 202,
+        content_type: "text/plain; charset=utf-8",
+        body: Vec::new(),
+    }
+}
+
+fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+fn valid_origin(headers: &[(String, String)]) -> bool {
+    match header(headers, "Origin") {
+        None => true,
+        Some(origin) => matches!(
+            origin,
+            "http://localhost" | "http://127.0.0.1" | "http://[::1]"
+        ),
+    }
 }
