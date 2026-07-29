@@ -80,11 +80,13 @@ Defaults:
 no empty file is created. Login creates `auth/<provider>.json` and a minimal
 `config.json` containing the selected default (and custom profile when used).
 
-On first access, known files under the legacy `~/.skope` root are copied when
-their new destination does not exist. Legacy files are never removed or
-overwritten. Config and auth updates use sibling temporary files and atomic
-replacement. Unix auth directories are mode 0700 and files mode 0600; Windows
-uses the inherited user ACL under `%APPDATA%`.
+There is no migration from the pre-release `~/.skope` root. A user with the old
+layout runs `skope login` again.
+
+Config and auth updates use sibling temporary files and atomic replacement. The
+temporary file is created mode 0600 on Unix, so a credential is never readable
+by anyone else, not even between write and rename. Auth directories are mode
+0700. Windows uses the inherited user ACL under `%APPDATA%`.
 
 ## Python environment
 

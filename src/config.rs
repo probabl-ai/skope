@@ -231,7 +231,6 @@ impl SkopeConfig {
     /// returns an empty config so callers fall through to built-in
     /// defaults.
     pub fn load() -> Result<Self> {
-        migrate_legacy_layout()?;
         let path = config_path();
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
@@ -285,10 +284,10 @@ pub fn skope_dir() -> PathBuf {
 
     #[cfg(windows)]
     {
-        return dirs::config_dir()
-            .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))
+        nonempty_env("APPDATA")
+            .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("skope");
+            .join("skope")
     }
     #[cfg(not(windows))]
     {
@@ -328,7 +327,6 @@ pub fn auth_file(kind: ProviderKind) -> PathBuf {
 
 /// Update only the fields owned by `skope login`, preserving unrelated JSON.
 pub fn save_login_config(kind: ProviderKind, custom: Option<(&str, &str, &str)>) -> Result<()> {
-    migrate_legacy_layout()?;
     let path = config_path();
     let mut value = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -366,63 +364,15 @@ pub fn save_login_config(kind: ProviderKind, custom: Option<(&str, &str, &str)>)
     write_atomic(&path, &bytes)
 }
 
-/// Copy known config/auth files from the shipped `~/.skope` layout.
-pub fn migrate_legacy_layout() -> Result<()> {
-    if nonempty_env("SKOPE_HOME").is_some() {
-        return Ok(());
-    }
-    let Some(home) = home_dir().map(PathBuf::from) else {
-        return Ok(());
-    };
-    let legacy = home.join(".skope");
-    let current = skope_dir();
-    if legacy == current || !legacy.exists() {
-        return Ok(());
-    }
-    copy_if_missing(&legacy.join("config.json"), &current.join("config.json"))?;
-    for name in ["anthropic.json", "openai.json", "chatgpt.json"] {
-        copy_if_missing(
-            &legacy.join("auth").join(name),
-            &current.join("auth").join(name),
-        )?;
-    }
-    Ok(())
-}
-
-fn copy_if_missing(source: &Path, destination: &Path) -> Result<()> {
-    if !source.is_file() || destination.exists() {
-        return Ok(());
-    }
-    let bytes = std::fs::read(source).with_context(|| format!("read {}", source.display()))?;
-    let parent = destination
-        .parent()
-        .context("config destination has no parent")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-    {
-        Ok(mut file) => {
-            use std::io::Write as _;
-            file.write_all(&bytes)
-                .with_context(|| format!("write {}", destination.display()))?;
-            file.sync_all()
-                .with_context(|| format!("sync {}", destination.display()))?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => {
-            return Err(error).with_context(|| format!("create {}", destination.display()))
-        }
-    }
-    Ok(())
-}
-
+/// Write `bytes` to `path` atomically, owner-only. Every file this module
+/// writes holds either config or a credential, so the temp file is created
+/// 0600 up front — a post-rename `chmod` would leave the secret readable
+/// for the window between the two calls.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("config path has no parent")?;
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let tmp = parent.join(format!(".skope-config-{}.tmp", ulid::Ulid::new()));
-    if let Err(error) = std::fs::write(&tmp, bytes) {
+    if let Err(error) = write_private(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(error).with_context(|| format!("write {}", tmp.display()));
     }
@@ -432,6 +382,21 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .with_context(|| format!("replace {} with {}", path.display(), tmp.display()));
     }
     Ok(())
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Resolve the model id for `kind` via CLI → config → built-in default.
@@ -658,5 +623,36 @@ mod tests {
 
         std::env::remove_var("OPENAI_BASE_URL");
         std::env::remove_var("OPENAI_API_BASE");
+    }
+
+    /// `write_atomic` carries credentials, so the bytes must land
+    /// owner-only — never briefly world-readable before a `chmod`.
+    #[test]
+    fn write_atomic_creates_owner_only_files() {
+        let dir = std::env::temp_dir().join(format!("skope-write-{}", ulid::Ulid::new()));
+        let path = dir.join("auth").join("probabl.json");
+        write_atomic(&path, b"{\"api_key\":\"secret\"}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"api_key\":\"secret\"}");
+
+        // Rewriting an existing file keeps the mode.
+        write_atomic(&path, b"{\"api_key\":\"rotated\"}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"api_key\":\"rotated\"}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "got mode {:o}", mode & 0o777);
+        }
+
+        // No temp files left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .filter(|name| name.to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

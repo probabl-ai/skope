@@ -18,7 +18,6 @@ pub fn api_key(kind: ProviderKind) -> Result<String> {
             }
         }
     }
-    config::migrate_legacy_layout()?;
     let path = config::auth_file(kind);
     let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let stored: ApiKeyFile =
@@ -38,7 +37,6 @@ pub fn available(kind: ProviderKind) -> bool {
 
 pub fn save_api_key(kind: ProviderKind, api_key: &str) -> Result<()> {
     let api_key = normalize_api_key(api_key)?;
-    config::migrate_legacy_layout()?;
     let dir = config::auth_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     #[cfg(unix)]
@@ -46,17 +44,11 @@ pub fn save_api_key(kind: ProviderKind, api_key: &str) -> Result<()> {
 
     let path = config::auth_file(kind);
     let bytes = serde_json::to_vec_pretty(&ApiKeyFile { api_key }).context("serialize API key")?;
-    config::write_atomic(&path, &bytes)?;
-    #[cfg(unix)]
-    set_mode(&path, 0o600)?;
-    Ok(())
+    config::write_atomic(&path, &bytes)
 }
 
 fn normalize_api_key(value: &str) -> Result<String> {
-    let value = value
-        .strip_suffix("\r\n")
-        .or_else(|| value.strip_suffix('\n'))
-        .unwrap_or(value);
+    let value = value.trim();
     if value.is_empty() {
         bail!("API key is empty");
     }
@@ -83,7 +75,9 @@ mod tests {
     fn normalizes_one_line_keys() {
         assert_eq!(normalize_api_key("secret\n").unwrap(), "secret");
         assert_eq!(normalize_api_key("secret\r\n").unwrap(), "secret");
+        assert_eq!(normalize_api_key("  secret \t").unwrap(), "secret");
         assert!(normalize_api_key("").is_err());
+        assert!(normalize_api_key("   ").is_err());
         assert!(normalize_api_key("a\nb").is_err());
     }
 }

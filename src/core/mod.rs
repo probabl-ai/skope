@@ -39,8 +39,7 @@ pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 ///
 /// Clients (TUI, web) just display this string verbatim — no
 /// provider-list logic duplicated per client.
-pub const AGENT_DISABLED_HINT: &str =
-    "no provider credentials — see `skope --help` or ~/.skope/config.json";
+pub const AGENT_DISABLED_HINT: &str = "no provider credentials — run `skope login`";
 
 /// Probe the provider once and broadcast the result via `emit_live`. On
 /// a permanent error (bad key / bad model id) we also `disable_provider`

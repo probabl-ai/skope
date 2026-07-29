@@ -500,7 +500,7 @@ async fn run_update(
     let mut sync_outcome: Option<GitCommitOutcome> = None;
     let mut step_outcome: Option<GitCommitOutcome> = None;
 
-    // When git integration is disabled in `~/.skope/config.json`, the
+    // When git integration is disabled in the skope config file, the
     // workspace repo was never initialized in `core::run` and the agent
     // shouldn't try to commit. Skip both triggers so the plan transition
     // still proceeds (state-only, no git side effects).

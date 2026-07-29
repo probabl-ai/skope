@@ -88,7 +88,7 @@ Restart loads these; deleting the file resets approvals. v0 stores only
 ## Writable scope
 
 The whole workspace is writable by default, minus the block-list dirs
-below. Set `writable` in `~/.skope/config.json` to a list of literal
+below. Set `writable` in the skope config file to a list of literal
 files or `dir/` prefixes to clamp writes to specific subtrees:
 
 ```json

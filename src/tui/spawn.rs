@@ -223,8 +223,16 @@ pub fn spawn_daemon(
     let child_pid = child.id();
     let process = crate::platform::DaemonProcess::new(child_pid);
 
-    // Poll until this child publishes the listener address.
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // Poll until this child publishes the listener address, in two phases.
+    // The daemon takes its lock before preparing the workspace Python
+    // environment, so once the lock is ours we know it is alive and working
+    // and we have to outwait a cold `uv sync` / `pixi install`. Before that
+    // point nothing is running yet, so stay impatient. A daemon that dies
+    // either way is caught by `try_wait` below, not by these deadlines.
+    const REGISTER_WAIT: Duration = Duration::from_secs(8);
+    const PREPARE_WAIT: Duration = Duration::from_secs(300);
+    let mut deadline = Instant::now() + REGISTER_WAIT;
+    let mut phase = "register with the daemon lock";
     loop {
         match LockFile::read(&paths) {
             Ok(Some(lock)) if lock.pid == child_pid => {
@@ -239,6 +247,11 @@ pub fn spawn_daemon(
                             child: Some(child),
                         },
                     ));
+                }
+                if phase != "finish startup" {
+                    info!(pid = lock.pid, "daemon registered; awaiting listener");
+                    deadline = Instant::now() + PREPARE_WAIT;
+                    phase = "finish startup";
                 }
             }
             Ok(_) => {}
@@ -261,7 +274,7 @@ pub fn spawn_daemon(
             let _ = owned.shutdown(Duration::from_secs(2));
             let tail = tail_log(&log_path, 50);
             bail!(
-                "daemon did not come up within 8s. Tail of {}:\n{}",
+                "daemon failed to {phase} in time. Tail of {}:\n{}",
                 log_path.display(),
                 tail
             );

@@ -194,7 +194,7 @@ built, narrowing the design above where it left room.
   specific source wins** (later source overrides earlier).
 - Project-config paths (`daemon/config.toml`) are **deferred**; there is
   no config.toml in v0.
-- A single `skills.enable_builtins` boolean in `~/.skope/config.json`
+- A single `skills.enable_builtins` boolean in the skope config file
   (default `true`) suppresses the built-in layer; workspace and user
   skills are unaffected. See `SkillsSettings` in `src/config.rs`.
 

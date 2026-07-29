@@ -55,7 +55,7 @@ escapes). This matches the mental model of pointing skope at a project
 and letting it work.
 
 To clamp writes to specific subtrees, set `writable` in
-`~/.skope/config.json` to a list of literal files or `dir/` prefixes:
+the skope config file to a list of literal files or `dir/` prefixes:
 
 ```json
 { "writable": ["src/", "notebooks/", "pyproject.toml"] }
