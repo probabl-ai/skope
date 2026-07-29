@@ -211,19 +211,16 @@ pub fn resolve_session(paths: &WorkspacePaths, requested: Option<&str>) -> Resul
 }
 
 fn generate_slug() -> String {
-    // Cheap "random" without pulling rand: nanoseconds pick the adjective,
-    // a process-wide counter picks the noun. The counter guarantees that
-    // consecutive `new_now()` calls differ (adjacent noun indices), so an
-    // in-place session switch to a fresh session never collides with the
-    // current one even within the same wall-clock second — which the
-    // second-resolution timestamp prefix alone cannot rule out.
+    // Randomize both words so the first session in every daemon process does
+    // not get the same slug. The counter still varies consecutive sessions
+    // and provides a fallback offset if the OS random source is unavailable.
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SLUG_COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = SLUG_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let now = OffsetDateTime::now_utc();
-    let nanos = now.unix_timestamp_nanos() as u128;
-    let adj = ADJECTIVES[(nanos as usize) % ADJECTIVES.len()];
-    let noun = NOUNS[n % NOUNS.len()];
+    let mut random = [0u8; 2];
+    let _ = getrandom::getrandom(&mut random);
+    let adj = ADJECTIVES[(random[0] as usize + n) % ADJECTIVES.len()];
+    let noun = NOUNS[(random[1] as usize + n) % NOUNS.len()];
     format!("{adj}-{noun}")
 }
 
@@ -495,5 +492,13 @@ mod tests {
         let s = id.as_str();
         assert!(s.len() > "YYYY-MM-DD-HHMMSS-x-y".len(), "got {s}");
         assert!(s.bytes().filter(|b| *b == b'-').count() >= 4);
+    }
+
+    #[test]
+    fn fresh_ids_do_not_always_use_the_first_noun() {
+        let ids: Vec<String> = (0..8)
+            .map(|_| SessionId::new_now().unwrap().to_string())
+            .collect();
+        assert!(ids.iter().any(|id| !id.ends_with("-fox")), "slugs: {ids:?}");
     }
 }
