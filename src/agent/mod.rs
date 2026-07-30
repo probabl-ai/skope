@@ -13,6 +13,7 @@ pub mod doom;
 pub mod env_block;
 pub mod plan_tool;
 pub mod provider;
+pub mod reducer;
 pub mod run;
 pub mod skill_tool;
 pub mod tools;

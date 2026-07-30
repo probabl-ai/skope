@@ -11,6 +11,12 @@ daemon codepath: the bridge is a client that speaks skope's existing
 `Op`/`Event` protocol (`design/03-transport.md`) on one side and MCP
 (JSON-RPC) on the other.
 
+> **Superseded in part.** The tool surface and outcome envelope below were
+> replaced by `design/29-mcp-simple.md` (four tools, three states) with the
+> wire reference in `design/30-mcp-schema.md`. What still holds here: the
+> bridge-is-a-client model, gate semantics, terminal conditions, changeset
+> assembly, and reconnect behavior. Read 29 and 30 before implementing.
+
 ## The mental model: skope *is* the subagent
 
 The "subagent" the host drives is **skope itself** — a long-lived,

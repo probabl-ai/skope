@@ -1,7 +1,7 @@
 //! HTTP/WS handler for localhost TCP connections.
 //!
-//! Tiny hand-rolled HTTP/1.1 server: serves a fixed table of static assets
-//! and upgrades `/ws` to a WebSocket handed to `transport::ws::drive`.
+//! Tiny hand-rolled HTTP/1.1 server: serves static assets, exposes `/mcp`, and
+//! upgrades `/ws` to a WebSocket handed to `transport::ws::drive`.
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha1::{Digest, Sha1};
@@ -12,6 +12,7 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, warn};
 
 use crate::core::Daemon;
+use crate::mcp;
 use crate::transport::ws;
 
 const INDEX_HTML: &[u8] = include_bytes!("../../web/index.html");
@@ -51,11 +52,15 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HEAD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) async fn handle_connection(daemon: Daemon, mut stream: TcpStream) -> Result<()> {
-    let req = tokio::time::timeout(HEAD_READ_TIMEOUT, read_request_head(&mut stream))
+    let req = tokio::time::timeout(HEAD_READ_TIMEOUT, read_request(&mut stream))
         .await
         .context("timed out reading request head")??;
     debug!(method = %req.method, target = %req.target, "http request");
 
+    if req.target == "/mcp" {
+        let response = mcp::handle(&daemon, &req.method, &req.headers, &req.body).await;
+        return write_response(&mut stream, response).await;
+    }
     if req.method != "GET" {
         return write_simple(
             &mut stream,
@@ -79,6 +84,7 @@ struct Request {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
 impl Request {
@@ -90,7 +96,9 @@ impl Request {
     }
 }
 
-async fn read_request_head(stream: &mut TcpStream) -> Result<Request> {
+const MAX_BODY: usize = 1024 * 1024;
+
+async fn read_request(stream: &mut TcpStream) -> Result<Request> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
     loop {
@@ -111,7 +119,25 @@ async fn read_request_head(stream: &mut TcpStream) -> Result<Request> {
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| anyhow!("no header terminator"))?;
     let head = std::str::from_utf8(&buf[..head_end]).context("non-utf8 request head")?;
-    parse_request(head)
+    let mut request = parse_request(head)?;
+    let body_start = head_end + 4;
+    let length = request
+        .header("Content-Length")
+        .unwrap_or("0")
+        .parse::<usize>()
+        .context("invalid Content-Length")?;
+    if length > MAX_BODY {
+        bail!("request body too large");
+    }
+    while buf.len() - body_start < length {
+        let n = stream.read(&mut tmp).await.context("read request body")?;
+        if n == 0 {
+            bail!("connection closed before request body");
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    request.body = buf[body_start..body_start + length].to_vec();
+    Ok(request)
 }
 
 fn parse_request(head: &str) -> Result<Request> {
@@ -142,7 +168,30 @@ fn parse_request(head: &str) -> Result<Request> {
         method,
         target,
         headers,
+        body: Vec::new(),
     })
+}
+
+async fn write_response(stream: &mut TcpStream, response: mcp::Response) -> Result<()> {
+    let reason = match response.status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+        status = response.status,
+        content_type = response.content_type,
+        len = response.body.len(),
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&response.body).await?;
+    stream.shutdown().await.ok();
+    Ok(())
 }
 
 async fn write_static(stream: &mut TcpStream, body: &[u8], content_type: &str) -> Result<()> {
@@ -251,6 +300,7 @@ mod tests {
             req.header("sec-websocket-key"),
             Some("dGhlIHNhbXBsZSBub25jZQ==")
         );
+        assert!(req.body.is_empty());
     }
 
     #[test]

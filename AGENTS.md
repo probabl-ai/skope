@@ -60,7 +60,8 @@ actually diverge from this one.
 
 ## Protocol
 
-- One transport: **WebSocket**. Do not add HTTP/SSE/stdio variants.
+- The daemon exposes WebSocket for skope clients and stateless MCP Streamable
+  HTTP at `/mcp`. Do not add SSE, stdio MCP, or another daemon transport.
 - Message shapes are defined once on the Rust side and mirrored in TS;
   changes go through `design/03-transport.md` first.
 - Any client can issue any op; first response wins for approvals.

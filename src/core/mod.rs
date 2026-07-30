@@ -208,7 +208,12 @@ where
 
     #[cfg(unix)]
     info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");
-    info!(addr = %tcp_addr, "daemon listening (HTTP/WS) — open http://{tcp_addr}/");
+    info!(
+        addr = %tcp_addr,
+        web = %format!("http://{tcp_addr}/"),
+        mcp = %format!("http://{tcp_addr}/mcp"),
+        "daemon listening (Web UI + MCP)"
+    );
 
     // `tokio::select!` does not accept `#[cfg]` on its branches, so the
     // UDS branch (unix-only) forces two versions of the accept loop. The
@@ -252,9 +257,7 @@ where
         let _ = std::fs::remove_file(&sock);
     }
     drop(tcp_listener);
-    // Shut down the *current* kernel — the boot-time `kernel` may have been
-    // replaced by a reset or session switch during the daemon's lifetime.
-    if let Err(e) = daemon.current().kernel().shutdown().await {
+    if let Err(e) = daemon.shutdown().await {
         warn!(error = %e, "kernel shutdown failed");
     }
     Ok(())

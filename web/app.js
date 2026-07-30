@@ -146,6 +146,9 @@ const metrics = {
   approvalsDenied: 0,
   model: null,
 };
+// Latest-request context occupancy arrives separately from cumulative billing
+// counters in AgentTurn entries.
+let contextStatus = null;
 
 // Drawer state: open boolean + active tab ("plan" | "overview" | "debug").
 let drawerOpen = false;
@@ -1585,6 +1588,19 @@ const refreshOverview = () => {
   };
   addRow("model", metrics.model || "—");
   addRow("autonomy", autonomy);
+  if (contextStatus) {
+    const usage = contextStatus.observed_tokens == null
+      ? "—"
+      : `${fmtNum(contextStatus.observed_tokens)} / ${fmtNum(contextStatus.effective_limit_tokens)} (${((contextStatus.usage_ratio || 0) * 100).toFixed(1)}%)${contextStatus.estimated ? " estimated" : ""}`;
+    addRow("context", usage);
+    addRow("rollover", contextStatus.rollover_pending ? "pending" : "clear");
+    addRow(
+      "thresholds",
+      `${(contextStatus.rollover_threshold * 100).toFixed(1)}% rollover · ${(contextStatus.compaction_threshold * 100).toFixed(1)}% compact`,
+    );
+  } else {
+    addRow("context", "—");
+  }
   addRow(
     "tokens",
     metrics.tokensIn || metrics.tokensOut
@@ -2104,7 +2120,9 @@ const handleEvent = (ev) => {
     case "welcome":
       sessionEl.textContent = sessionLabel(ev.session_id);
       currentSessionId = ev.session_id;
+      contextStatus = ev.context || null;
       refreshTitle();
+      refreshOverview();
       if (ev.plan) {
         currentPlan = ev.plan;
         currentPlanWarnings = ev.plan_warnings || [];
@@ -2146,6 +2164,10 @@ const handleEvent = (ev) => {
       break;
     case "agent_provider_response":
       handleDebugResponse(ev);
+      break;
+    case "context_status":
+      contextStatus = ev.context || null;
+      refreshOverview();
       break;
     case "permission_pending":
       // Plan approvals open the modal (Approve / Deny / Edit). Generic
@@ -2375,6 +2397,7 @@ const resetMetrics = () => {
   metrics.approvalsAllowed = 0;
   metrics.approvalsDenied = 0;
   metrics.model = null;
+  contextStatus = null;
 };
 
 // Wipe all transcript-derived UI state. Shared by session_changed and the

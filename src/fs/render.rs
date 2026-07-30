@@ -714,6 +714,29 @@ fn write_entry(out: &mut String, entry: &Entry) {
             );
             out.push_str("</kernel_restarted>\n");
         }
+        EntryKind::ContextReduced { mode, summary, .. } => {
+            let mode = match mode {
+                crate::fs::journal::ContextReductionMode::Rollover => "rollover",
+                crate::fs::journal::ContextReductionMode::EmergencyCompaction => {
+                    "emergency_compaction"
+                }
+            };
+            let _ = writeln!(
+                out,
+                "<context_reduced id=\"{}\" mode=\"{}\">",
+                escape_attr(&entry.id),
+                mode
+            );
+            out.push_str(&escape_text(summary));
+            out.push_str("\n</context_reduced>\n");
+        }
+        EntryKind::SessionHandoff { summary, .. } => {
+            let _ = writeln!(out, "<session_handoff id=\"{}\">", escape_attr(&entry.id));
+            out.push_str(&escape_text(summary));
+            out.push_str("\n</session_handoff>\n");
+        }
+        EntryKind::RolloverPending { .. } => {}
+        EntryKind::RolloverCheckpoint { .. } => {}
     }
 }
 

@@ -1,13 +1,20 @@
 # Transport
 
-One transport: **WebSocket**. All clients connect the same way; multiple clients can attach simultaneously.
+Skope clients use **WebSocket**. MCP consumers use the daemon's stateless
+Streamable HTTP endpoint at `/mcp`. Both run on the same loopback listener;
+multiple clients can attach simultaneously.
 
-## Why WebSocket (not HTTP+SSE, not stdio)
+## Why WebSocket for skope clients
 
 - **Bidirectional in one connection.** Client commands + server events flow through the same socket. Approvals are natural request/response.
 - **One protocol per client.** No "POST for commands + SSE for events" split.
 - **Same wire for every client.** Web UI, VS Code extension, sub-agent host — identical setup.
-- **Cheap to implement.** No header machinery, no reconnect-with-Last-Event-ID semantics.
+- **Cheap to implement.** No header machinery or reconnect-with-Last-Event-ID
+  semantics is needed for the core client protocol.
+
+MCP uses Streamable HTTP because Claude Code and OpenCode already support it.
+The MCP adapter is stateless: it does not expose SSE, assign MCP session ids,
+or keep client cursors. Every request reads the current daemon state.
 
 opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP editor wrappers, TUI in Go, web). Skope's scope is narrower; WebSocket fits.
 
@@ -97,6 +104,9 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 // recipients clear local state and re-send hello + subscribe.
 {"event": "session_list",       "current": "2026-…", "sessions": [{"id": "…", "last_active": "…", "entries": 87, "title": "…"}]}
 {"event": "session_changed",    "session_id": "2026-…-calm-river"}
+// welcome and status include context; this live event updates it after each
+// normal provider request or rollover transition.
+{"event": "context_status", "context": {"model":"openrouter/openai/gpt-5.6", "observed_tokens":12000, "effective_limit_tokens":1031568, "usage_ratio":0.0116, "estimated":false, "rollover_pending":false, "rollover_threshold":0.333333, "compaction_threshold":0.428571}}
 ```
 
 That's the whole protocol. Everything that happens in the agent appears as a `journal_entry` event with the matching JSONL entry as payload.

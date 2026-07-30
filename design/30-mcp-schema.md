@@ -1,0 +1,272 @@
+# MCP wire schema
+
+The complete surface, one part per section. Decisions and rationale live in
+`design/29-mcp-simple.md`; this is the reference you implement and test against.
+
+Four tools, one envelope, three states, and nothing sent to the host.
+
+```
+host (Claude Code, opencode, …)             skope mcp                daemon
+  │  initialize / tools/list / tools/call   ─────────►   pump ──► WS ──► journal
+  │  ◄─── envelope (structuredContent)                    │
+  │                                          (nothing flows the other way)
+```
+
+## 1. Methods
+
+| Direction | Method | Implemented |
+|---|---|---|
+| host → skope | `initialize` | yes |
+| host → skope | `notifications/initialized` | accepted, no-op |
+| host → skope | `ping` | yes → `{}` |
+| host → skope | `tools/list` | yes |
+| host → skope | `tools/call` | yes |
+| host → skope | `notifications/cancelled` | accepted, no-op — no call runs long enough to cancel |
+
+Not implemented — a request returns `-32601`, a notification is ignored:
+`resources/*`, `prompts/*`, `completion/*`, `logging/*`, `roots/*`.
+
+**skope sends nothing to the host.** No `elicitation/create` (deprecated, and
+absent on opencode), no `sampling/createMessage` (deprecated), no
+`notifications/progress` (nothing is in flight long enough to report on), no
+`notifications/tools/list_changed`. Every message on the wire is a host request
+and skope's reply, which is why stdin is a pure request stream and stdout has a
+single writer.
+
+Shutdown is stdin EOF. The bridge exits; the daemon and kernel keep running.
+
+## 2. Handshake
+
+`initialize` result:
+
+```jsonc
+{ "protocolVersion": "2025-06-18",
+  "capabilities": { "tools": { "listChanged": false } },
+  "serverInfo": { "name": "skope", "version": "<CARGO_PKG_VERSION>" },
+  "instructions": "skope is a persistent Python data-science agent on this \
+machine, in one of three states: idle, running, gate. task_start gives it work \
+— call it again for each new task — and waits until there is news: a gate to \
+answer or the run finishing. At a gate, answer with task_resolve (approve, \
+ deny, or edit the plan) or the run stays parked. task_status answers at once \
+with everything readable: state, the pending gate, live jobs, what changed, and \
+the plan with every step's status and result — after a run finishes that is the \
+whole report, so do not ask for logs. A failed step or job brings its own output \
+tail in since.errors[]. task_stop cancels the run, or one job. Long fits run as \
+detached jobs, appear in jobs[], and outlive the run that started them. The \
+kernel and the journal survive restarts of this bridge." }
+```
+
+skope declares **only** `tools`, and reads nothing out of the client's
+capabilities: it never calls back, so there is nothing to negotiate.
+
+## 3. Tools
+
+Every tool declares the same `outputSchema` (§ 4) and returns the envelope in
+`structuredContent`, mirrored as JSON text in `content[0]` for clients that
+ignore structured output.
+
+```jsonc
+[
+ { "name": "task_start",
+   "description": "Give skope work, in words. Call it again for each new task. Returns immediately with state=running; call task_status to see where it got to. Refuses while a run is in flight or a gate is pending.",
+   "inputSchema": { "type": "object", "additionalProperties": false,
+     "required": ["prompt"],
+     "properties": {
+       "prompt": { "type": "string", "description": "What skope should do." } } } },
+
+ { "name": "task_status",
+   "description": "Everything readable, right now: state, the pending gate, live jobs, what changed since your last envelope, and the plan with every step's status and one-line result. After a run finishes this is the whole report — no log fetch needed. Never blocks, never advances anything.",
+   "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} } },
+
+ { "name": "task_resolve",
+   "description": "Answer the pending gate, or the run stays parked. approve continues (on a write gate it allows that tool+scope for the rest of the session); deny refuses it; edit replaces plan.md and re-returns the same gate, still pending. Returns immediately.",
+   "inputSchema": { "type": "object", "additionalProperties": false,
+     "required": ["decision"],
+     "properties": {
+       "decision": { "type": "string", "enum": ["approve", "deny", "edit"] },
+       "plan": { "type": "string", "description": "Replacement plan.md text. Required when decision is edit." } } } },
+
+ { "name": "task_stop",
+   "description": "Cancel the in-flight run, or one detached job by id. Jobs keep running when a run is cancelled; cancelling a job leaves the run alone.",
+   "inputSchema": { "type": "object", "additionalProperties": false,
+     "properties": { "job": { "type": "string", "description": "Job id, e.g. j-01JC…. Omit to cancel the run." } } } }
+]
+```
+
+No tool waits for anything. `task_start` and `task_resolve` return as soon as
+the op is queued; `state` is what the daemon was doing at that moment, and the
+host learns the rest by asking again (§ 6).
+
+### 3.1 Parameter semantics
+
+Four parameters in total. What the schemas can't say — what omission means, and
+what is rejected:
+
+| Param | Tool | Omitted | Notes |
+|---|---|---|---|
+| `prompt` | `start` | rejected | Free text, one task. Not a plan and not a shell command — the agent plans it. Empty or whitespace-only is refused. |
+| `decision` | `resolve` | rejected | `approve` \| `deny` \| `edit`. `edit` is valid on plan gates only; on a write gate it is `isError`. |
+| `plan` | `resolve` | rejected when `decision=edit`, ignored otherwise | Full replacement `plan.md` text, not a patch. Non-terminal: the gate re-opens with the new text, so you still approve or deny. |
+| `job` | `stop` | cancels the run instead | Job id from `jobs[]`. Unknown id is `isError`. Cancelling a job never touches the run; cancelling the run never touches jobs. Every id is unknown until detached jobs land (`design/28` § *Gap 2*). |
+
+No parameter is shared between tools, and none is a number — nothing to tune,
+nothing for a model to guess.
+
+## 4. The envelope
+
+Returned by every tool. `state` and `cursor` are always present; everything else
+appears when it applies — including `plan` and `since`, which are omitted rather
+than sent as empty husks.
+
+```jsonc
+{ "type": "object", "additionalProperties": false,
+  "required": ["state", "cursor"],
+  "properties": {
+
+    "state":  { "type": "string", "enum": ["idle", "running", "gate"] },
+    "cursor": { "type": "string", "description": "Journal entry id this envelope reflects." },
+    "note":   { "type": "string", "description": "Short narration, or why a run ended." },
+    "summary":{ "type": "string", "description": "The agent's closing text. Present only when a run ended in this call." },
+
+    "plan": { "type": "object", "additionalProperties": false,
+      "description": "The report. Mirrors src/plans/types.rs. Absent when the session has no plan yet.",
+      "properties": {
+        "progress": { "type": "string", "description": "e.g. \"2 done · 1 in_progress · 1 planned\"." },
+        "steps": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["id", "status", "question"],
+          "properties": {
+            "id":       { "type": "string", "description": "NN_slug, stable for the plan's life." },
+            "status":   { "type": "string",
+                          "enum": ["planned", "approved", "in_progress", "done", "abandoned"] },
+            "question": { "type": "string", "description": "What the step set out to answer." },
+            "result":   { "type": "string", "description": "One-line outcome, filled when the step is done. This is the report." },
+            "reason":   { "type": "string", "description": "Why the step was abandoned. status=abandoned only." },
+            "refs":     { "type": "array", "items": { "type": "string" },
+                          "description": "Journal entry ids that produced the outcome." },
+            "commit":   { "type": "string", "description": "Short SHA committed on done, when the step changed files." } } } },
+        "markdown": { "type": "string", "description": "The full plan.md text. On task_status replies only." } } },
+
+    "gate": { "type": "object", "additionalProperties": false,
+      "required": ["kind", "tool"],
+      "description": "Present only when state is gate.",
+      "properties": {
+        "kind":  { "type": "string", "enum": ["plan", "write"] },
+        "tool":  { "type": "string", "description": "plan.create | plan.finish | file_create | file_edit | file_delete | file_move | job_run" },
+        "scope": { "type": "string", "description": "Workspace-relative path, or empty for plan gates." },
+        "why":   { "type": "string", "description": "The agent's rationale." },
+        "plan_markdown": { "type": "string", "description": "The full plan.md text you are deciding on. Plan gates only." } } },
+
+    "since": { "type": "object", "additionalProperties": false,
+      "description": "Delta since the envelope this host last received. Empty after a bridge restart.",
+      "properties": {
+        "cells": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["id", "ok"],
+          "properties": { "id": { "type": "string" }, "ok": { "type": "boolean" } } } },
+        "files": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["path", "op"],
+          "properties": { "path": { "type": "string" },
+                          "op":   { "type": "string", "enum": ["create", "edit", "delete", "move"] },
+                          "+":    { "type": "integer", "description": "Lines added." },
+                          "-":    { "type": "integer", "description": "Lines removed." },
+                          "to":   { "type": "string", "description": "Destination path, op=move only." } } } },
+        "jobs":   { "type": "array", "items": { "$ref": "#/$defs/job" } },
+        "errors": { "type": "array", "items": {
+          "type": "object", "additionalProperties": false, "required": ["message"],
+          "properties": { "message": { "type": "string" },
+                          "id":      { "type": "string", "description": "The failing execution, when there is one." },
+                          "tail":    { "type": "string", "description": "Its last ~20 lines, attached automatically." } } } } } },
+
+    "jobs": { "type": "array", "items": { "$ref": "#/$defs/job" },
+              "description": "Detached jobs still alive, plus any that settled since the last envelope." } },
+
+  "$defs": {
+    "job": { "type": "object", "additionalProperties": false,
+      "required": ["id", "state"],
+      "properties": {
+        "id":        { "type": "string", "description": "j-<ulid>." },
+        "script":    { "type": "string" },
+        "state":     { "type": "string",
+                       "enum": ["running", "done", "failed", "cancelled", "unknown"],
+                       "description": "unknown = JobStarted with no JobFinished and a dead pid, i.e. the daemon restarted under it." },
+        "exit":      { "type": ["integer", "null"] },
+        "elapsed_s": { "type": "integer" } } } } }
+```
+
+`jobs[]` is absent until detached jobs land (`design/28` § *Gap 2*); until then
+`task_stop { job }` reports that no such id exists rather than pretending.
+
+`+` and `-` are the literal keys — this envelope is polled, and brevity is the
+point. One field carries a body — `plan.markdown`, on `task_status` replies
+only. Results travel as `plan.steps[].result`, one line each, so a finished run
+needs no log fetch; a *failure* is the exception, and `since.errors[]` brings its
+own tail unasked.
+
+## 5. States
+
+| `state` | Means | Host's move | Refusals |
+|---|---|---|---|
+| `idle` | nothing in flight | read `summary` / `since`, start the next task | `task_resolve` errors |
+| `running` | agent loop working | come back and `task_status` | `task_start`, `task_resolve` error |
+| `gate` | parked on a decision | `task_resolve` | `task_start` errors |
+
+Detached jobs are orthogonal: `jobs[]` may hold running jobs in any state,
+including `idle`.
+
+## 6. Server → host calls
+
+**None.** The bridge is request/response only.
+
+No portable mechanism lets a server reach a host's model, and the spec is moving
+further from one: server-initiated interaction is being replaced by MRTR
+(`resultType: "input_required"` plus a client retry), long work by polled tasks.
+A held call — the one thing whose *return* re-enters a model — blocks the whole
+agent turn on a client that does not background calls, opencode included. And
+the two standard methods that reach a *human* (elicitation, sampling) were
+deprecated in the `2026-07-28` revision, with opencode declaring neither.
+
+So every tool returns at once and `task_status` is the status channel.
+`design/29` § *Callbacks* carries the per-client evidence and the three unbuilt
+options if being told matters more than being able to ask.
+
+## 7. Errors
+
+Tool-level, returned as `isError: true` with a text body so the model can
+recover:
+
+| Condition | Message |
+|---|---|
+| `task_start` while `running` / `gate` | `busy: state=running — call task_status or task_stop` |
+| `task_resolve` with no gate pending | `no gate pending (state=idle)` |
+| `task_resolve edit` without `plan` | `decision=edit requires plan` |
+| `task_resolve` on a write gate with `edit` | `edit applies to plan gates only` |
+| unknown `job` in `task_stop` | `no job with id <id>` |
+| daemon unreachable after reconnect attempts | `skope daemon unreachable — see .skope/daemon.log` |
+
+Protocol-level JSON-RPC errors:
+
+| Code | When |
+|---|---|
+| `-32700` | unparseable line |
+| `-32601` | unknown method on a request |
+| `-32602` | `tools/call` for an unknown tool name |
+
+Everything else is an outcome, not an error: a denied plan, an exhausted turn
+budget, a rate limit, a failed cell, a job exiting non-zero. All arrive as
+`state: "idle"` with `note` and `since.errors[]`.
+
+## 8. Test matrix
+
+One integration case per row, in `tests/mcp_bridge.rs`:
+
+| Case | Asserts |
+|---|---|
+| `initialize` → `tools/list` | 4 tools, each with `inputSchema` + `outputSchema` |
+| `task_start` → plan gate | envelope validates against § 4; `state=gate`; `gate.plan_markdown` non-empty |
+| every tool | answers inside two seconds — the guard against a wait creeping back |
+| `task_resolve approve` | matching `Op` on the wire; envelope advances |
+| `task_resolve edit` without `plan` | `isError`, gate still pending |
+| a gate opens with no call in flight | nothing is written to stdout — the bridge never speaks first |
+| job settles | `jobs[]` shows `done` + `exit`; the citing step carries a `result` |
+| job exits non-zero | `since.errors[]` carries `id` + `tail`, unasked |
+| bridge restart mid-gate | gate re-surfaced, `since` empty, `state` correct |
