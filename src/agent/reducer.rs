@@ -425,14 +425,11 @@ fn write_artifact(dir: &std::path::Path, id: &str, artifact: &Artifact<'_>) -> R
     file.sync_all()?;
     fs::rename(&temp, &target)
         .with_context(|| format!("rename handoff artifact {}", target.display()))?;
-    // Sync the renamed file. Directory syncing is not supported uniformly on
-    // the development platforms, so the portable file durability boundary is
-    // the artifact itself before any journal entry can reference it.
-    OpenOptions::new()
-        .read(true)
-        .open(&target)
-        .with_context(|| format!("open {} after rename", target.display()))?
-        .sync_all()
+    // Directory syncing is not supported uniformly on the development
+    // platforms, so sync the renamed artifact before a journal can reference it.
+    // Keep the write-capable handle: Windows rejects FlushFileBuffers on a
+    // read-only handle.
+    file.sync_all()
         .with_context(|| format!("sync {} after rename", target.display()))
 }
 
@@ -629,6 +626,49 @@ mod tests {
             !state.workspace().handoffs_dir(state.session_id()).exists(),
             "draft must never be applied or persisted alone"
         );
+        state.kernel().shutdown().await.ok();
+    }
+
+    #[tokio::test]
+    async fn successful_reduction_persists_an_artifact() {
+        let Some(state) = state().await else {
+            return;
+        };
+        let provider = Arc::new(Fake {
+            replies: Mutex::new(vec![
+                "draft".into(),
+                "# Objective\n# User Constraints\n# Decisions\n# Completed Work\n# Current State\n# Plan\n# Files and Artifacts\n# Failed Approaches\n# Open Questions\n# Next Action".into(),
+            ]),
+            calls: Mutex::new(Vec::new()),
+            systems: Mutex::new(Vec::new()),
+        });
+        let reduced = reduce(
+            &state,
+            provider,
+            SourceContext {
+                system: "system".into(),
+                messages: vec![user_text("original C")],
+                tools: Vec::new(),
+                plan_injected: false,
+            },
+            ContextReductionMode::Rollover,
+            ContextUsage {
+                observed_tokens: 1,
+                effective_limit: 100_000,
+                estimated: false,
+            },
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+            String::new(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("reduce: {error}"));
+
+        assert!(state
+            .workspace()
+            .session_dir(state.session_id())
+            .join(reduced.artifact)
+            .is_file());
         state.kernel().shutdown().await.ok();
     }
 
