@@ -5,21 +5,91 @@
 //! tool_use + user tool_result pair. Everything else is rendered to XML
 //! and folded into the most recent user message (or wrapped in one).
 //!
-//! Read-family tools (`read`, `glob`, `grep`) and other tools whose
-//! journal entries don't store the full payload reconstruct their
-//! tool_result blocks from the in-memory `ToolCallTrace` list that the
-//! agent run accumulates. The trace is keyed by entry id so we attach
-//! the right XML to the right `tool_use_id`.
+//! Tool calls whose journal entries don't store the full provider payload
+//! reconstruct their tool_result blocks from the in-memory `ToolCallTrace`
+//! list that the agent run accumulates. The trace is keyed by entry id so we
+//! attach the right XML to the right `tool_use_id`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::agent::provider::{Message, MessageBlock, Role};
-use crate::fs::journal::{Entry, EntryKind};
-use crate::fs::render::render_entry;
+use crate::fs::render::render_audit_event;
+use crate::fs::session_log::{
+    AuditEvent, ContextReductionMode, Event as SessionEvent, ValidatedRecord,
+};
 use crate::plans::{Plan, PlanWarning};
 use crate::skills::Skill;
 
 pub const SYSTEM_PROMPT: &str = include_str!("system.md");
+
+/// One V1 audit event and its durable record identity.
+#[derive(Debug, Clone)]
+pub(crate) struct ContextAuditEvent {
+    pub id: String,
+    pub event: AuditEvent,
+}
+
+/// Project validated records into the audit events that form provider context.
+pub(crate) fn records_for_context(records: &[ValidatedRecord]) -> Vec<ContextAuditEvent> {
+    records
+        .iter()
+        .filter_map(|record| match record.event() {
+            SessionEvent::Audit { event, .. } => Some(ContextAuditEvent {
+                id: record.id().to_string(),
+                event: event.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Internal journal rows that preserve provider tool-call grouping without
+/// exposing provider-specific wire formats to the rest of the journal.
+pub(crate) const PROVIDER_BATCH_START: &str = "__skope_provider_batch__";
+pub(crate) const PROVIDER_BATCH_RESULT: &str = "__skope_provider_result__";
+pub(crate) const PROVIDER_BATCH_COMPLETED: &str = "__skope_provider_batch_completed__";
+
+pub(crate) fn provider_batch_start(
+    batch_id: &str,
+    calls: &[(String, String, serde_json::Value)],
+) -> AuditEvent {
+    AuditEvent::ToolCall {
+        tool: PROVIDER_BATCH_START.into(),
+        args: serde_json::json!({
+            "batch_id": batch_id,
+            "calls": calls.iter().map(|(id, name, input)| serde_json::json!({
+                "id": id,
+                "name": name,
+                "input": input,
+            })).collect::<Vec<_>>(),
+        }),
+        result: None,
+    }
+}
+
+pub(crate) fn provider_batch_result(
+    batch_id: &str,
+    tool_id: &str,
+    tool_name: &str,
+    tool_input: &serde_json::Value,
+    primary_entry_id: Option<&str>,
+    content: &str,
+    is_error: bool,
+) -> AuditEvent {
+    AuditEvent::ToolCall {
+        tool: PROVIDER_BATCH_RESULT.into(),
+        args: serde_json::json!({
+            "batch_id": batch_id,
+            "id": tool_id,
+            "name": tool_name,
+            "input": tool_input,
+            "primary_entry_id": primary_entry_id,
+            "content": content,
+            "is_error": is_error,
+        }),
+        result: None,
+    }
+}
 
 /// Prepend the `<env>` workspace-summary block to the very first
 /// user message. Computed once per `run_agent` invocation and reused
@@ -306,8 +376,11 @@ fn render_unchanged_stub(tool_name: &str, key: &str, survivor_id: &str) -> Strin
     format!("<{tool_name}_unchanged same_as=\"{survivor_id}\" key=\"{key}\"/>")
 }
 
-/// Translate a sequence of journal entries into provider messages.
-pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Message> {
+/// Translate V1 audit events into provider messages.
+pub(crate) fn build_messages(
+    entries: &[ContextAuditEvent],
+    traces: &[ToolCallTrace],
+) -> Vec<Message> {
     let out: Vec<Message> = Vec::new();
     let mut pending_user: Vec<MessageBlock> = Vec::new();
 
@@ -318,9 +391,9 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(i, entry)| match &entry.kind {
-            EntryKind::ContextReduced {
-                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+        .find_map(|(i, entry)| match &entry.event {
+            AuditEvent::ContextReduced {
+                mode: ContextReductionMode::EmergencyCompaction,
                 summary,
                 boundary_entry_id,
                 ..
@@ -340,9 +413,9 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
                 .iter()
                 .filter(|entry| {
                     !matches!(
-                        entry.kind,
-                        EntryKind::ContextReduced {
-                            mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                        entry.event,
+                        AuditEvent::ContextReduced {
+                            mode: ContextReductionMode::EmergencyCompaction,
                             ..
                         }
                     )
@@ -356,11 +429,75 @@ pub fn build_messages(entries: &[Entry], traces: &[ToolCallTrace]) -> Vec<Messag
 }
 
 fn build_messages_from(
-    entries: &[Entry],
+    entries: &[ContextAuditEvent],
     traces: &[ToolCallTrace],
     mut out: Vec<Message>,
     mut pending_user: Vec<MessageBlock>,
 ) -> Vec<Message> {
+    #[derive(Default)]
+    struct ProviderBatch {
+        calls: Vec<(String, String, serde_json::Value)>,
+        results: HashMap<String, (String, bool)>,
+    }
+
+    let mut provider_batches: HashMap<String, ProviderBatch> = HashMap::new();
+    let mut batch_start_by_entry: HashMap<&str, String> = HashMap::new();
+    let mut hidden_primary_entries: HashSet<String> = HashSet::new();
+    for entry in entries {
+        let AuditEvent::ToolCall { tool, args, .. } = &entry.event else {
+            continue;
+        };
+        if tool == PROVIDER_BATCH_START {
+            let Some(batch_id) = args.get("batch_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let calls = args
+                .get("calls")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|call| {
+                    Some((
+                        call.get("id")?.as_str()?.to_string(),
+                        call.get("name")?.as_str()?.to_string(),
+                        call.get("input")?.clone(),
+                    ))
+                })
+                .collect();
+            provider_batches.insert(
+                batch_id.to_string(),
+                ProviderBatch {
+                    calls,
+                    results: HashMap::new(),
+                },
+            );
+            batch_start_by_entry.insert(entry.id.as_str(), batch_id.to_string());
+        } else if tool == PROVIDER_BATCH_RESULT {
+            let Some(batch_id) = args.get("batch_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(tool_id) = args.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<tool_result_missing_content>")
+                .to_string();
+            let is_error = args
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if let Some(primary) = args.get("primary_entry_id").and_then(|v| v.as_str()) {
+                hidden_primary_entries.insert(primary.to_string());
+            }
+            provider_batches
+                .entry(batch_id.to_string())
+                .or_default()
+                .results
+                .insert(tool_id.to_string(), (content, is_error));
+        }
+    }
     let mut trace_by_id: HashMap<&str, &ToolCallTrace> = HashMap::new();
     for t in traces {
         trace_by_id.insert(t.entry_id.as_str(), t);
@@ -376,22 +513,86 @@ fn build_messages_from(
     let mut i = 0;
     while i < entries.len() {
         let e = &entries[i];
-        match &e.kind {
-            EntryKind::UserIntent { text } => {
+
+        if let Some(batch_id) = batch_start_by_entry.get(e.id.as_str()) {
+            if let Some(batch) = provider_batches.get(batch_id) {
+                flush_user(&mut out, &mut pending_user);
+                out.push(Message {
+                    role: Role::Assistant,
+                    content: batch
+                        .calls
+                        .iter()
+                        .map(|(id, name, input)| MessageBlock::ToolUse {
+                            id: id.clone(),
+                            name: name.clone(),
+                            input: input.clone(),
+                        })
+                        .collect(),
+                });
+                pending_user.extend(batch.calls.iter().map(|(id, _, _)| {
+                    let (content, is_error) = batch
+                        .results
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| ("<tool_result_pending />".into(), true));
+                    MessageBlock::ToolResult {
+                        tool_use_id: id.clone(),
+                        content,
+                        is_error,
+                    }
+                }));
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(&e.event, AuditEvent::ToolCall { tool, .. } if matches!(
+            tool.as_str(),
+            PROVIDER_BATCH_RESULT | PROVIDER_BATCH_COMPLETED
+        )) || hidden_primary_entries.contains(&e.id)
+        {
+            i += 1;
+            continue;
+        }
+
+        // The provider's id is authoritative for every tool dispatched by the
+        // agent. This must run before the journal-kind match: CellExec has a
+        // synthetic id for user-initiated cells, but a provider cell_run must
+        // use the id Hub gave us so its deferred result can be matched.
+        if let Some(t) = trace_by_id.get(e.id.as_str()) {
+            flush_user(&mut out, &mut pending_user);
+            out.push(Message {
+                role: Role::Assistant,
+                content: vec![MessageBlock::ToolUse {
+                    id: t.tool_use_id.clone(),
+                    name: t.tool_name.clone(),
+                    input: t.tool_input.clone(),
+                }],
+            });
+            pending_user.push(MessageBlock::ToolResult {
+                tool_use_id: t.tool_use_id.clone(),
+                content: t.tool_result_xml.clone(),
+                is_error: t.is_error,
+            });
+            i += 1;
+            continue;
+        }
+
+        match &e.event {
+            AuditEvent::UserIntent { text } => {
                 pending_user.push(MessageBlock::Text { text: text.clone() });
             }
-            EntryKind::AgentText { text } | EntryKind::AgentReasoning { text } => {
+            AuditEvent::AgentText { text } | AuditEvent::AgentReasoning { text } => {
                 flush_user(&mut out, &mut pending_user);
                 out.push(Message {
                     role: Role::Assistant,
                     content: vec![MessageBlock::Text { text: text.clone() }],
                 });
             }
-            EntryKind::CellStarted { .. } => {
+            AuditEvent::CellStarted { .. } => {
                 // The matching cell_exec carries the full code + envelope;
                 // skip the start-marker on its own.
             }
-            EntryKind::CellExec {
+            AuditEvent::CellExec {
                 cell_id,
                 code,
                 envelope,
@@ -408,63 +609,44 @@ fn build_messages_from(
                     }],
                 });
                 // Tool result: render the cell_exec entry as XML.
-                let xml = render_entry(e);
+                let xml = render_audit_event(&e.id, &e.event);
                 pending_user.push(MessageBlock::ToolResult {
                     tool_use_id: tool_use_id_for(cell_id),
                     content: xml,
                     is_error: matches!(
                         envelope.status,
-                        crate::fs::journal::CellStatus::Error
-                            | crate::fs::journal::CellStatus::Aborted
+                        crate::fs::session_log::CellStatus::Error
+                            | crate::fs::session_log::CellStatus::Aborted
                     ),
                 });
             }
-            EntryKind::AgentTurn { .. } => {
+            AuditEvent::AgentTurn { .. } => {
                 // Pure telemetry; not visible to the model.
             }
-            EntryKind::FileRead { .. }
-            | EntryKind::Glob { .. }
-            | EntryKind::Grep { .. }
-            | EntryKind::FileCreated { .. }
-            | EntryKind::FileEdited { .. }
-            | EntryKind::FileDeleted { .. }
-            | EntryKind::FileMoved { .. }
-            | EntryKind::PlanCreated { .. }
-            | EntryKind::PlanUpdated { .. }
-            | EntryKind::PlanFinished { .. }
-            | EntryKind::BacklogAdded { .. }
-            | EntryKind::BacklogDropped { .. }
-            | EntryKind::BacklogRead { .. }
-            | EntryKind::SkillLoaded { .. } => {
-                // These tool calls store summary metadata on the journal
-                // but the full XML lives in the in-memory trace. Rehydrate
-                // the tool_use + tool_result pair if we have the trace;
-                // otherwise fall back to the rendered summary (lossy).
-                if let Some(t) = trace_by_id.get(e.id.as_str()) {
-                    flush_user(&mut out, &mut pending_user);
-                    out.push(Message {
-                        role: Role::Assistant,
-                        content: vec![MessageBlock::ToolUse {
-                            id: t.tool_use_id.clone(),
-                            name: t.tool_name.clone(),
-                            input: t.tool_input.clone(),
-                        }],
-                    });
-                    pending_user.push(MessageBlock::ToolResult {
-                        tool_use_id: t.tool_use_id.clone(),
-                        content: t.tool_result_xml.clone(),
-                        is_error: t.is_error,
-                    });
-                } else {
-                    pending_user.push(MessageBlock::Text {
-                        text: render_entry(e),
-                    });
-                }
+            AuditEvent::FileRead { .. }
+            | AuditEvent::Glob { .. }
+            | AuditEvent::Grep { .. }
+            | AuditEvent::FileCreated { .. }
+            | AuditEvent::FileEdited { .. }
+            | AuditEvent::FileDeleted { .. }
+            | AuditEvent::FileMoved { .. }
+            | AuditEvent::PlanCreated { .. }
+            | AuditEvent::PlanUpdated { .. }
+            | AuditEvent::PlanFinished { .. }
+            | AuditEvent::BacklogAdded { .. }
+            | AuditEvent::BacklogDropped { .. }
+            | AuditEvent::BacklogRead { .. }
+            | AuditEvent::SkillLoaded { .. } => {
+                // Without an active trace, only the rendered journal summary
+                // is available. This is the lossy session-resume fallback.
+                pending_user.push(MessageBlock::Text {
+                    text: render_audit_event(&e.id, &e.event),
+                });
             }
             _ => {
                 // Everything else gets folded into the next user message as XML.
                 pending_user.push(MessageBlock::Text {
-                    text: render_entry(e),
+                    text: render_audit_event(&e.id, &e.event),
                 });
             }
         }
@@ -483,20 +665,19 @@ pub fn tool_use_id_for(cell_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::journal::{CellEnvelope, CellStatus, EntryKind};
+    use crate::fs::session_log::{CellEnvelope, CellStatus};
 
-    fn e(kind: EntryKind) -> Entry {
-        Entry {
-            id: "01TEST".into(),
-            ts: "2026-05-24T00:00:00Z".into(),
-            kind,
+    fn e(event: AuditEvent) -> ContextAuditEvent {
+        ContextAuditEvent {
+            id: uuid::Uuid::now_v7().to_string(),
+            event,
         }
     }
 
     #[test]
     fn user_intent_becomes_user_message() {
         let msgs = build_messages(
-            &[e(EntryKind::UserIntent {
+            &[e(AuditEvent::UserIntent {
                 text: "hello".into(),
             })],
             &[],
@@ -508,25 +689,22 @@ mod tests {
 
     #[test]
     fn emergency_reduction_uses_summary_and_post_boundary_entries() {
-        let old = Entry {
+        let old = ContextAuditEvent {
             id: "old".into(),
-            ts: "t".into(),
-            kind: EntryKind::UserIntent {
+            event: AuditEvent::UserIntent {
                 text: "old context".into(),
             },
         };
-        let boundary = Entry {
+        let boundary = ContextAuditEvent {
             id: "boundary".into(),
-            ts: "t".into(),
-            kind: EntryKind::AgentText {
+            event: AuditEvent::AgentText {
                 text: "old answer".into(),
             },
         };
-        let reduced = Entry {
+        let reduced = ContextAuditEvent {
             id: "reduced".into(),
-            ts: "t".into(),
-            kind: EntryKind::ContextReduced {
-                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+            event: AuditEvent::ContextReduced {
+                mode: ContextReductionMode::EmergencyCompaction,
                 handoff_id: "h".into(),
                 boundary_entry_id: "boundary".into(),
                 artifact: "handoffs/h.json".into(),
@@ -534,10 +712,9 @@ mod tests {
                 successor_session_id: None,
             },
         };
-        let after = Entry {
+        let after = ContextAuditEvent {
             id: "after".into(),
-            ts: "t".into(),
-            kind: EntryKind::UserIntent {
+            event: AuditEvent::UserIntent {
                 text: "new context".into(),
             },
         };
@@ -549,19 +726,93 @@ mod tests {
     }
 
     #[test]
+    fn provider_batch_rebuilds_one_ordered_assistant_turn() {
+        let calls = vec![
+            (
+                "call_a".into(),
+                "read".into(),
+                serde_json::json!({"path": "a"}),
+            ),
+            (
+                "call_b".into(),
+                "glob".into(),
+                serde_json::json!({"pattern": "b"}),
+            ),
+        ];
+        let start = ContextAuditEvent {
+            id: "batch".into(),
+            event: provider_batch_start("batch-1", &calls),
+        };
+        let primary_a = ContextAuditEvent {
+            id: "primary-a".into(),
+            event: AuditEvent::ToolCall {
+                tool: "read".into(),
+                args: serde_json::json!({"path": "a"}),
+                result: None,
+            },
+        };
+        let primary_b = ContextAuditEvent {
+            id: "primary-b".into(),
+            event: AuditEvent::ToolCall {
+                tool: "glob".into(),
+                args: serde_json::json!({"pattern": "b"}),
+                result: None,
+            },
+        };
+        let result_a = ContextAuditEvent {
+            id: "result-a".into(),
+            event: provider_batch_result(
+                "batch-1",
+                "call_a",
+                "read",
+                &calls[0].2,
+                Some("primary-a"),
+                "<read>a</read>",
+                false,
+            ),
+        };
+        let result_b = ContextAuditEvent {
+            id: "result-b".into(),
+            event: provider_batch_result(
+                "batch-1",
+                "call_b",
+                "glob",
+                &calls[1].2,
+                Some("primary-b"),
+                "<glob>b</glob>",
+                false,
+            ),
+        };
+        let messages = build_messages(&[start, primary_a, result_a, primary_b, result_b], &[]);
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(messages[0].role, Role::Assistant));
+        assert!(matches!(messages[1].role, Role::User));
+        assert!(
+            matches!(messages[0].content[0], MessageBlock::ToolUse { ref id, .. } if id == "call_a")
+        );
+        assert!(
+            matches!(messages[0].content[1], MessageBlock::ToolUse { ref id, .. } if id == "call_b")
+        );
+        assert!(
+            matches!(messages[1].content[0], MessageBlock::ToolResult { ref tool_use_id, .. } if tool_use_id == "call_a")
+        );
+        assert!(
+            matches!(messages[1].content[1], MessageBlock::ToolResult { ref tool_use_id, .. } if tool_use_id == "call_b")
+        );
+    }
+
+    #[test]
     fn malformed_emergency_boundary_keeps_the_full_journal_visible() {
-        let original = Entry {
+        let original = ContextAuditEvent {
             id: "original".into(),
-            ts: "t".into(),
-            kind: EntryKind::UserIntent {
+            event: AuditEvent::UserIntent {
                 text: "do not hide this".into(),
             },
         };
-        let malformed = Entry {
+        let malformed = ContextAuditEvent {
             id: "reduced".into(),
-            ts: "t".into(),
-            kind: EntryKind::ContextReduced {
-                mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+            event: AuditEvent::ContextReduced {
+                mode: ContextReductionMode::EmergencyCompaction,
                 handoff_id: "h".into(),
                 boundary_entry_id: "missing".into(),
                 artifact: "handoffs/h.json".into(),
@@ -588,15 +839,15 @@ mod tests {
         };
         let msgs = build_messages(
             &[
-                e(EntryKind::UserIntent {
+                e(AuditEvent::UserIntent {
                     text: "compute".into(),
                 }),
-                e(EntryKind::CellStarted {
+                e(AuditEvent::CellStarted {
                     cell_id: "c1".into(),
                     language: "python".into(),
                     code: "1+1".into(),
                 }),
-                e(EntryKind::CellExec {
+                e(AuditEvent::CellExec {
                     cell_id: "c1".into(),
                     language: "python".into(),
                     code: "1+1".into(),
@@ -618,11 +869,49 @@ mod tests {
     }
 
     #[test]
+    fn traced_cell_exec_preserves_provider_tool_id() {
+        let env = CellEnvelope {
+            status: CellStatus::Ok,
+            stdout: String::new(),
+            stderr: String::new(),
+            duration_ms: Some(1),
+            result: None,
+            introspection: None,
+            displays: Vec::new(),
+        };
+        let entry = e(AuditEvent::CellExec {
+            cell_id: "c1".into(),
+            language: "python".into(),
+            code: "1+1".into(),
+            envelope: Box::new(env),
+        });
+        let trace = ToolCallTrace {
+            entry_id: entry.id.clone(),
+            tool_use_id: "toolu_provider_cell".into(),
+            tool_name: "cell_run".into(),
+            tool_input: serde_json::json!({"code": "1+1"}),
+            tool_result_xml: "<cell_exec/>".into(),
+            is_error: false,
+            superseded: false,
+        };
+
+        let msgs = build_messages(&[entry], &[trace]);
+        assert!(matches!(
+            &msgs[0].content[0],
+            MessageBlock::ToolUse { id, .. } if id == "toolu_provider_cell"
+        ));
+        assert!(matches!(
+            &msgs[1].content[0],
+            MessageBlock::ToolResult { tool_use_id, .. } if tool_use_id == "toolu_provider_cell"
+        ));
+    }
+
+    #[test]
     fn agent_turn_is_not_visible() {
         let msgs = build_messages(
             &[
-                e(EntryKind::UserIntent { text: "hi".into() }),
-                e(EntryKind::AgentTurn {
+                e(AuditEvent::UserIntent { text: "hi".into() }),
+                e(AuditEvent::AgentTurn {
                     model: "m".into(),
                     input_tokens: None,
                     output_tokens: None,
@@ -642,7 +931,7 @@ mod tests {
 
     #[test]
     fn plan_created_rehydrates_from_trace() {
-        let entry = e(EntryKind::PlanCreated {
+        let entry = e(AuditEvent::PlanCreated {
             goal: "x".into(),
             step_count: 1,
             version: 1,
@@ -658,7 +947,7 @@ mod tests {
             superseded: false,
         };
         let msgs = build_messages(
-            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[e(AuditEvent::UserIntent { text: "go".into() }), entry],
             &[trace],
         );
         // user, assistant(tool_use), user(tool_result)
@@ -672,7 +961,7 @@ mod tests {
 
     #[test]
     fn backlog_added_rehydrates_from_trace() {
-        let entry = e(EntryKind::BacklogAdded {
+        let entry = e(AuditEvent::BacklogAdded {
             id: "B1".into(),
             item: "x".into(),
             source: None,
@@ -687,7 +976,7 @@ mod tests {
             superseded: false,
         };
         let msgs = build_messages(
-            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[e(AuditEvent::UserIntent { text: "go".into() }), entry],
             &[trace],
         );
         assert_eq!(msgs.len(), 3);
@@ -700,7 +989,7 @@ mod tests {
         // arm and render as a self-closing <backlog_read/> summary with
         // no tool_result, which caused the model to re-call backlog
         // every turn (doom-loop).
-        let entry = e(EntryKind::BacklogRead {
+        let entry = e(AuditEvent::BacklogRead {
             open: 1,
             dropped: 0,
         });
@@ -716,7 +1005,7 @@ mod tests {
             superseded: false,
         };
         let msgs = build_messages(
-            &[e(EntryKind::UserIntent { text: "go".into() }), entry],
+            &[e(AuditEvent::UserIntent { text: "go".into() }), entry],
             &[trace],
         );
         assert_eq!(msgs.len(), 3);
@@ -729,7 +1018,7 @@ mod tests {
 
     #[test]
     fn file_read_rehydrates_from_trace() {
-        let entry = e(EntryKind::FileRead {
+        let entry = e(AuditEvent::FileRead {
             path: "src/main.rs".into(),
             range_start: None,
             range_end: None,
@@ -747,7 +1036,7 @@ mod tests {
             superseded: false,
         };
         let msgs = build_messages(
-            &[e(EntryKind::UserIntent { text: "hi".into() }), entry],
+            &[e(AuditEvent::UserIntent { text: "hi".into() }), entry],
             &[trace],
         );
         // user, assistant(tool_use), user(tool_result)
@@ -1312,8 +1601,8 @@ mod tests {
     fn file_read_without_trace_falls_back_to_text() {
         let msgs = build_messages(
             &[
-                e(EntryKind::UserIntent { text: "hi".into() }),
-                e(EntryKind::FileRead {
+                e(AuditEvent::UserIntent { text: "hi".into() }),
+                e(AuditEvent::FileRead {
                     path: "src/main.rs".into(),
                     range_start: None,
                     range_end: None,

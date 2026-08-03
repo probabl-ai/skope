@@ -11,7 +11,9 @@ use ulid::Ulid;
 
 use crate::core::session::SessionHandle;
 use crate::core::Daemon;
-use crate::fs::journal::{Entry, PermissionDecisionKind};
+use crate::fs::session_log::{
+    AuditEvent, LogFormat, LogHeader, LogVersion, PermissionDecision, ValidatedRecord,
+};
 use crate::kernel::proto::KernelCommand;
 use crate::permissions::{Autonomy, Decision};
 use crate::transport::proto::{Event, Op, PlanApprovalAction};
@@ -23,9 +25,10 @@ pub enum OpOutcome {
     Send(Vec<Event>),
     /// Install the receiver, then send the replay events followed by `ack`.
     Subscribe {
-        receiver: broadcast::Receiver<Entry>,
+        receiver: broadcast::Receiver<ValidatedRecord>,
         replay: Vec<Event>,
         ack: Event,
+        through_seq: u64,
     },
 }
 
@@ -62,7 +65,10 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                 context: state.context_status(),
             }])
         }
-        Op::Subscribe { from } => subscribe(state, from),
+        Op::Subscribe {
+            session_id,
+            after_seq,
+        } => subscribe(state, session_id, after_seq),
         Op::Append { entry: _ } if state.handoff_in_progress() => {
             OpOutcome::Send(vec![Event::Error {
                 message: "a context handoff is in progress".into(),
@@ -72,8 +78,11 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
         Op::Append { entry } => match state.append(*entry).await {
             Ok(entry) => {
                 debug!(
-                    entry_id = %entry.id,
-                    entry_type = entry.kind.type_name(),
+                    entry_id = %entry.id(),
+                    entry_type = match entry.event() {
+                        crate::fs::session_log::Event::Audit { event, .. } => event.type_name(),
+                        _ => "session_event",
+                    },
                     "appended"
                 );
                 OpOutcome::Send(Vec::new())
@@ -92,7 +101,7 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             session_id: state.session_id().to_string(),
             uptime_ms: state.uptime().as_millis() as u64,
             clients: state.client_count(),
-            entries_in_session: state.read_all().len(),
+            entries_in_session: state.replay_records().map_or(0, |records| records.len()),
             context: state.context_status(),
         }]),
         Op::CellRun {
@@ -167,7 +176,7 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                         Err(e) => {
                             error!(error = %e, "context rollover failed");
                             if let Err(append_err) = s
-                                .append(crate::fs::journal::EntryKind::Error {
+                                .append(AuditEvent::Error {
                                     message: format!("context rollover failed: {e}"),
                                     source: Some("agent".into()),
                                 })
@@ -192,7 +201,7 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
                     // Best-effort: without a journal entry the run dies
                     // invisibly and clients show "agent: running" forever.
                     if let Err(append_err) = target
-                        .append(crate::fs::journal::EntryKind::Error {
+                        .append(AuditEvent::Error {
                             message: format!("agent run failed: {e}"),
                             source: Some("agent".into()),
                         })
@@ -222,10 +231,10 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
             }
             debug!(request_id = %request_id, ?decision, "approve_permission");
             let decision = match decision {
-                PermissionDecisionKind::AllowOnce => Decision::AllowOnce,
-                PermissionDecisionKind::AllowSession => Decision::AllowSession,
-                PermissionDecisionKind::AllowAlways => Decision::AllowAlways,
-                PermissionDecisionKind::Deny => Decision::Deny,
+                PermissionDecision::AllowOnce => Decision::AllowOnce,
+                PermissionDecision::AllowSession => Decision::AllowSession,
+                PermissionDecision::AllowAlways => Decision::AllowAlways,
+                PermissionDecision::Deny => Decision::Deny,
             };
             let delivered = state.prompter().resolve(&request_id, decision);
             if !delivered {
@@ -346,51 +355,68 @@ pub async fn dispatch(daemon: &Daemon, op: Op) -> OpOutcome {
     }
 }
 
-fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
+fn subscribe(state: &SessionHandle, session_id: String, after_seq: Option<u64>) -> OpOutcome {
     // Subscribe BEFORE reading replay so entries appended during replay are
     // not dropped — the broadcast queues them on the receiver.
-    let receiver = state.subscribe();
-    let entries = match state.try_read_all() {
-        Ok(entries) => entries,
+    let receiver = state.subscribe_records();
+    let records = match state.replay_records() {
+        Ok(records) => records,
         Err(e) => {
             warn!(error = %e, "subscribe: read journal failed");
-            return OpOutcome::Send(vec![Event::Error {
-                message: format!("failed to read session journal: {e}"),
-                op: Some("subscribe".into()),
+            return OpOutcome::Send(vec![Event::SessionReplayRejected {
+                session_id,
+                after_seq,
+                reason: "corrupt_log".into(),
             }]);
         }
     };
 
-    let start_idx = match &from {
-        Some(id) => match entries.iter().position(|e| &e.id == id) {
-            Some(pos) => pos + 1,
-            None => {
-                warn!(id = %id, "subscribe: unknown entry id");
-                return OpOutcome::Send(vec![Event::Error {
-                    message: format!("unknown entry id: {id}"),
-                    op: Some("subscribe".into()),
-                }]);
-            }
+    if session_id != state.session_id().to_string() {
+        return OpOutcome::Send(vec![Event::SessionReplayRejected {
+            session_id,
+            after_seq,
+            reason: "session_mismatch".into(),
+        }]);
+    }
+
+    let tail = records.last().map_or(0, |record| record.record().seq.get());
+    if matches!(after_seq, Some(0)) || after_seq.is_some_and(|seq| seq > tail) {
+        warn!(?after_seq, tail, "subscribe: invalid sequence cursor");
+        return OpOutcome::Send(vec![Event::SessionReplayRejected {
+            session_id,
+            after_seq,
+            reason: "invalid_cursor".into(),
+        }]);
+    };
+
+    let mut replay = vec![Event::SessionLogHeader {
+        header: LogHeader {
+            format: LogFormat::SkopeSession,
+            version: LogVersion::V1,
+            session_id: *state.session_id(),
         },
-        None => 0,
+    }];
+    replay.extend(
+        records
+            .iter()
+            .filter(|record| after_seq.is_none_or(|seq| record.record().seq.get() > seq))
+            .map(|record| Event::SessionRecord {
+                session_id: state.session_id().to_string(),
+                record: Box::new(record.record().clone()),
+            }),
+    );
+    let replayed = replay.len() - 1;
+    let ack = Event::SessionReplayComplete {
+        session_id: state.session_id().to_string(),
+        through_seq: tail,
+        replayed,
     };
-    let slice = &entries[start_idx..];
-    let replay: Vec<Event> = slice
-        .iter()
-        .cloned()
-        .map(|entry| Event::JournalEntry {
-            entry: Box::new(entry),
-        })
-        .collect();
-    let ack = Event::Subscribed {
-        from,
-        replayed: replay.len(),
-    };
-    debug!(replayed = replay.len(), "subscribed");
+    debug!(replayed, tail, "subscribed");
     OpOutcome::Subscribe {
         receiver,
         replay,
         ack,
+        through_seq: tail,
     }
 }
 
@@ -398,8 +424,8 @@ fn subscribe(state: &SessionHandle, from: Option<String>) -> OpOutcome {
 mod tests {
     use super::*;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::journal::EntryKind;
     use crate::fs::session::{resolve_session, SessionId, WorkspacePaths};
+    use crate::fs::session_log::{AuditEvent, Event as SessionEvent, SessionLog};
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Gate, PermissionStore};
     use std::env;
@@ -477,7 +503,7 @@ mod tests {
         let out = dispatch(
             &d,
             Op::Append {
-                entry: Box::new(EntryKind::UserIntent { text: "hi".into() }),
+                entry: Box::new(AuditEvent::UserIntent { text: "hi".into() }),
             },
         )
         .await;
@@ -485,7 +511,16 @@ mod tests {
             OpOutcome::Send(events) => assert!(events.is_empty(), "got {events:?}"),
             _ => panic!("expected Send"),
         }
-        assert_eq!(d.current().read_all().len(), 1);
+        assert_eq!(d.current().replay_records().unwrap().len(), 4);
+        let session_log = d.workspace().session_log_file(d.current().session_id());
+        let log = SessionLog::open(&session_log, *d.current().session_id()).unwrap();
+        assert!(matches!(
+            log.replay().unwrap().as_slice(),
+            [.., record] if matches!(record.event(), SessionEvent::Audit {
+                event: AuditEvent::UserIntent { text },
+                ..
+            } if text == "hi")
+        ));
         d.current().kernel().shutdown().await.ok();
     }
 
@@ -498,7 +533,7 @@ mod tests {
         let append = dispatch(
             &d,
             Op::Append {
-                entry: Box::new(EntryKind::UserIntent {
+                entry: Box::new(AuditEvent::UserIntent {
                     text: "race".into(),
                 }),
             },
@@ -535,18 +570,36 @@ mod tests {
             return;
         };
         let s = d.current();
-        s.append(EntryKind::UserIntent { text: "a".into() })
+        s.append(AuditEvent::UserIntent { text: "a".into() })
             .await
             .unwrap();
-        s.append(EntryKind::AgentText { text: "b".into() })
+        s.append(AuditEvent::AgentText { text: "b".into() })
             .await
             .unwrap();
-        let out = dispatch(&d, Op::Subscribe { from: None }).await;
+        let out = dispatch(
+            &d,
+            Op::Subscribe {
+                session_id: d.current().session_id().to_string(),
+                after_seq: None,
+            },
+        )
+        .await;
         match out {
             OpOutcome::Subscribe { replay, ack, .. } => {
-                assert_eq!(replay.len(), 2);
+                assert!(matches!(
+                    replay.first(),
+                    Some(Event::SessionLogHeader { .. })
+                ));
+                assert_eq!(replay.len(), 6);
                 match ack {
-                    Event::Subscribed { replayed, .. } => assert_eq!(replayed, 2),
+                    Event::SessionReplayComplete {
+                        replayed,
+                        through_seq,
+                        ..
+                    } => {
+                        assert_eq!(replayed, 5);
+                        assert_eq!(through_seq, 5);
+                    }
                     other => panic!("unexpected ack: {other:?}"),
                 }
             }
@@ -556,20 +609,23 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn subscribe_from_unknown_id_errors() {
+    async fn subscribe_rejects_invalid_sequence_cursor() {
         let Some(d) = tmp_daemon().await else {
             return;
         };
         let out = dispatch(
             &d,
             Op::Subscribe {
-                from: Some("01NOPE".into()),
+                session_id: d.current().session_id().to_string(),
+                after_seq: Some(99),
             },
         )
         .await;
         match out {
             OpOutcome::Send(events) => match &events[..] {
-                [Event::Error { op, .. }] => assert_eq!(op.as_deref(), Some("subscribe")),
+                [Event::SessionReplayRejected { reason, .. }] => {
+                    assert_eq!(reason, "invalid_cursor")
+                }
                 _ => panic!("unexpected events: {events:?}"),
             },
             _ => panic!("expected Send"),
@@ -607,7 +663,7 @@ mod tests {
         let out = dispatch(
             &d,
             Op::SessionSwitch {
-                session: Some("2026-01-01-000000-nope-nope".into()),
+                session: Some(uuid::Uuid::now_v7().to_string()),
             },
         )
         .await;
@@ -629,7 +685,7 @@ mod tests {
         let Some(d) = tmp_daemon().await else {
             return;
         };
-        let original = d.current().session_id().clone();
+        let original = *d.current().session_id();
         let mut control = d.subscribe_control();
         let out = dispatch(&d, Op::SessionSwitch { session: None }).await;
         assert!(matches!(out, OpOutcome::Send(ref v) if v.is_empty()));
@@ -644,20 +700,30 @@ mod tests {
         }
         // Switching back to the original resumes it: a kernel_restarted
         // banner with reason session_resumed lands in its journal.
-        let _ = resolve_session(d.workspace(), Some(original.as_str())).unwrap();
+        let original_text = original.to_string();
+        let _ = resolve_session(d.workspace(), Some(&original_text)).unwrap();
         dispatch(
             &d,
             Op::SessionSwitch {
-                session: Some(original.as_str().to_string()),
+                session: Some(original_text),
             },
         )
         .await;
         assert_eq!(d.current().session_id(), &original);
         let resumed = d
             .current()
-            .read_all()
+            .replay_records()
+            .unwrap()
             .into_iter()
-            .any(|e| matches!(e.kind, EntryKind::KernelRestarted { .. }));
+            .any(|record| {
+                matches!(
+                    record.event(),
+                    SessionEvent::Audit {
+                        event: AuditEvent::KernelRestarted { .. },
+                        ..
+                    }
+                )
+            });
         assert!(
             resumed,
             "resumed session should record a kernel_restarted entry"

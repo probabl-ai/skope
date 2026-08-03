@@ -10,9 +10,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use ulid::Ulid;
 
-use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent};
+use crate::agent::provider::{
+    Message, MessageBlock, Provider, ProviderCallContext, ProviderError, ProviderEvent,
+};
 use crate::core::SessionHandle;
-use crate::fs::journal::ContextReductionMode;
+use crate::fs::session_log::ContextReductionMode;
 
 pub const ROLLOVER_NUMERATOR: u32 = 1;
 pub const ROLLOVER_DENOMINATOR: u32 = 3;
@@ -292,10 +294,11 @@ pub async fn reduce(
     validate_summary(&final_summary)?;
     let handoff_id = Ulid::new().to_string();
     let artifact = format!("handoffs/{handoff_id}.json");
+    let source_session_id = state.session_id().to_string();
     let record = Artifact {
         schema_version: 1,
         mode,
-        source_session_id: state.session_id().as_str(),
+        source_session_id: &source_session_id,
         successor_session_id: successor,
         handoff_id: &handoff_id,
         boundary_entry_id: &boundary_entry_id,
@@ -364,7 +367,15 @@ async fn reducer_call(
     let (tx, mut rx) = mpsc::channel(32);
     let p = provider.clone();
     let system = system.to_string();
-    let mut task = tokio::spawn(async move { p.stream(&system, messages, Vec::new(), tx).await });
+    let run_id = Ulid::new().to_string();
+    let provider_context = ProviderCallContext {
+        run_id: format!("reducer:{run_id}"),
+        context_id: format!("reducer:{run_id}"),
+    };
+    let mut task = tokio::spawn(async move {
+        p.stream(&provider_context, &system, messages, Vec::new(), tx)
+            .await
+    });
     let mut text = String::new();
     loop {
         tokio::select! {
@@ -456,6 +467,7 @@ mod tests {
         }
         async fn stream(
             &self,
+            _: &ProviderCallContext,
             system: &str,
             messages: Vec<Message>,
             tools: Vec<crate::agent::provider::ToolSpec>,

@@ -14,8 +14,8 @@ use ulid::Ulid;
 use super::{classify_file_err, parse, run_gated, ToolError, ToolOutcome};
 use crate::core::SessionHandle;
 use crate::files::paths::canonicalize_within;
-use crate::fs::journal::{CellStatus, Entry, EntryKind, ScriptStatus};
-use crate::fs::render::render_entry;
+use crate::fs::render::render_audit_event;
+use crate::fs::session_log::{AuditEvent, CellStatus, ScriptStatus};
 use crate::permissions::PermissionRequest;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -102,22 +102,15 @@ pub(super) async fn run_cell_tool(state: &SessionHandle, input: Value) -> Result
 
         let is_error = matches!(envelope.status, CellStatus::Error | CellStatus::Aborted);
 
-        // Render an XML view of the CellExec entry for the model. The
-        // entry itself has already been appended by `session.cell_run`;
-        // we just need a presentation shape here.
-        let render_only = Entry {
-            id: entry_id.clone(),
-            ts: time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| "?".into()),
-            kind: EntryKind::CellExec {
+        let xml = render_audit_event(
+            &entry_id,
+            &AuditEvent::CellExec {
                 cell_id,
                 language: "python".into(),
                 code: code.clone(),
                 envelope: Box::new(envelope),
             },
-        };
-        let xml = render_entry(&render_only);
+        );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
             content: xml,
             is_error,
@@ -212,21 +205,15 @@ pub(super) async fn run_script_tool(state: &SessionHandle, input: Value) -> Resu
             }
         };
         let is_error = !matches!(envelope.status, ScriptStatus::Ok);
-        // Build a render-only Entry mirroring the on-disk one so the
-        // model sees the same XML the journal carries.
-        let render_only = Entry {
-            id: entry_id.clone(),
-            ts: time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| "?".into()),
-            kind: EntryKind::ScriptExec {
+        let xml = render_audit_event(
+            &entry_id,
+            &AuditEvent::ScriptExec {
                 script_id: entry_id.clone(),
                 path: path_rel,
                 args: args.clone(),
                 envelope: Box::new(envelope),
             },
-        };
-        let xml = render_entry(&render_only);
+        );
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome {
             content: xml,
             is_error,

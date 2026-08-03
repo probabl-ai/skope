@@ -7,12 +7,13 @@
 //! - the broadcast channel for live (non-persisted) cell stdout/stderr
 //! - the Python kernel handle (eagerly spawned on session creation)
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tokio::sync::{broadcast, Mutex};
 use tracing::warn;
 
@@ -20,8 +21,11 @@ use crate::agent::Provider;
 use crate::backlog::BacklogStore;
 use crate::config::SkopeConfig;
 use crate::files::ReadCache;
-use crate::fs::journal::{read_all, Entry, EntryKind, JournalWriter, PermissionDecisionKind};
 use crate::fs::session::{SessionId, WorkspacePaths};
+use crate::fs::session_log::{
+    renders::SessionRenders, AuditEvent, EpochId, Event as SessionEvent, KernelBootstrapId,
+    PermissionActor, PermissionDecision, SessionLog, ValidatedRecord,
+};
 use crate::git::GitRepo;
 use crate::kernel::KernelHandle;
 use crate::permissions::{Autonomy, Decision, Gate, GateOutcome, PermissionRequest, Prompter};
@@ -219,7 +223,7 @@ pub enum PermissionOutcome<T> {
 /// Result of `SessionHandle::cell_run`: the assembled envelope plus the
 /// id of the `cell_exec` journal entry the run produced.
 pub struct CellRunResult {
-    pub envelope: crate::fs::journal::CellEnvelope,
+    pub envelope: crate::fs::session_log::CellEnvelope,
     pub entry_id: String,
 }
 
@@ -228,7 +232,7 @@ pub struct CellRunResult {
 /// `script_exec` journal entry the run produced. Returned `None` only
 /// when the supervisor died before emitting a terminal `Done`.
 pub struct ScriptRunResult {
-    pub envelope: crate::fs::journal::ScriptEnvelopeRecord,
+    pub envelope: crate::fs::session_log::ScriptEnvelopeRecord,
     pub entry_id: String,
 }
 
@@ -296,7 +300,7 @@ pub enum LiveEvent {
     /// A pending approval has been resolved (so UIs can drop the card).
     PermissionResolved {
         request_id: String,
-        decision: PermissionDecisionKind,
+        decision: PermissionDecision,
     },
     /// The session autonomy level changed.
     AutonomyChanged {
@@ -355,9 +359,10 @@ pub enum LiveEvent {
 struct Inner {
     session: SessionId,
     workspace: WorkspacePaths,
-    journal_path: PathBuf,
-    writer: Mutex<JournalWriter>,
-    broadcast: broadcast::Sender<Entry>,
+    session_log_path: PathBuf,
+    writer: Mutex<SessionLog>,
+    renders: std::sync::Mutex<SessionRenders>,
+    records: broadcast::Sender<ValidatedRecord>,
     live: broadcast::Sender<LiveEvent>,
     /// The session's Python kernel. Behind an `RwLock` so `Op::KernelReset`
     /// / session switch can swap in a fresh process without rebuilding the
@@ -429,35 +434,100 @@ impl SessionHandle {
         gate: Gate,
         cfg: Arc<SkopeConfig>,
     ) -> Result<Self> {
-        let journal_path = workspace.journal_file(&session);
-        let writer = JournalWriter::for_session(&workspace, &session)?;
+        let session_log_path = workspace.session_log_file(&session);
+        let mut writer = if session_log_path.exists() {
+            SessionLog::open(&session_log_path, session).context("open session log")?
+        } else {
+            SessionLog::create(&session_log_path, session).context("create session log")?
+        };
+        if writer
+            .replay()
+            .context("replay typed session log")?
+            .is_empty()
+        {
+            let epoch_id = EpochId::new();
+            let bootstrap_id = KernelBootstrapId::new();
+            writer.append(SessionEvent::ContextEpochStarted {
+                epoch_id,
+                previous_epoch_id: None,
+            })?;
+            writer.append(SessionEvent::KernelBootstrapStarted {
+                bootstrap_id,
+                epoch_id,
+                clean: true,
+            })?;
+            writer.append(SessionEvent::KernelBootstrapReady { bootstrap_id })?;
+        }
         let context_model = provider
             .as_ref()
             .map(|provider| provider.model().to_string())
             .unwrap_or_else(|| "unknown".into());
         // A completed rollover is terminal for its predecessor. Older
         // journals lack `estimated`, so retain compatibility while scanning.
-        let pending_usage = read_all(&journal_path).ok().and_then(|entries| {
-            let mut pending = None;
-            for entry in entries {
-                match entry.kind {
-                    EntryKind::RolloverPending {
+        let records = writer.replay().context("replay typed session log")?;
+        let pending_usage = records
+            .iter()
+            .fold(None, |pending, record| match record.event() {
+                SessionEvent::Audit { event, .. } => match event {
+                    AuditEvent::RolloverPending {
                         observed_tokens,
                         effective_limit,
                         estimated,
-                    } => {
-                        pending = Some((observed_tokens, effective_limit, estimated));
-                    }
-                    EntryKind::ContextReduced {
-                        mode: crate::fs::journal::ContextReductionMode::Rollover,
+                    } => Some((*observed_tokens, *effective_limit, *estimated)),
+                    AuditEvent::ContextReduced {
+                        mode: crate::fs::session_log::ContextReductionMode::Rollover,
                         ..
-                    } => pending = None,
-                    _ => {}
+                    } => None,
+                    _ => pending,
+                },
+                _ => pending,
+            });
+        let mut cells = HashSet::new();
+        let mut scripts = HashSet::new();
+        for record in records {
+            let SessionEvent::Audit { event, .. } = record.event() else {
+                continue;
+            };
+            match event {
+                AuditEvent::CellStarted { cell_id, .. } => {
+                    cells.insert(cell_id.clone());
                 }
+                AuditEvent::CellExec { cell_id, .. } | AuditEvent::CellAborted { cell_id, .. } => {
+                    cells.remove(cell_id);
+                }
+                AuditEvent::ScriptStarted { script_id, .. } => {
+                    scripts.insert(script_id.clone());
+                }
+                AuditEvent::ScriptExec { script_id, .. }
+                | AuditEvent::ScriptAborted { script_id, .. } => {
+                    scripts.remove(script_id);
+                }
+                _ => {}
             }
-            pending
-        });
-        let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
+        }
+        for cell_id in cells {
+            writer.append(SessionEvent::Audit {
+                execution_id: None,
+                event: AuditEvent::CellAborted {
+                    cell_id,
+                    reason: "daemon restarted before cell completion".into(),
+                },
+            })?;
+        }
+        for script_id in scripts {
+            writer.append(SessionEvent::Audit {
+                execution_id: None,
+                event: AuditEvent::ScriptAborted {
+                    script_id,
+                    reason: "daemon restarted before script completion".into(),
+                },
+            })?;
+        }
+        let mut renders = SessionRenders::default();
+        for record in writer.replay().context("replay typed session log")? {
+            renders.on_record(&record);
+        }
+        let (record_tx, _record_rx) = broadcast::channel::<ValidatedRecord>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
         let plan_path = workspace.plan_file(&session);
@@ -476,9 +546,10 @@ impl SessionHandle {
             inner: Arc::new(Inner {
                 session,
                 workspace,
-                journal_path,
+                session_log_path,
                 writer: Mutex::new(writer),
-                broadcast: tx,
+                renders: std::sync::Mutex::new(renders),
+                records: record_tx,
                 live: live_tx,
                 kernel: std::sync::RwLock::new(kernel),
                 provider: std::sync::Mutex::new(provider),
@@ -607,7 +678,7 @@ impl SessionHandle {
             return Ok(level);
         }
         self.inner.gate.set_autonomy(level);
-        self.append(EntryKind::AutonomyChanged {
+        self.append(AuditEvent::AutonomyChanged {
             from: from.to_string(),
             to: level.to_string(),
         })
@@ -640,12 +711,12 @@ impl SessionHandle {
         match outcome {
             GateOutcome::Allow => Ok(PermissionOutcome::Ran(action().await?)),
             GateOutcome::Deny { reason } => {
-                self.append(EntryKind::PermissionDecision {
+                self.append(AuditEvent::PermissionDecided {
                     request_id: String::new(),
                     tool: req.tool.clone(),
                     scope: req.scope.clone(),
-                    decision: PermissionDecisionKind::Deny,
-                    actor: "auto".into(),
+                    decision: PermissionDecision::Deny,
+                    actor: PermissionActor::Auto,
                 })
                 .await?;
                 Ok(PermissionOutcome::Denied { reason })
@@ -653,7 +724,7 @@ impl SessionHandle {
             GateOutcome::NeedsPrompt => {
                 let pending = self.inner.prompter.request(&req);
                 let request_id = pending.request_id.clone();
-                self.append(EntryKind::PermissionRequest {
+                self.append(AuditEvent::PermissionRequested {
                     request_id: request_id.clone(),
                     tool: req.tool.clone(),
                     scope: req.scope.clone(),
@@ -687,12 +758,12 @@ impl SessionHandle {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .remove(&request_id);
-                        self.append(EntryKind::PermissionDecision {
+                        self.append(AuditEvent::PermissionDecided {
                             request_id: request_id.clone(),
                             tool: req.tool.clone(),
                             scope: req.scope.clone(),
-                            decision: PermissionDecisionKind::Deny,
-                            actor: "auto".into(),
+                            decision: PermissionDecision::Deny,
+                            actor: PermissionActor::Auto,
                         })
                         .await?;
                         // Mirror the resolved path: without this, every
@@ -700,7 +771,7 @@ impl SessionHandle {
                         // card after the prompt is cancelled.
                         self.emit_live(LiveEvent::PermissionResolved {
                             request_id,
-                            decision: PermissionDecisionKind::Deny,
+                            decision: PermissionDecision::Deny,
                         });
                         return Ok(PermissionOutcome::Denied {
                             reason: "approval cancelled".into(),
@@ -708,10 +779,10 @@ impl SessionHandle {
                     }
                 };
                 let kind = match decision {
-                    Decision::AllowOnce => PermissionDecisionKind::AllowOnce,
-                    Decision::AllowSession => PermissionDecisionKind::AllowSession,
-                    Decision::AllowAlways => PermissionDecisionKind::AllowAlways,
-                    Decision::Deny => PermissionDecisionKind::Deny,
+                    Decision::AllowOnce => PermissionDecision::AllowOnce,
+                    Decision::AllowSession => PermissionDecision::AllowSession,
+                    Decision::AllowAlways => PermissionDecision::AllowAlways,
+                    Decision::Deny => PermissionDecision::Deny,
                 };
                 // Persist allow rules before recording the decision so
                 // reloads see them.
@@ -729,12 +800,12 @@ impl SessionHandle {
                     }
                     _ => {}
                 }
-                self.append(EntryKind::PermissionDecision {
+                self.append(AuditEvent::PermissionDecided {
                     request_id: request_id.clone(),
                     tool: req.tool.clone(),
                     scope: req.scope.clone(),
                     decision: kind,
-                    actor: "user".into(),
+                    actor: PermissionActor::User,
                 })
                 .await?;
                 self.inner
@@ -950,7 +1021,7 @@ impl SessionHandle {
     }
 
     pub fn journal_path(&self) -> &Path {
-        &self.inner.journal_path
+        &self.inner.session_log_path
     }
 
     pub fn uptime(&self) -> Duration {
@@ -958,69 +1029,86 @@ impl SessionHandle {
     }
 
     pub fn client_count(&self) -> usize {
-        self.inner.broadcast.receiver_count()
+        self.inner.records.receiver_count()
     }
 
     pub fn next_client_id(&self) -> u64 {
         self.inner.next_client_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Append an entry: write to JSONL under the mutex, then broadcast.
-    pub async fn append(&self, kind: EntryKind) -> Result<Entry> {
-        let entry = Entry::new(kind)?;
-        {
-            let writer = self.inner.writer.lock().await;
-            writer.append(&entry)?;
-        }
-        // Best-effort: the channel may have no receivers, that's fine.
-        let _ = self.inner.broadcast.send(entry.clone());
-        Ok(entry)
+    /// Append one typed event, fold it after sync, then broadcast it.
+    pub async fn append_event(&self, event: SessionEvent) -> Result<ValidatedRecord> {
+        let mut writer = self.inner.writer.lock().await;
+        let record = writer.append(event)?;
+        self.inner
+            .renders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_record(&record);
+        let _ = self.inner.records.send(record.clone());
+        Ok(record)
+    }
+
+    /// Replay validated V1 records without projecting them into legacy entries.
+    pub fn replay_records(&self) -> Result<Vec<ValidatedRecord>> {
+        let log = SessionLog::open(&self.inner.session_log_path, *self.session_id())?;
+        log.replay()
+    }
+
+    /// Current durable context epoch.
+    pub fn active_epoch(&self) -> Option<EpochId> {
+        self.inner
+            .renders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .context()
+            .active_epoch()
+    }
+
+    /// Subscribe to validated V1 records appended after subscription.
+    pub fn subscribe_records(&self) -> broadcast::Receiver<ValidatedRecord> {
+        self.inner.records.subscribe()
+    }
+
+    /// Append one typed audit event.
+    pub async fn append(&self, kind: AuditEvent) -> Result<ValidatedRecord> {
+        self.append_event(SessionEvent::Audit {
+            execution_id: None,
+            event: kind,
+        })
+        .await
     }
 
     /// Append only when the durable journal tail still matches `expected`.
     /// Holding the writer lock across the check and append closes the gap for
     /// dispatches that passed their pre-freeze check before handoff admission.
-    pub async fn append_if_tail(&self, expected: &str, kind: EntryKind) -> Result<Option<Entry>> {
-        let entry = Entry::new(kind)?;
-        let writer = self.inner.writer.lock().await;
-        let matches = read_all(&self.inner.journal_path)?
+    pub async fn append_if_tail(
+        &self,
+        expected: &str,
+        kind: AuditEvent,
+    ) -> Result<Option<ValidatedRecord>> {
+        let mut writer = self.inner.writer.lock().await;
+        let matches = writer
+            .replay()?
             .last()
-            .map(|entry| entry.id.as_str())
+            .map(|record| record.id().to_string())
+            .as_deref()
             == (!expected.is_empty()).then_some(expected);
         if !matches {
             return Ok(None);
         }
-        writer.append(&entry)?;
+        let record = writer.append(SessionEvent::Audit {
+            execution_id: None,
+            event: kind,
+        })?;
+        self.inner
+            .renders
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .on_record(&record);
         drop(writer);
-        let _ = self.inner.broadcast.send(entry.clone());
-        Ok(Some(entry))
-    }
-
-    /// Read the journal from disk, surfacing any I/O/parse error.
-    ///
-    /// Prefer this on paths where a false-empty result would be a
-    /// data-integrity hazard (e.g. client replay on `subscribe`).
-    pub fn try_read_all(&self) -> Result<Vec<Entry>> {
-        read_all(&self.inner.journal_path)
-    }
-
-    /// Read the journal from disk. Returns an empty vec on error (logged).
-    ///
-    /// Lenient variant for non-critical paths (status counts, agent
-    /// context) where treating an unreadable journal as empty is
-    /// acceptable. Use [`Self::try_read_all`] when correctness depends on
-    /// the full history.
-    pub fn read_all(&self) -> Vec<Entry> {
-        read_all(&self.inner.journal_path).unwrap_or_else(|e| {
-            warn!(error = %e, "read journal failed; treating as empty");
-            Vec::new()
-        })
-    }
-
-    /// Subscribe to future entries. Existing entries are not replayed; the
-    /// caller is expected to read them via `read_all` for replay.
-    pub fn subscribe(&self) -> broadcast::Receiver<Entry> {
-        self.inner.broadcast.subscribe()
+        let _ = self.inner.records.send(record.clone());
+        Ok(Some(record))
     }
 
     /// Drive one cell end to end:
@@ -1040,13 +1128,13 @@ impl SessionHandle {
         language: String,
         code: String,
     ) -> Result<Option<CellRunResult>> {
-        use crate::fs::journal::{CellEnvelope, CellStatus, ResultValue};
+        use crate::fs::session_log::{CellEnvelope, CellStatus, ResultValue};
         use crate::kernel::proto::{CellStatusWire, KernelCommand, KernelEnvelope};
         use tokio::sync::broadcast::error::RecvError;
 
         // Append the cell_started entry up front. The kernel will also emit
         // its own `Started` envelope, but the journal truth is the entry.
-        self.append(EntryKind::CellStarted {
+        self.append(AuditEvent::CellStarted {
             cell_id: cell_id.clone(),
             language: language.clone(),
             code: code.clone(),
@@ -1074,7 +1162,7 @@ impl SessionHandle {
         let mut stderr_live = LiveCoalescer::new();
         let mut result: Option<ResultValue> = None;
         let mut introspection: Option<serde_json::Value> = None;
-        let mut displays: Vec<crate::fs::journal::Display> = Vec::new();
+        let mut displays: Vec<crate::fs::session_log::Display> = Vec::new();
         let mut error_text: Option<String> = None;
         let cell_deadline = Instant::now() + cell_timeout;
 
@@ -1121,7 +1209,7 @@ impl SessionHandle {
                                 chunk,
                             });
                         }
-                        self.append(EntryKind::CellAborted {
+                        self.append(AuditEvent::CellAborted {
                             cell_id: cell_id.clone(),
                             reason: format!(
                                 "timeout after {}s",
@@ -1169,7 +1257,7 @@ impl SessionHandle {
                             chunk,
                         });
                     }
-                    self.append(EntryKind::CellAborted {
+                    self.append(AuditEvent::CellAborted {
                         cell_id: cell_id.clone(),
                         reason: "kernel channel closed".into(),
                     })
@@ -1241,7 +1329,7 @@ impl SessionHandle {
                     truncated,
                     ..
                 } => {
-                    displays.push(crate::fs::journal::Display {
+                    displays.push(crate::fs::session_log::Display {
                         mime,
                         data,
                         bytes,
@@ -1270,7 +1358,7 @@ impl SessionHandle {
                             chunk,
                         });
                     }
-                    self.append(EntryKind::CellAborted {
+                    self.append(AuditEvent::CellAborted {
                         cell_id: cell_id.clone(),
                         reason: "kernel exited".into(),
                     })
@@ -1319,7 +1407,7 @@ impl SessionHandle {
                         displays,
                     };
                     let entry = self
-                        .append(EntryKind::CellExec {
+                        .append(AuditEvent::CellExec {
                             cell_id,
                             language,
                             code,
@@ -1328,7 +1416,7 @@ impl SessionHandle {
                         .await?;
                     return Ok(Some(CellRunResult {
                         envelope,
-                        entry_id: entry.id,
+                        entry_id: entry.id().to_string(),
                     }));
                 }
                 _ => {}
@@ -1371,7 +1459,7 @@ impl SessionHandle {
         args: Vec<String>,
         timeout: Duration,
     ) -> Result<Option<ScriptRunResult>> {
-        use crate::fs::journal::{ScriptEnvelopeRecord, ScriptStatus};
+        use crate::fs::session_log::{ScriptEnvelopeRecord, ScriptStatus};
         use crate::scripts::{ScriptHandle, ScriptStatusWire};
         use tokio::sync::broadcast::error::RecvError;
 
@@ -1387,7 +1475,7 @@ impl SessionHandle {
             ScriptHandle::spawn(&python, &workspace_root, path.clone(), args.clone()).await?;
         let script_id = handle.script_id().to_string();
 
-        self.append(EntryKind::ScriptStarted {
+        self.append(AuditEvent::ScriptStarted {
             script_id: script_id.clone(),
             path: path_relative.clone(),
             args: args.clone(),
@@ -1502,7 +1590,7 @@ impl SessionHandle {
                     }
                     // Flush pending live chunks and record an abort.
                     self.flush_script_live(&script_id, &mut stdout_live, &mut stderr_live);
-                    self.append(EntryKind::ScriptAborted {
+                    self.append(AuditEvent::ScriptAborted {
                         script_id: script_id.clone(),
                         reason: "supervisor channel closed".into(),
                     })
@@ -1564,7 +1652,7 @@ impl SessionHandle {
         };
 
         let entry = self
-            .append(EntryKind::ScriptExec {
+            .append(AuditEvent::ScriptExec {
                 script_id: script_id.clone(),
                 path: path_relative,
                 args,
@@ -1573,7 +1661,7 @@ impl SessionHandle {
             .await?;
         Ok(Some(ScriptRunResult {
             envelope,
-            entry_id: entry.id,
+            entry_id: entry.id().to_string(),
         }))
     }
 

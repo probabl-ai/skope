@@ -5,7 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::fs::journal::{Entry, EntryKind, PermissionDecisionKind};
+use crate::fs::session_log::Record;
+use crate::fs::session_log::{AuditEvent, PermissionDecision};
 
 impl Op {
     /// Stable wire-name for the variant.
@@ -34,22 +35,23 @@ impl Op {
 
 /// Client → server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     /// Optional handshake; server replies with `Event::Welcome`.
     Hello {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client: Option<String>,
     },
-    /// Replay the journal (optionally from a known entry id) and subscribe
-    /// to future entries. `from` is exclusive: replay starts after that id.
+    /// Replay the session journal after an optional durable sequence and
+    /// subscribe to future records. `after_seq` is exclusive.
     Subscribe {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<String>,
+        session_id: String,
+        #[serde(default)]
+        after_seq: Option<u64>,
     },
     /// Append a developer-supplied entry. Dev/debug escape hatch while the
     /// agent is not yet emitting entries on the user's behalf.
-    Append { entry: Box<EntryKind> },
+    Append { entry: Box<AuditEvent> },
     /// Liveness probe.
     Ping,
     /// Request server status.
@@ -82,7 +84,7 @@ pub enum Op {
     /// Respond to a pending permission prompt. First response wins.
     ApprovePermission {
         request_id: String,
-        decision: PermissionDecisionKind,
+        decision: PermissionDecision,
     },
     /// Resolve a pending *plan* approval (`plan.create` / `plan.finish`).
     /// Distinct from `ApprovePermission` because plan approvals are a
@@ -139,8 +141,10 @@ impl Event {
         match self {
             Event::Welcome { .. } => "welcome",
             Event::ContextStatus { .. } => "context_status",
-            Event::JournalEntry { .. } => "journal_entry",
-            Event::Subscribed { .. } => "subscribed",
+            Event::SessionLogHeader { .. } => "session_log_header",
+            Event::SessionRecord { .. } => "session_record",
+            Event::SessionReplayComplete { .. } => "session_replay_complete",
+            Event::SessionReplayRejected { .. } => "session_replay_rejected",
             Event::Pong => "pong",
             Event::Status { .. } => "status",
             Event::Error { .. } => "error",
@@ -190,13 +194,25 @@ pub enum Event {
         #[serde(default)]
         context: crate::agent::reducer::ContextStatus,
     },
-    JournalEntry {
-        entry: Box<Entry>,
+    /// Header for an accepted V1 session-log replay.
+    SessionLogHeader {
+        header: crate::fs::session_log::LogHeader,
     },
-    Subscribed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        from: Option<String>,
+    SessionRecord {
+        session_id: String,
+        record: Box<Record>,
+    },
+    /// Accepted replay boundary. Live records follow this event.
+    SessionReplayComplete {
+        session_id: String,
+        through_seq: u64,
         replayed: usize,
+    },
+    /// Subscription was rejected before replaying any records.
+    SessionReplayRejected {
+        session_id: String,
+        after_seq: Option<u64>,
+        reason: String,
     },
     Pong,
     Status {
@@ -299,7 +315,7 @@ pub enum Event {
     /// drop their pending card.
     PermissionResolved {
         request_id: String,
-        decision: PermissionDecisionKind,
+        decision: PermissionDecision,
     },
     /// Broadcast after `Op::SetAutonomy` updates the session level.
     AutonomyChanged {
@@ -362,7 +378,7 @@ pub enum Event {
     },
     /// The client fell behind the server's broadcast and dropped frames.
     /// `stream` is `"journal"` for missed journal entries (caller should
-    /// re-`Subscribe { from: last_seen_id }`) or `"live"` for missed
+    /// re-`Subscribe { after_seq: last_seen_seq }`) or `"live"` for missed
     /// non-persisted live events (no replay available — journal entries
     /// will follow with the durable record). `skipped` is how many
     /// frames were lost.
@@ -513,12 +529,16 @@ mod tests {
             Op::Hello {
                 client: Some("cli".into()),
             },
-            Op::Subscribe { from: None },
             Op::Subscribe {
-                from: Some("01J...".into()),
+                session_id: "019...".into(),
+                after_seq: None,
+            },
+            Op::Subscribe {
+                session_id: "019...".into(),
+                after_seq: Some(41),
             },
             Op::Append {
-                entry: Box::new(EntryKind::UserIntent { text: "hi".into() }),
+                entry: Box::new(AuditEvent::UserIntent { text: "hi".into() }),
             },
             Op::Ping,
             Op::Status,
@@ -674,8 +694,9 @@ mod tests {
                 backlog_warnings: Vec::new(),
                 context: crate::agent::reducer::ContextStatus::default(),
             },
-            Event::Subscribed {
-                from: None,
+            Event::SessionReplayComplete {
+                session_id: "s".into(),
+                through_seq: 0,
                 replayed: 0,
             },
             Event::Pong,
@@ -703,6 +724,24 @@ mod tests {
     fn op_uses_op_discriminator() {
         let s = serde_json::to_string(&Op::Ping).unwrap();
         assert!(s.contains("\"op\":\"ping\""), "got {s}");
+    }
+
+    #[test]
+    fn subscribe_uses_sequence_cursor_and_rejects_legacy_from() {
+        let op: Op =
+            serde_json::from_str(r#"{"op":"subscribe","session_id":"s","after_seq":41}"#).unwrap();
+        assert_eq!(
+            op,
+            Op::Subscribe {
+                session_id: "s".into(),
+                after_seq: Some(41),
+            }
+        );
+
+        assert!(serde_json::from_str::<Op>(
+            r#"{"op":"subscribe","session_id":"s","from":"01J..."}"#
+        )
+        .is_err());
     }
 
     #[test]

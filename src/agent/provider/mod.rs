@@ -63,6 +63,14 @@ pub struct ToolSpec {
     pub input_schema: serde_json::Value,
 }
 
+/// Identity carried with one provider turn. `run_id` identifies one top-level
+/// task; `context_id` identifies the live provider-context generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderCallContext {
+    pub run_id: String,
+    pub context_id: String,
+}
+
 /// One streaming event from the provider. The agent loop consumes these and
 /// turns them into journal entries / WS events.
 #[derive(Debug, Clone)]
@@ -259,6 +267,7 @@ pub trait Provider: Send + Sync {
 
     async fn stream(
         &self,
+        context: &ProviderCallContext,
         system: &str,
         messages: Vec<Message>,
         tools: Vec<ToolSpec>,

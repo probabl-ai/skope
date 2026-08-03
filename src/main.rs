@@ -16,7 +16,6 @@ use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::WorkspacePaths;
 use skope::kernel::PythonPath;
 use skope::permissions::Autonomy;
-use skope::tui::{self, SpawnOptions, TuiArgs};
 
 /// skope — LLM-native sandboxed Python session with a plan-first agent.
 #[derive(Debug, Parser)]
@@ -47,9 +46,6 @@ enum Command {
     Version,
     /// Run the per-workspace daemon (UDS WebSocket server).
     Daemon(DaemonArgs),
-    /// Open a terminal client against a running daemon (see
-    /// `design/24-tui.md`).
-    Tui(TuiCliArgs),
     /// Authenticate against a remote LLM provider.
     Login(LoginArgs),
 }
@@ -78,67 +74,6 @@ struct LoginArgs {
     /// Custom provider model id.
     #[arg(long)]
     model: Option<String>,
-}
-
-#[derive(Debug, clap::Args)]
-struct TuiCliArgs {
-    /// Workspace root. Defaults to the current directory.
-    #[arg(long)]
-    workspace: Option<PathBuf>,
-
-    /// Force TCP connection to this address; skips lock-file discovery
-    /// and auto-spawn.
-    #[arg(long)]
-    addr: Option<std::net::SocketAddr>,
-
-    /// Disable ANSI styling (useful when piping output).
-    #[arg(long)]
-    no_color: bool,
-
-    /// Refuse to auto-spawn a daemon when none is running.
-    #[arg(long)]
-    no_spawn: bool,
-
-    #[command(flatten)]
-    spawn: SpawnCliArgs,
-
-    /// Initial autonomy level (`L2` or `L3`) for the auto-spawned daemon.
-    #[arg(long)]
-    autonomy: Option<String>,
-
-    /// Enable debug logging in the auto-spawned daemon.
-    #[arg(long)]
-    debug: bool,
-}
-
-/// Settings shared by clients that may auto-spawn a daemon.
-#[derive(Debug, clap::Args)]
-struct SpawnCliArgs {
-    /// Reuse an existing session by id for the auto-spawned daemon.
-    #[arg(long)]
-    session: Option<String>,
-
-    /// Python interpreter for the auto-spawned daemon.
-    #[arg(long)]
-    python: Option<PathBuf>,
-
-    /// Exact HTTP/WebSocket bind address for the auto-spawned daemon.
-    /// Defaults to 127.0.0.1:0 (an OS-selected port).
-    #[arg(long)]
-    http: Option<std::net::SocketAddr>,
-
-    /// LLM model id for the auto-spawned daemon.
-    #[arg(long)]
-    model: Option<String>,
-
-    /// LLM provider for the auto-spawned daemon.
-    /// One of `probabl`, `anthropic`, `openai-subscription`, `openai`, `custom`.
-    #[arg(long)]
-    provider: Option<String>,
-
-    /// Override the chosen provider's API base URL.
-    #[arg(long)]
-    base_url: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -201,17 +136,6 @@ fn main() -> Result<()> {
         Some(Command::Daemon(args)) => {
             init_tracing(args.debug);
             run_daemon(args)
-        }
-        Some(Command::Tui(args)) => {
-            // The TUI runs in alt-screen mode and owns the terminal —
-            // any stray tracing output corrupts the display. Don't
-            // install a global subscriber unless `SKOPE_LOG` is set
-            // (advanced debugging only; the user is on their own
-            // re-routing output then).
-            if std::env::var_os("SKOPE_LOG").is_some() {
-                init_tracing_at("warn");
-            }
-            run_tui(args)
         }
         Some(Command::Login(args)) => {
             init_tracing(false);
@@ -393,37 +317,6 @@ fn provider_label(kind: ProviderKind) -> &'static str {
     }
 }
 
-fn run_tui(args: TuiCliArgs) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("build tokio runtime")?;
-    runtime.block_on(tui::run(TuiArgs {
-        workspace: args.workspace,
-        addr: args.addr,
-        no_color: args.no_color,
-        no_spawn: args.no_spawn,
-        spawn: args.spawn.into_options(args.autonomy, args.debug),
-    }))
-}
-
-impl SpawnCliArgs {
-    fn into_options(self, autonomy: Option<String>, debug: bool) -> SpawnOptions {
-        SpawnOptions {
-            session: self.session,
-            python: self.python,
-            http: self.http,
-            model: self.model,
-            provider: self.provider,
-            base_url: self.base_url,
-            autonomy,
-            debug,
-            config_home: None,
-            binary: None,
-        }
-    }
-}
-
 fn init_tracing(debug: bool) {
     init_tracing_at(if debug { "debug" } else { "info" });
 }
@@ -450,7 +343,8 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
         .context("resolve daemon session")?;
     info!(session = %session, "session ready");
 
-    let daemon_lock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    let session_text = session.to_string();
+    let daemon_lock = acquire(&paths, &session_text).context("acquire daemon lock")?;
     let sock = daemon_lock.sock().to_path_buf();
     info!(sock = %sock.display(), "lock acquired");
 

@@ -106,8 +106,8 @@ let activeCellId = null;
 let agentRunning = false;
 // Current session id (for the picker's active marker + the tab title).
 let currentSessionId = null;
-// Last journal entry id seen (reserved for resume; v0 replays from null).
-let lastEntryId = null;
+// Last durable sequence seen. The reconnect cursor is exclusive.
+let lastSequence = null;
 // Sessions delivered by the most recent session_list reply.
 let sessionsCache = [];
 let sessionPopOpen = false;
@@ -2118,6 +2118,10 @@ const handleDebugResponse = (ev) => {
 const handleEvent = (ev) => {
   switch (ev.event) {
     case "welcome":
+      // Keep an existing transcript only when reconnecting to the same
+      // session. A restarted daemon may have selected a different one.
+      const continuingSession = currentSessionId === ev.session_id;
+      if (!continuingSession) clearSessionUi();
       sessionEl.textContent = sessionLabel(ev.session_id);
       currentSessionId = ev.session_id;
       contextStatus = ev.context || null;
@@ -2135,10 +2139,17 @@ const handleEvent = (ev) => {
         updateBacklogIndicator();
         if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
       }
+      send({
+        op: "subscribe",
+        session_id: ev.session_id,
+        after_seq: continuingSession ? lastSequence : null,
+      });
       break;
-    case "journal_entry":
-      if (ev.entry && ev.entry.id) lastEntryId = ev.entry.id;
-      renderEntry(ev.entry);
+    case "session_record":
+      if (ev.record && Number.isSafeInteger(ev.record.seq)) {
+        lastSequence = ev.record.seq;
+      }
+      renderEntry(ev.record);
       refreshOverview();
       break;
     case "cell_stdout":
@@ -2214,7 +2225,11 @@ const handleEvent = (ev) => {
       if (drawerOpen && drawerTab === "backlog") renderBacklogBody();
       if (drawerOpen) updateDrawerSummary();
       break;
-    case "subscribed":
+    case "session_log_header":
+    case "session_replay_complete":
+      break;
+    case "session_replay_rejected":
+      showToast(`subscribe: ${ev.reason}`);
       break;
     case "session_list":
       sessionsCache = ev.sessions || [];
@@ -2430,12 +2445,11 @@ const clearSessionUi = () => {
   debugListEl.replaceChildren();
   debugCallCount = 0;
   if (drawerOpen) updateDrawerSummary();
-  lastEntryId = null;
+  lastSequence = null;
 };
 
 const bootstrap = () => {
   send({ op: "hello", client: "web" });
-  send({ op: "subscribe", from: null });
 };
 
 // --- ws lifecycle -------------------------------------------------------
@@ -2445,9 +2459,6 @@ const connect = () => {
   socket = new WebSocket(wsUrl());
   socket.onopen = () => {
     setStatus("connected");
-    // Clear before (re)subscribing so a reconnect replay doesn't duplicate
-    // the transcript or double-count metrics (v0 replays from null).
-    clearSessionUi();
     bootstrap();
   };
   socket.onmessage = (m) => {
@@ -2460,7 +2471,7 @@ const connect = () => {
   socket.onclose = () => {
     setStatus("disconnected");
     // Drop journal-derived running state; the replay on reconnect rebuilds
-    // it from `subscribe { from: null }`.
+    // it from the sequence-based subscription replay.
     runningCells.clear();
     agentRunningInferred = false;
     setRunning({ cell: null, agent: false });

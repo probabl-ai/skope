@@ -18,7 +18,7 @@ use crate::agent::provider::ToolSpec;
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
 use crate::files::FileError;
-use crate::fs::journal::{EntryKind, GitCommitKind};
+use crate::fs::session_log::{AuditEvent, GitCommitKind};
 use crate::permissions::PermissionRequest;
 
 mod files;
@@ -395,14 +395,14 @@ pub async fn dispatch(state: &SessionHandle, name: &str, input: Value) -> Result
             serde_json::json!({ "content": outcome.content })
         };
         let entry = state
-            .append(EntryKind::ToolCall {
+            .append(AuditEvent::ToolCall {
                 tool: name.to_string(),
                 args: raw_input,
                 result: Some(result_json),
             })
             .await
             .ok();
-        outcome.entry_id = entry.map(|e| e.id);
+        outcome.entry_id = entry.map(|e| e.id().to_string());
     }
     Ok(outcome)
 }
@@ -720,8 +720,8 @@ mod tests {
         .unwrap();
         assert!(!outcome.is_error, "got: {}", outcome.content);
         assert!(outcome.entry_id.is_some());
-        assert!(outcome.content.contains("<script_exec"));
-        assert!(outcome.content.contains("status=\"ok\""));
+        assert!(outcome.content.contains("type=\"script_exec\""));
+        assert!(outcome.content.contains("\"status\":\"ok\""));
         assert!(outcome.content.contains("hi from script"));
         s.kernel().shutdown().await.ok();
     }
@@ -833,7 +833,7 @@ mod tests {
         // The script was killed by the daemon's deadline.
         assert!(outcome.is_error);
         assert!(
-            outcome.content.contains("status=\"timed_out\""),
+            outcome.content.contains("\"status\":\"timed_out\""),
             "got: {}",
             outcome.content
         );

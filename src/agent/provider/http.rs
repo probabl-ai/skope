@@ -141,6 +141,44 @@ pub(crate) fn rate_limit_from_error_value(
     })
 }
 
+/// Classify an error object received after an HTTP 200 stream has started.
+/// Gateways commonly use the same envelope for transient upstream failures,
+/// so do not make every in-stream error permanent by default.
+pub(crate) fn classify_stream_error_value(value: &serde_json::Value) -> ProviderError {
+    let error = value.get("error").unwrap_or(value);
+    if let Some(info) = rate_limit_from_error_value(error, unix_now()) {
+        let is_limit = matches!(
+            info.kind.as_deref(),
+            Some(
+                "usage_limit_reached"
+                    | "rate_limit_error"
+                    | "rate_limit_exceeded"
+                    | "insufficient_quota"
+            )
+        ) || info.resets_at.is_some();
+        if is_limit {
+            return ProviderError::RateLimited(info);
+        }
+    }
+    let kind = error
+        .get("type")
+        .and_then(|value| value.as_str())
+        .or_else(|| error.get("code").and_then(|value| value.as_str()))
+        .unwrap_or("");
+    let message = error
+        .get("message")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown provider error");
+    if matches!(
+        kind,
+        "server_error" | "internal_server_error" | "temporarily_unavailable" | "overloaded"
+    ) {
+        ProviderError::Transient(message.to_string())
+    } else {
+        ProviderError::Permanent(message.to_string())
+    }
+}
+
 /// `Retry-After`: integer seconds, or an HTTP-date. A date in the past
 /// maps to a zero wait.
 pub(crate) fn parse_retry_after(headers: &HeaderMap, now_unix: u64) -> Option<std::time::Duration> {

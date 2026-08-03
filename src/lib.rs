@@ -24,4 +24,3 @@ pub mod skills;
 pub mod snapshots;
 pub mod store;
 pub mod transport;
-pub mod tui;

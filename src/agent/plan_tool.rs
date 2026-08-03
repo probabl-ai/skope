@@ -35,7 +35,7 @@ use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
 use crate::core::session::{LiveEvent, PermissionOutcome};
 use crate::core::SessionHandle;
-use crate::fs::journal::{EntryKind, GitCommitKind, GitCommitOutcome};
+use crate::fs::session_log::{AuditEvent, GitCommitKind, GitCommitOutcome};
 use crate::git::{commit_msg, hooks, CommitOutcome, GitRepo};
 use crate::permissions::{Autonomy, PermissionRequest};
 use crate::plans::{Plan, PlanStep, PlanStoreError, StepStatus};
@@ -327,7 +327,7 @@ async fn run_create(
         }
 
         let entry = state_for_action
-            .append(EntryKind::PlanCreated {
+            .append(AuditEvent::PlanCreated {
                 goal: goal.clone(),
                 step_count: steps.len(),
                 version,
@@ -361,7 +361,11 @@ async fn run_create(
             folded_attr,
             xml_escape(&goal),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
 
     match state.run_with_permission(req, action).await? {
@@ -616,7 +620,7 @@ async fn run_update(
     }
 
     let entry = state
-        .append(EntryKind::PlanUpdated {
+        .append(AuditEvent::PlanUpdated {
             step_id: step_id.clone(),
             from,
             to: new_status.as_str().into(),
@@ -632,7 +636,7 @@ async fn run_update(
     // next-turn context replay.
     if let Some(outcome) = sync_outcome.clone() {
         let _ = state
-            .append(EntryKind::GitCommit {
+            .append(AuditEvent::GitCommit {
                 kind: GitCommitKind::Sync,
                 step_id: step_id.clone(),
                 outcome,
@@ -641,7 +645,7 @@ async fn run_update(
     }
     if let Some(outcome) = step_outcome.clone() {
         let _ = state
-            .append(EntryKind::GitCommit {
+            .append(AuditEvent::GitCommit {
                 kind: GitCommitKind::Step,
                 step_id: step_id.clone(),
                 outcome,
@@ -679,7 +683,11 @@ async fn run_update(
             body,
         )
     };
-    Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
+    Ok(ToolOutcome::ok(
+        xml,
+        doom,
+        entry.map(|e| e.id().to_string()),
+    ))
 }
 
 /// Append a `GitCommitFailed` journal entry, broadcast the (unchanged)
@@ -696,7 +704,7 @@ async fn commit_failed(
     doom: String,
 ) -> Result<ToolOutcome> {
     let _ = state
-        .append(EntryKind::GitCommitFailed {
+        .append(AuditEvent::GitCommitFailed {
             kind,
             step_id: step_id.to_string(),
             reason: reason.into(),
@@ -915,7 +923,7 @@ async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcom
             return Ok(ToolOutcome::err(plan_store_err(e), doom_for_action.clone()));
         }
         let entry = state_for_action
-            .append(EntryKind::PlanFinished {
+            .append(AuditEvent::PlanFinished {
                 summary: summary_clone.clone(),
             })
             .await
@@ -925,7 +933,11 @@ async fn run_finish(state: &SessionHandle, summary: String) -> Result<ToolOutcom
             "<plan_finished><summary>{}</summary></plan_finished>",
             xml_escape(&summary_clone),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     match state.run_with_permission(req, action).await? {
         PermissionOutcome::Ran(o) => Ok(o),
@@ -1172,8 +1184,8 @@ mod tests {
     // --- end-to-end run_update transition tests -------------------------
 
     use crate::fs::daemon::bootstrap;
-    use crate::fs::journal::EntryKind as J;
     use crate::fs::session::{SessionId, WorkspacePaths};
+    use crate::fs::session_log::Event as SessionEvent;
     use crate::kernel::{find_python, KernelHandle};
     use crate::permissions::{Autonomy as Aut, Gate, PermissionStore};
     use crate::plans::Plan;
@@ -1232,10 +1244,16 @@ mod tests {
         state.plan_store().save(&plan).unwrap();
     }
 
-    async fn read_session_journal(state: &SessionHandle) -> Vec<J> {
-        let path = state.workspace().journal_file(state.session_id());
-        let entries = crate::fs::journal::read_all(&path).unwrap_or_default();
-        entries.into_iter().map(|e| e.kind).collect()
+    fn read_session_audit_events(state: &SessionHandle) -> Vec<AuditEvent> {
+        state
+            .replay_records()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|record| match record.event() {
+                SessionEvent::Audit { event, .. } => Some(event.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1280,11 +1298,11 @@ mod tests {
         assert!(!plan.step("01_x").unwrap().commit_sha.is_empty());
 
         // Journal carries a GitCommit::Committed entry.
-        let kinds = read_session_journal(&state).await;
+        let kinds = read_session_audit_events(&state);
         assert!(
             kinds.iter().any(|k| matches!(
                 k,
-                J::GitCommit {
+                AuditEvent::GitCommit {
                     kind: GitCommitKind::Step,
                     outcome: GitCommitOutcome::Committed { .. },
                     ..
@@ -1332,11 +1350,11 @@ mod tests {
         assert!(plan.step("02_cell").unwrap().commit_sha.is_empty());
 
         // Journal carries GitCommit { outcome: Clean }.
-        let kinds = read_session_journal(&state).await;
+        let kinds = read_session_audit_events(&state);
         assert!(
             kinds.iter().any(|k| matches!(
                 k,
-                J::GitCommit {
+                AuditEvent::GitCommit {
                     kind: GitCommitKind::Step,
                     outcome: GitCommitOutcome::Clean,
                     ..
@@ -1419,11 +1437,11 @@ mod tests {
         assert_eq!(plan.step("04_brk").unwrap().status, StepStatus::InProgress);
 
         // Journal carries a GitCommitFailed entry.
-        let kinds = read_session_journal(&state).await;
+        let kinds = read_session_audit_events(&state);
         assert!(
             kinds.iter().any(|k| matches!(
                 k,
-                J::GitCommitFailed {
+                AuditEvent::GitCommitFailed {
                     kind: GitCommitKind::Step,
                     ..
                 }
@@ -1439,7 +1457,7 @@ mod tests {
     fn git_commit_outcome_serde_roundtrip() {
         // The new shape uses an internally-tagged enum on `result`.
         // Verify both variants survive a roundtrip through serde.
-        let committed = J::GitCommit {
+        let committed = AuditEvent::GitCommit {
             kind: GitCommitKind::Step,
             step_id: "01_x".into(),
             outcome: GitCommitOutcome::Committed {
@@ -1449,14 +1467,14 @@ mod tests {
                 files: vec!["src/loader.py".into()],
             },
         };
-        let clean = J::GitCommit {
+        let clean = AuditEvent::GitCommit {
             kind: GitCommitKind::Step,
             step_id: "02_cell".into(),
             outcome: GitCommitOutcome::Clean,
         };
         for value in [committed, clean] {
             let json = serde_json::to_string(&value).unwrap();
-            let back: J = serde_json::from_str(&json).unwrap();
+            let back: AuditEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(value, back, "roundtrip mismatch for {json}");
         }
     }

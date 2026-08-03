@@ -16,7 +16,7 @@ use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 
 use crate::agent::context::{
-    build_messages, inject_env_block, inject_plan, inject_skill_summaries,
+    build_messages, inject_env_block, inject_plan, inject_skill_summaries, records_for_context,
 };
 use crate::agent::env_block::render_env_block;
 use crate::agent::reducer::{self, SourceContext};
@@ -24,8 +24,8 @@ use crate::agent::tools::registry;
 use crate::config::SkopeConfig;
 use crate::core::session::{LiveEvent, SessionHandle};
 use crate::fs::daemon::LockFile;
-use crate::fs::journal::{EntryKind, KernelRestartReason};
 use crate::fs::session::{resolve_session, SessionId, WorkspacePaths};
+use crate::fs::session_log::{AuditEvent, ContextReductionMode, KernelRestartReason};
 use crate::kernel::KernelHandle;
 use crate::kernel::PythonPath;
 use crate::permissions::{Gate, PermissionStore};
@@ -169,7 +169,7 @@ impl Daemon {
         }
 
         state
-            .append(EntryKind::KernelRestarted {
+            .append(AuditEvent::KernelRestarted {
                 reason: KernelRestartReason::UserRequested,
                 old_pid: Some(old_pid),
                 new_pid,
@@ -229,7 +229,7 @@ impl Daemon {
         let gate = Gate::new(store, old.autonomy());
         let new = match SessionHandle::new(
             self.inner.workspace.clone(),
-            session.clone(),
+            session,
             kernel.clone(),
             old.provider(),
             gate,
@@ -265,7 +265,7 @@ impl Daemon {
         // A resumed session's journal shows stale cells; record the restart
         // banner so both clients render it after replay.
         if resumed {
-            new.append(EntryKind::KernelRestarted {
+            new.append(AuditEvent::KernelRestarted {
                 reason: KernelRestartReason::SessionResumed,
                 old_pid: None,
                 new_pid,
@@ -283,9 +283,11 @@ impl Daemon {
             .write()
             .unwrap_or_else(|p| p.into_inner()) = new;
 
-        if let Err(e) =
-            LockFile::update_session(&self.inner.workspace, session.as_str(), self.inner.tcp_addr)
-        {
+        if let Err(e) = LockFile::update_session(
+            &self.inner.workspace,
+            &session.to_string(),
+            self.inner.tcp_addr,
+        ) {
             warn!(error = %e, "update lock session_id after switch failed");
         }
         let _ = self.inner.control.send(ControlEvent::SessionChanged {
@@ -335,10 +337,11 @@ impl Daemon {
             effective_limit: reducer::effective_limit(provider.model()),
             estimated: true,
         });
-        let entries = old.try_read_all()?;
+        let entries = records_for_context(&old.replay_records()?);
         let successor_id = SessionId::new_now()?;
-        let checkpoint = entries.iter().rev().find_map(|entry| match &entry.kind {
-            EntryKind::RolloverCheckpoint {
+        let successor_id_text = successor_id.to_string();
+        let checkpoint = entries.iter().rev().find_map(|entry| match &entry.event {
+            AuditEvent::RolloverCheckpoint {
                 boundary_entry_id,
                 source,
             } => serde_json::from_str::<SourceContext>(source)
@@ -377,10 +380,10 @@ impl Daemon {
             &old,
             provider.clone(),
             source,
-            crate::fs::journal::ContextReductionMode::Rollover,
+            ContextReductionMode::Rollover,
             usage,
             cancel.clone(),
-            Some(successor_id.as_str()),
+            Some(&successor_id_text),
             frozen_boundary.clone(),
         )
         .await?;
@@ -429,7 +432,7 @@ impl Daemon {
         let gate = Gate::new(store, old.autonomy());
         let new = match SessionHandle::new(
             self.inner.workspace.clone(),
-            successor_id.clone(),
+            successor_id,
             kernel.clone(),
             Some(provider),
             gate,
@@ -453,7 +456,7 @@ impl Daemon {
         // successful handoff. The journals are append-only and cannot roll
         // back a source entry after a later successor write fails.
         if let Err(error) = new
-            .append(EntryKind::SessionHandoff {
+            .append(AuditEvent::SessionHandoff {
                 source_session_id: old.session_id().to_string(),
                 handoff_id: reduced.handoff_id.clone(),
                 artifact: format!("../{}/{}", old.session_id(), reduced.artifact),
@@ -475,8 +478,8 @@ impl Daemon {
         let applied = old
             .append_if_tail(
                 &frozen_boundary,
-                EntryKind::ContextReduced {
-                    mode: crate::fs::journal::ContextReductionMode::Rollover,
+                AuditEvent::ContextReduced {
+                    mode: ContextReductionMode::Rollover,
                     handoff_id: reduced.handoff_id.clone(),
                     boundary_entry_id: reduced.boundary_entry_id,
                     artifact: reduced.artifact.clone(),
@@ -506,7 +509,7 @@ impl Daemon {
         old.release_agent().await;
         if let Err(error) = LockFile::update_session(
             &self.inner.workspace,
-            successor_id.as_str(),
+            &successor_id_text,
             self.inner.tcp_addr,
         ) {
             warn!(error = %error, "update lock session_id after rollover failed");
@@ -524,7 +527,7 @@ impl Daemon {
 
 fn merge_checkpoint_delta(
     mut source: SourceContext,
-    entries: &[crate::fs::journal::Entry],
+    entries: &[crate::agent::context::ContextAuditEvent],
     boundary: &str,
 ) -> SourceContext {
     if let Some(index) = entries.iter().position(|entry| entry.id == boundary) {
@@ -536,7 +539,11 @@ fn merge_checkpoint_delta(
 }
 
 fn journal_tail_is(state: &SessionHandle, expected: &str) -> Result<bool> {
-    Ok(state.try_read_all()?.last().map(|entry| entry.id.as_str())
+    Ok(state
+        .replay_records()?
+        .last()
+        .map(|record| record.id().to_string())
+        .as_deref()
         == (!expected.is_empty()).then_some(expected))
 }
 
@@ -562,25 +569,22 @@ mod tests {
 
     #[test]
     fn checkpoint_delta_is_merged_once_after_its_boundary() {
-        let checkpoint = crate::fs::journal::Entry {
+        let checkpoint = crate::agent::context::ContextAuditEvent {
             id: "checkpoint".into(),
-            ts: "t".into(),
-            kind: EntryKind::RolloverCheckpoint {
+            event: AuditEvent::RolloverCheckpoint {
                 boundary_entry_id: "before".into(),
                 source: "{}".into(),
             },
         };
-        let before = crate::fs::journal::Entry {
+        let before = crate::agent::context::ContextAuditEvent {
             id: "before".into(),
-            ts: "t".into(),
-            kind: EntryKind::UserIntent {
+            event: AuditEvent::UserIntent {
                 text: "already captured".into(),
             },
         };
-        let post = crate::fs::journal::Entry {
+        let post = crate::agent::context::ContextAuditEvent {
             id: "post".into(),
-            ts: "t".into(),
-            kind: EntryKind::UserIntent {
+            event: AuditEvent::UserIntent {
                 text: "user-run cell follow-up".into(),
             },
         };
@@ -623,6 +627,7 @@ mod tests {
 
         async fn stream(
             &self,
+            _: &crate::agent::provider::ProviderCallContext,
             _: &str,
             messages: Vec<crate::agent::provider::Message>,
             tools: Vec<crate::agent::provider::ToolSpec>,
@@ -688,15 +693,16 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("create session: {error}"));
         state
-            .append(EntryKind::UserIntent {
+            .append(AuditEvent::UserIntent {
                 text: "old task".into(),
             })
             .await
             .unwrap_or_else(|error| panic!("append old prompt: {error}"));
         let checkpoint_boundary = state
-            .read_all()
+            .replay_records()
+            .unwrap_or_else(|error| panic!("replay records: {error}"))
             .last()
-            .map(|entry| entry.id.clone())
+            .map(|entry| entry.id().to_string())
             .unwrap_or_else(|| panic!("missing checkpoint boundary"));
         let checkpoint_source = SourceContext {
             system: state.system_prompt().to_string(),
@@ -710,7 +716,7 @@ mod tests {
             plan_injected: true,
         };
         state
-            .append(EntryKind::RolloverCheckpoint {
+            .append(AuditEvent::RolloverCheckpoint {
                 boundary_entry_id: checkpoint_boundary,
                 source: serde_json::to_string(&checkpoint_source)
                     .unwrap_or_else(|error| panic!("serialize checkpoint: {error}")),
@@ -718,7 +724,7 @@ mod tests {
             .await
             .unwrap_or_else(|error| panic!("append checkpoint: {error}"));
         state
-            .append(EntryKind::UserIntent {
+            .append(AuditEvent::UserIntent {
                 text: "between-task cell context".into(),
             })
             .await
@@ -728,7 +734,7 @@ mod tests {
             effective_limit: 100_000,
             estimated: false,
         });
-        let old_id = state.session_id().clone();
+        let old_id = *state.session_id();
         let old_pid = state.kernel().pid();
         let daemon = Daemon::new(
             workspace.clone(),
@@ -752,17 +758,31 @@ mod tests {
         assert_ne!(new.kernel().pid(), old_pid);
         assert_eq!(new.autonomy(), Autonomy::L3);
         assert!(workspace.plan_file(new.session_id()).exists());
-        assert!(state.read_all().iter().any(|entry| matches!(
-            entry.kind,
-            EntryKind::ContextReduced {
-                mode: crate::fs::journal::ContextReductionMode::Rollover,
-                ..
-            }
-        )));
-        assert!(new
-            .read_all()
+        assert!(state
+            .replay_records()
+            .unwrap_or_else(|error| panic!("replay records: {error}"))
             .iter()
-            .any(|entry| matches!(entry.kind, EntryKind::SessionHandoff { .. })));
+            .any(|record| matches!(
+                record.event(),
+                crate::fs::session_log::Event::Audit {
+                    event: AuditEvent::ContextReduced {
+                        mode: ContextReductionMode::Rollover,
+                        ..
+                    },
+                    ..
+                }
+            )));
+        assert!(new
+            .replay_records()
+            .unwrap_or_else(|error| panic!("replay records: {error}"))
+            .iter()
+            .any(|record| matches!(
+                record.event(),
+                crate::fs::session_log::Event::Audit {
+                    event: AuditEvent::SessionHandoff { .. },
+                    ..
+                }
+            )));
         let stage_one = {
             let calls = provider
                 .calls

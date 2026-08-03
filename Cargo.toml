@@ -19,7 +19,6 @@ anyhow = "1"
 async-trait = "0.1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.28", features = ["event-stream"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.2"
 git2 = { version = "0.19", default-features = false }
@@ -42,6 +41,7 @@ tokio-tungstenite = "0.24"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1"
+uuid = { version = "1", features = ["serde", "v7"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

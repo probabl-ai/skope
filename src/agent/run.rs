@@ -10,6 +10,7 @@
 //!    the loop hits the iteration cap, stop with an `error` entry.
 //! 3. On success or failure, append an `agent_turn` telemetry entry.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,17 +20,19 @@ use tracing::{debug, info_span, warn, Instrument};
 
 use crate::agent::context::{
     build_messages, dedupe_unchanged_reads, inject_env_block, inject_plan, inject_skill_summaries,
-    ToolCallTrace,
+    provider_batch_result, provider_batch_start, records_for_context, ToolCallTrace,
 };
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::env_block::render_env_block;
-use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
+use crate::agent::provider::{
+    Message, MessageBlock, Provider, ProviderCallContext, ProviderError, ProviderEvent, Role,
+};
 use crate::agent::reducer::{self, ContextUsage, SourceContext};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
 use crate::config::SkopeConfig;
 use crate::core::session::LiveEvent;
 use crate::core::SessionHandle;
-use crate::fs::journal::EntryKind;
+use crate::fs::session_log::AuditEvent;
 
 const MAX_BACKOFF_ATTEMPTS: u32 = 4;
 const INITIAL_BACKOFF_MS: u64 = 500;
@@ -117,6 +120,25 @@ fn doom_key_for_outcome(
     (format!("{doom_key}::{tag}"), tag)
 }
 
+fn validate_tool_batch(
+    tool_uses: &[(String, String, serde_json::Value)],
+    consumed: &HashSet<String>,
+) -> Result<()> {
+    let mut ids = HashSet::with_capacity(tool_uses.len());
+    for (id, name, _) in tool_uses {
+        if id.is_empty() {
+            anyhow::bail!("provider returned an empty tool call id for `{name}`");
+        }
+        if !ids.insert(id) {
+            anyhow::bail!("provider returned duplicate tool call id `{id}`");
+        }
+        if consumed.contains(id) {
+            anyhow::bail!("provider repeated consumed tool call id `{id}` for `{name}`");
+        }
+    }
+    Ok(())
+}
+
 /// Per-attempt accumulators for the provider debug events.
 #[derive(Debug, Default)]
 struct AttemptCapture {
@@ -196,10 +218,12 @@ async fn run_agent_inner(
 ) -> Result<()> {
     let started_at = std::time::Instant::now();
     state
-        .append(EntryKind::UserIntent {
+        .append(AuditEvent::UserIntent {
             text: prompt.clone(),
         })
         .await?;
+    let run_id = ulid::Ulid::new().to_string();
+    let mut context_generation = 0u64;
 
     let tools = registry();
     let mut doom = DoomLoopDetector::with_limit(cfg.doom_repeat_limit);
@@ -222,6 +246,10 @@ async fn run_agent_inner(
     // is "the budget for this window is spent", not "forget what you
     // learned". `dedupe_unchanged_reads` keeps the list bounded.
     let mut traces: Vec<ToolCallTrace> = Vec::new();
+    // A provider tool-call id identifies one assistant request. If a
+    // provider replays an already-consumed id, stop rather than execute the
+    // external action a second time.
+    let mut consumed_tool_ids: HashSet<String> = HashSet::new();
 
     // Snapshot the workspace's top-level entries once per run. The
     // block is prepended to the first user message every iteration so
@@ -241,13 +269,13 @@ async fn run_agent_inner(
             if resets_used < cfg.max_resets {
                 let resets_remaining = cfg.max_resets.saturating_sub(resets_used + 1);
                 state
-                    .append(EntryKind::TurnBudgetReset {
+                    .append(AuditEvent::TurnBudgetReset {
                         iterations_used: cfg.max_iterations,
                         resets_remaining,
                     })
                     .await?;
                 state
-                    .append(EntryKind::UserIntent {
+                    .append(AuditEvent::UserIntent {
                         text: format!(
                             "[turn budget exhausted at {} tool calls; {} reset{} remaining. Review the plan, summarize what you've done, and either finish the current step or stop. If you need more space, prefer plan/finish over continued exploration.]",
                             cfg.max_iterations,
@@ -269,7 +297,7 @@ async fn run_agent_inner(
                 .max_iterations
                 .saturating_mul(resets_used.saturating_add(1));
             state
-                .append(EntryKind::TurnBudgetExhausted {
+                .append(AuditEvent::TurnBudgetExhausted {
                     total_iterations: total,
                     resets_used,
                 })
@@ -294,7 +322,7 @@ async fn run_agent_inner(
                 "cannot compact context while a cell is running; retry after it finishes"
             ));
         }
-        let entries = state.read_all();
+        let entries = records_for_context(&state.replay_records()?);
         // Collapse earlier read/glob/grep traces that are immediately
         // superseded by a later identical call. The newer trace is
         // what the model is going to act on; the earlier payload is
@@ -344,7 +372,7 @@ async fn run_agent_inner(
                 &state,
                 cfg.provider.clone(),
                 source,
-                crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                crate::fs::session_log::ContextReductionMode::EmergencyCompaction,
                 usage,
                 cancel.clone(),
                 None,
@@ -365,8 +393,8 @@ async fn run_agent_inner(
             let applied = state
                 .append_if_tail(
                     &boundary_entry_id,
-                    EntryKind::ContextReduced {
-                        mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                    AuditEvent::ContextReduced {
+                        mode: crate::fs::session_log::ContextReductionMode::EmergencyCompaction,
                         handoff_id: reduced.handoff_id,
                         boundary_entry_id: reduced.boundary_entry_id,
                         artifact: reduced.artifact,
@@ -390,6 +418,7 @@ async fn run_agent_inner(
                 effective_limit: usage.effective_limit,
                 estimated: true,
             });
+            context_generation = context_generation.saturating_add(1);
             continue;
         }
 
@@ -404,10 +433,15 @@ async fn run_agent_inner(
         let debug_state = state.clone();
         let turn_index = iterations;
         let system_prompt = state.system_prompt().to_string();
+        let provider_context = ProviderCallContext {
+            run_id: run_id.clone(),
+            context_id: format!("{}:{context_generation}", state.session_id()),
+        };
 
         let mut call_task = tokio::spawn(async move {
             stream_with_retry(
                 provider,
+                provider_context,
                 system_prompt,
                 messages_for_call,
                 tools_cloned,
@@ -487,7 +521,7 @@ async fn run_agent_inner(
                     retry_after_secs: rl.retry_after.map(|d| d.as_secs()),
                 });
                 state
-                    .append(EntryKind::Error {
+                    .append(AuditEvent::Error {
                         message: msg,
                         source: Some("agent".into()),
                     })
@@ -497,7 +531,7 @@ async fn run_agent_inner(
             Ok(Err(e)) => {
                 warn!(error = %e, "provider call failed");
                 state
-                    .append(EntryKind::Error {
+                    .append(AuditEvent::Error {
                         message: format!("provider error: {e}"),
                         source: Some("agent".into()),
                     })
@@ -507,7 +541,7 @@ async fn run_agent_inner(
             Err(join_err) => {
                 warn!(error = %join_err, "provider task panicked");
                 state
-                    .append(EntryKind::Error {
+                    .append(AuditEvent::Error {
                         message: format!("provider task crashed: {join_err}"),
                         source: Some("agent".into()),
                     })
@@ -539,20 +573,20 @@ async fn run_agent_inner(
             };
             let source = serde_json::to_string(&source)?;
             let boundary_entry_id = state
-                .read_all()
+                .replay_records()?
                 .last()
-                .map(|entry| entry.id.clone())
+                .map(|record| record.id().to_string())
                 .unwrap_or_default();
             state.mark_rollover_pending(usage);
             state
-                .append(EntryKind::RolloverPending {
+                .append(AuditEvent::RolloverPending {
                     observed_tokens: usage.observed_tokens,
                     effective_limit: usage.effective_limit,
                     estimated: usage.estimated,
                 })
                 .await?;
             state
-                .append(EntryKind::RolloverCheckpoint {
+                .append(AuditEvent::RolloverCheckpoint {
                     boundary_entry_id,
                     source,
                 })
@@ -564,13 +598,15 @@ async fn run_agent_inner(
         // Persist any text the assistant produced.
         if !text_buf.trim().is_empty() {
             state
-                .append(EntryKind::AgentText {
+                .append(AuditEvent::AgentText {
                     text: text_buf.clone(),
                 })
                 .await?;
         }
 
-        // If there were tool calls, dispatch each in order and loop.
+        // If there were tool calls, persist the complete provider batch before
+        // dispatching any external action. This preserves grouping and IDs
+        // across restart and compaction.
         // Otherwise the turn is final. Providers may emit several tool
         // calls per assistant turn; every one must get a result, or the
         // next request ships an assistant message with unanswered
@@ -578,6 +614,21 @@ async fn run_agent_inner(
         if tool_uses.is_empty() {
             break;
         }
+
+        if let Err(error) = validate_tool_batch(&tool_uses, &consumed_tool_ids) {
+            state
+                .append(AuditEvent::Error {
+                    message: error.to_string(),
+                    source: Some("agent".into()),
+                })
+                .await?;
+            tool_errors = tool_errors.saturating_add(1);
+            break 'outer;
+        }
+        let batch_id = ulid::Ulid::new().to_string();
+        state
+            .append(provider_batch_start(&batch_id, &tool_uses))
+            .await?;
 
         // Every dispatched call costs one iteration against the turn
         // budget; the provider turn itself already paid for the first.
@@ -591,26 +642,68 @@ async fn run_agent_inner(
         // tools: every call costs one iteration and gets observed by
         // the detector. Plan-bookkeeping outcomes are usually distinct
         // enough that the detector won't trip on them in practice.
-        for (tool_id, tool_name, tool_input) in tool_uses {
+        let batch_calls = tool_uses.clone();
+        for (batch_index, (tool_id, tool_name, tool_input)) in tool_uses.into_iter().enumerate() {
+            consumed_tool_ids.insert(tool_id.clone());
             tool_calls = tool_calls.saturating_add(1);
 
             // Dispatch the tool. Outcome is rendered XML; the model will see it
             // via the next iteration's build_messages.
             debug!(tool = %tool_name, id = %tool_id, "dispatching tool");
-            let outcome = match dispatch_tool(&state, &tool_name, tool_input.clone()).await {
-                Ok(o) => Some(o),
-                Err(e) => {
-                    warn!(error = %e, "tool dispatch failed");
-                    tool_errors = tool_errors.saturating_add(1);
-                    state
-                        .append(EntryKind::Error {
-                            message: format!("tool {tool_name} failed: {e}"),
-                            source: Some("agent".into()),
+            let outcome = tokio::select! {
+                biased;
+                _ = cancel.notified() => {
+                    cancelled = true;
+                    for (remaining_id, remaining_name, remaining_input) in batch_calls.iter().skip(batch_index) {
+                        state.append(provider_batch_result(
+                            &batch_id,
+                            remaining_id,
+                            remaining_name,
+                            remaining_input,
+                            None,
+                            "<tool_result_cancelled />",
+                            true,
+                        )).await?;
+                    }
+                    break 'outer;
+                }
+                result = dispatch_tool(&state, &tool_name, tool_input.clone()) => match result {
+                    Ok(o) => Some(o),
+                    Err(e) => {
+                        warn!(error = %e, "tool dispatch failed");
+                        let error_text = format!("tool {tool_name} failed: {e}");
+                        let entry_id = state
+                            .append(AuditEvent::Error {
+                                message: error_text.clone(),
+                                source: Some("agent".into()),
+                            })
+                            .await?
+                            .id()
+                            .to_string();
+                        Some(crate::agent::tools::ToolOutcome {
+                            content: error_text,
+                            is_error: true,
+                            doom_key: format!("{tool_name}::{tool_input}"),
+                            entry_id: Some(entry_id),
                         })
-                        .await?;
-                    None
+                    }
                 }
             };
+            let (result_content, result_is_error, primary_entry_id) = match &outcome {
+                Some(o) => (o.content.as_str(), o.is_error, o.entry_id.as_deref()),
+                None => ("<tool_result_missing />", true, None),
+            };
+            state
+                .append(provider_batch_result(
+                    &batch_id,
+                    &tool_id,
+                    &tool_name,
+                    &tool_input,
+                    primary_entry_id,
+                    result_content,
+                    result_is_error,
+                ))
+                .await?;
             if outcome.as_ref().is_some_and(|o| o.is_error) {
                 tool_errors = tool_errors.saturating_add(1);
             }
@@ -644,14 +737,14 @@ async fn run_agent_inner(
                 DoomCheck::Continue => {}
                 DoomCheck::Tripped { repeats } => {
                     state
-                        .append(EntryKind::DoomLoop {
+                        .append(AuditEvent::DoomLoop {
                             tool: tool_name.clone(),
                             repeats,
                             key: key.clone(),
                         })
                         .await?;
                     state
-                        .append(EntryKind::UserIntent {
+                        .append(AuditEvent::UserIntent {
                             text: format!(
                                 "[repetition guard: {repeats} consecutive calls with the same outcome ({tag}) for `{key}`. Stop retrying — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
                             ),
@@ -661,14 +754,14 @@ async fn run_agent_inner(
                 }
                 DoomCheck::Cycle { pattern_len } => {
                     state
-                        .append(EntryKind::DoomLoop {
+                        .append(AuditEvent::DoomLoop {
                             tool: tool_name.clone(),
                             repeats: pattern_len as u32 * 2,
                             key: key.clone(),
                         })
                         .await?;
                     state
-                        .append(EntryKind::UserIntent {
+                        .append(AuditEvent::UserIntent {
                             text: format!(
                                 "[repetition guard: detected a length-{pattern_len} cycle of repeating tool outcomes (latest: `{key}`). You're alternating between calls without making progress — change strategy, ask the user for guidance, or use plan/finish if the work is done.]"
                             ),
@@ -694,12 +787,19 @@ async fn run_agent_inner(
                 }
             }
         }
+        state
+            .append(AuditEvent::ToolCall {
+                tool: "__skope_provider_batch_completed__".into(),
+                args: serde_json::json!({ "batch_id": batch_id }),
+                result: None,
+            })
+            .await?;
     }
 
     // Telemetry entry.
     let duration_ms = started_at.elapsed().as_millis() as u64;
     state
-        .append(EntryKind::AgentTurn {
+        .append(AuditEvent::AgentTurn {
             model: cfg.provider.model().to_string(),
             input_tokens: (total_input > 0).then_some(total_input),
             output_tokens: (total_output > 0).then_some(total_output),
@@ -720,7 +820,7 @@ async fn run_agent_inner(
     // journal entries. This is the only point transient tool traces still
     // exist, so a later rollover can replay their full payload after restart.
     if state.rollover_pending() {
-        let entries = state.read_all();
+        let entries = records_for_context(&state.replay_records()?);
         let mut messages = build_messages(&entries, &traces);
         messages = inject_env_block(messages, &env_block);
         let (skills, warnings) = crate::skills::discover_for_session(
@@ -746,7 +846,7 @@ async fn run_agent_inner(
             .map(|entry| entry.id.clone())
             .unwrap_or_default();
         state
-            .append(EntryKind::RolloverCheckpoint {
+            .append(AuditEvent::RolloverCheckpoint {
                 boundary_entry_id,
                 source,
             })
@@ -765,6 +865,7 @@ async fn run_agent_inner(
 #[allow(clippy::too_many_arguments)]
 async fn stream_with_retry(
     provider: Arc<dyn Provider>,
+    provider_context: ProviderCallContext,
     system: String,
     messages: Vec<Message>,
     tools: Vec<crate::agent::provider::ToolSpec>,
@@ -805,17 +906,19 @@ async fn stream_with_retry(
         let stream_tools = tools.clone();
         let cancel_inner = cancel.clone();
         let provider_inner = provider.clone();
+        let stream_context = provider_context.clone();
         let stream_system = system.clone();
         let mut stream_task = tokio::spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel_inner.notified() => Err(ProviderError::Cancelled),
-                r = provider_inner.stream(&stream_system, stream_messages, stream_tools, capture_tx) => r,
+                r = provider_inner.stream(&stream_context, &stream_system, stream_messages, stream_tools, capture_tx) => r,
             }
         });
 
         let mut cap = AttemptCapture::default();
         let mut caller_dropped = false;
+        let mut attempt_emitted = false;
 
         // Drive the stream task and tee events to both the caller and the
         // per-attempt capture, accumulating debug context as we go.
@@ -825,6 +928,7 @@ async fn stream_with_retry(
                 joined = &mut stream_task => {
                     // Drain any remaining capture events before exiting.
                     while let Ok(ev) = capture_rx.try_recv() {
+                        attempt_emitted = true;
                         observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
@@ -837,6 +941,7 @@ async fn stream_with_retry(
                 }
                 ev = capture_rx.recv() => {
                     if let Some(ev) = ev {
+                        attempt_emitted = true;
                         observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
@@ -868,6 +973,9 @@ async fn stream_with_retry(
         match outcome {
             Ok(()) => return Ok(()),
             Err(ProviderError::RateLimited(rl)) => {
+                if attempt_emitted {
+                    return Err(ProviderError::RateLimited(rl));
+                }
                 use crate::agent::provider::{unix_now, RateLimitRetry};
                 match rl.retry_decision(unix_now()) {
                     RateLimitRetry::After(wait) if attempt < MAX_BACKOFF_ATTEMPTS => {
@@ -905,7 +1013,7 @@ async fn stream_with_retry(
                     }
                 }
             }
-            Err(e) if e.is_transient() && attempt < MAX_BACKOFF_ATTEMPTS => {
+            Err(e) if e.is_transient() && !attempt_emitted && attempt < MAX_BACKOFF_ATTEMPTS => {
                 let delay = Duration::from_millis(INITIAL_BACKOFF_MS << (attempt - 1));
                 warn!(attempt, ?delay, error = %e, "transient provider error; backing off");
                 tokio::select! {
@@ -927,7 +1035,9 @@ mod tests {
         MessageBlock, Role,
     };
     use crate::agent::doom::{DoomCheck, DoomLoopDetector};
-    use crate::agent::provider::{Provider, ProviderError, ProviderEvent, RateLimitInfo, ToolSpec};
+    use crate::agent::provider::{
+        Provider, ProviderCallContext, ProviderError, ProviderEvent, RateLimitInfo, ToolSpec,
+    };
     use crate::core::SessionHandle;
     use crate::fs::daemon::bootstrap;
     use crate::fs::session::{SessionId, WorkspacePaths};
@@ -964,6 +1074,50 @@ mod tests {
         calls: AtomicU32,
         fail_calls: u32,
         info: RateLimitInfo,
+        conversation_ids: std::sync::Mutex<Vec<String>>,
+    }
+
+    struct PartialTransientProvider {
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl Provider for PartialTransientProvider {
+        fn model(&self) -> &str {
+            "partial-transient"
+        }
+
+        async fn stream(
+            &self,
+            _context: &ProviderCallContext,
+            _system: &str,
+            _messages: Vec<Message>,
+            _tools: Vec<ToolSpec>,
+            events: mpsc::Sender<ProviderEvent>,
+        ) -> Result<(), ProviderError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            events
+                .send(ProviderEvent::TextDelta {
+                    delta: if call == 0 { "partial" } else { "complete" }.into(),
+                })
+                .await
+                .map_err(|_| ProviderError::Cancelled)?;
+            if call == 0 {
+                Err(ProviderError::Transient("after output".into()))
+            } else {
+                events
+                    .send(ProviderEvent::Done {
+                        stop_reason: "stop".into(),
+                        input_tokens: None,
+                        output_tokens: None,
+                        cache_creation_input_tokens: None,
+                        cache_read_input_tokens: None,
+                    })
+                    .await
+                    .map_err(|_| ProviderError::Cancelled)?;
+                Ok(())
+            }
+        }
     }
 
     #[async_trait]
@@ -974,11 +1128,16 @@ mod tests {
 
         async fn stream(
             &self,
+            context: &ProviderCallContext,
             _system: &str,
             _messages: Vec<Message>,
             _tools: Vec<ToolSpec>,
             _events: mpsc::Sender<ProviderEvent>,
         ) -> Result<(), ProviderError> {
+            self.conversation_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(context.run_id.clone());
             let n = self.calls.fetch_add(1, Ordering::SeqCst);
             if n < self.fail_calls {
                 Err(ProviderError::RateLimited(self.info.clone()))
@@ -1002,10 +1161,15 @@ mod tests {
                 resets_at: Some(crate::agent::provider::unix_now() + 2_548_164),
                 retry_after: None,
             },
+            conversation_ids: std::sync::Mutex::new(Vec::new()),
         });
         let (tx, _rx) = mpsc::channel(8);
         let err = stream_with_retry(
             provider.clone(),
+            ProviderCallContext {
+                run_id: "conversation".into(),
+                context_id: "session:0".into(),
+            },
             "system".into(),
             vec![],
             vec![],
@@ -1018,6 +1182,39 @@ mod tests {
         .expect_err("distant reset must fail");
         assert!(matches!(err, ProviderError::RateLimited(_)), "{err:?}");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1, "must not retry");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transient_error_after_output_does_not_retry() {
+        let Some(state) = tmp_state().await else {
+            return;
+        };
+        let provider = Arc::new(PartialTransientProvider {
+            calls: AtomicU32::new(0),
+        });
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = stream_with_retry(
+            provider.clone(),
+            ProviderCallContext {
+                run_id: "run".into(),
+                context_id: "session:0".into(),
+            },
+            "system".into(),
+            vec![],
+            vec![],
+            tx,
+            Arc::new(tokio::sync::Notify::new()),
+            state,
+            1,
+        )
+        .await
+        .expect_err("partial output must stop the run");
+        assert!(matches!(err, ProviderError::Transient(_)));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(rx.recv().await, Some(ProviderEvent::TextDelta { delta }) if delta == "partial")
+        );
+        assert!(rx.recv().await.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1035,10 +1232,15 @@ mod tests {
                 // Zero advertised wait → 1s floor in retry_decision.
                 retry_after: Some(std::time::Duration::ZERO),
             },
+            conversation_ids: std::sync::Mutex::new(Vec::new()),
         });
         let (tx, _rx) = mpsc::channel(8);
         stream_with_retry(
             provider.clone(),
+            ProviderCallContext {
+                run_id: "conversation".into(),
+                context_id: "session:0".into(),
+            },
             "system".into(),
             vec![],
             vec![],
@@ -1050,6 +1252,13 @@ mod tests {
         .await
         .expect("second attempt succeeds");
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *provider
+                .conversation_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec!["conversation", "conversation"]
+        );
     }
 
     /// Observe `key` `n` times and return the final result.

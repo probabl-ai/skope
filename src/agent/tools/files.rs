@@ -13,8 +13,8 @@ use serde_json::Value;
 use super::{classify_file_err, parse, require_active_plan, run_gated, xml_escape, ToolOutcome};
 use crate::core::SessionHandle;
 use crate::files::{create, delete, edit, glob, grep, movefile, read};
-use crate::fs::journal::EntryKind;
 use crate::fs::render::{render_glob, render_grep, render_read};
+use crate::fs::session_log::AuditEvent;
 use crate::permissions::PermissionRequest;
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -148,7 +148,7 @@ pub(super) async fn run_read_tool(state: &SessionHandle, input: Value) -> Result
             None => (None, None),
         };
         let entry = state_for_action
-            .append(EntryKind::FileRead {
+            .append(AuditEvent::FileRead {
                 path: result.path_relative.clone(),
                 range_start,
                 range_end,
@@ -158,7 +158,11 @@ pub(super) async fn run_read_tool(state: &SessionHandle, input: Value) -> Result
             })
             .await
             .ok();
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     run_gated(state, req, format!("read::{}", parsed.path), action).await
 }
@@ -193,7 +197,7 @@ pub(super) async fn run_glob_tool(state: &SessionHandle, input: Value) -> Result
             }
         };
         let entry = state_for_action
-            .append(EntryKind::Glob {
+            .append(AuditEvent::Glob {
                 pattern: result.pattern.clone(),
                 matches: result.matches.len(),
                 truncated: result.truncated,
@@ -203,7 +207,7 @@ pub(super) async fn run_glob_tool(state: &SessionHandle, input: Value) -> Result
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
             render_glob(&result),
             doom_for_action,
-            entry.map(|e| e.id),
+            entry.map(|e| e.id().to_string()),
         ))
     };
     run_gated(state, req, format!("glob::{}", parsed.pattern), action).await
@@ -244,7 +248,7 @@ pub(super) async fn run_grep_tool(state: &SessionHandle, input: Value) -> Result
             }
         };
         let entry = state_for_action
-            .append(EntryKind::Grep {
+            .append(AuditEvent::Grep {
                 pattern: result.pattern.clone(),
                 path: scope_path.clone(),
                 matches: result.matches.len(),
@@ -255,7 +259,7 @@ pub(super) async fn run_grep_tool(state: &SessionHandle, input: Value) -> Result
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
             render_grep(&result),
             doom_for_action,
-            entry.map(|e| e.id),
+            entry.map(|e| e.id().to_string()),
         ))
     };
     run_gated(state, req, format!("grep::{}", parsed.pattern), action).await
@@ -300,7 +304,7 @@ pub(super) async fn run_create_tool(state: &SessionHandle, input: Value) -> Resu
             }
         };
         let entry = state_for_action
-            .append(EntryKind::FileCreated {
+            .append(AuditEvent::FileCreated {
                 path: result.path_relative.clone(),
                 bytes_written: result.bytes_written,
                 snapshot_step: result.snapshot_step.clone(),
@@ -310,7 +314,9 @@ pub(super) async fn run_create_tool(state: &SessionHandle, input: Value) -> Resu
             .await
             .ok();
         if let Some(e) = entry.as_ref() {
-            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+            snapshots
+                .attach_entry_id(&result.snapshot_step, &e.id().to_string())
+                .ok();
         }
         let xml = format!(
             "<file_created path=\"{}\" bytes=\"{}\" snapshot=\"{}\"/>",
@@ -318,7 +324,11 @@ pub(super) async fn run_create_tool(state: &SessionHandle, input: Value) -> Resu
             result.bytes_written,
             xml_escape(&result.snapshot_step),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     run_gated(state, req, format!("file_create::{}", parsed.path), action).await
 }
@@ -372,7 +382,7 @@ pub(super) async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result
             }
         };
         let entry = state_for_action
-            .append(EntryKind::FileEdited {
+            .append(AuditEvent::FileEdited {
                 path: result.path_relative.clone(),
                 bytes_before: result.bytes_before,
                 bytes_after: result.bytes_after,
@@ -384,7 +394,9 @@ pub(super) async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result
             .await
             .ok();
         if let Some(e) = entry.as_ref() {
-            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+            snapshots
+                .attach_entry_id(&result.snapshot_step, &e.id().to_string())
+                .ok();
         }
         let xml = format!(
             "<file_edited path=\"{}\" bytes_before=\"{}\" bytes_after=\"{}\" snapshot=\"{}\"/>",
@@ -393,7 +405,11 @@ pub(super) async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result
             result.bytes_after,
             xml_escape(&result.snapshot_step),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     run_gated(state, req, format!("file_edit::{}", parsed.path), action).await
 }
@@ -437,7 +453,7 @@ pub(super) async fn run_delete_tool(state: &SessionHandle, input: Value) -> Resu
             }
         };
         let entry = state_for_action
-            .append(EntryKind::FileDeleted {
+            .append(AuditEvent::FileDeleted {
                 path: result.path_relative.clone(),
                 bytes_removed: result.bytes_removed,
                 snapshot_step: result.snapshot_step.clone(),
@@ -447,7 +463,9 @@ pub(super) async fn run_delete_tool(state: &SessionHandle, input: Value) -> Resu
             .await
             .ok();
         if let Some(e) = entry.as_ref() {
-            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
+            snapshots
+                .attach_entry_id(&result.snapshot_step, &e.id().to_string())
+                .ok();
         }
         let xml = format!(
             "<file_deleted path=\"{}\" bytes=\"{}\" snapshot=\"{}\"/>",
@@ -455,7 +473,11 @@ pub(super) async fn run_delete_tool(state: &SessionHandle, input: Value) -> Resu
             result.bytes_removed,
             xml_escape(&result.snapshot_step),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     run_gated(state, req, format!("file_delete::{}", parsed.path), action).await
 }
@@ -500,7 +522,7 @@ pub(super) async fn run_move_tool(state: &SessionHandle, input: Value) -> Result
             }
         };
         let entry = state_for_action
-            .append(EntryKind::FileMoved {
+            .append(AuditEvent::FileMoved {
                 from: result.from.clone(),
                 to: result.to.clone(),
                 bytes: result.bytes,
@@ -511,9 +533,11 @@ pub(super) async fn run_move_tool(state: &SessionHandle, input: Value) -> Result
             .await
             .ok();
         if let Some(e) = entry.as_ref() {
-            snapshots.attach_entry_id(&result.snapshot_step, &e.id).ok();
             snapshots
-                .attach_entry_id(&result.dest_snapshot_step, &e.id)
+                .attach_entry_id(&result.snapshot_step, &e.id().to_string())
+                .ok();
+            snapshots
+                .attach_entry_id(&result.dest_snapshot_step, &e.id().to_string())
                 .ok();
         }
         let xml = format!(
@@ -524,7 +548,11 @@ pub(super) async fn run_move_tool(state: &SessionHandle, input: Value) -> Result
             xml_escape(&result.snapshot_step),
             xml_escape(&result.dest_snapshot_step),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     run_gated(
         state,

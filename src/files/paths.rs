@@ -219,7 +219,7 @@ mod tests {
         assert!(is_blocked_read(".git/HEAD"));
         assert!(is_blocked_read(".skope/daemon/lock"));
         assert!(is_blocked_read(
-            ".skope/sessions/2026-05-24-143012-bright-fox/journal.jsonl"
+            ".skope/sessions/2026-05-24-143012-bright-fox/session.jsonl"
         ));
         assert!(is_blocked_read("node_modules/x/index.js"));
         assert!(is_blocked_read("target/debug/foo"));
@@ -237,7 +237,7 @@ mod tests {
         assert!(is_writable_path("report.md", None));
         assert!(is_writable_path(".gitignore", None));
         // …but never skope's own state, VCS, or build output.
-        assert!(!is_writable_path(".skope/sessions/x/journal.jsonl", None));
+        assert!(!is_writable_path(".skope/sessions/x/session.jsonl", None));
         assert!(!is_writable_path(".git/HEAD", None));
         assert!(!is_writable_path("target/debug/foo", None));
     }

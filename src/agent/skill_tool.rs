@@ -25,7 +25,7 @@ use crate::agent::provider::ToolSpec;
 use crate::agent::tools::{schema, ToolError, ToolOutcome};
 use crate::core::session::PermissionOutcome;
 use crate::core::SessionHandle;
-use crate::fs::journal::EntryKind;
+use crate::fs::session_log::AuditEvent;
 use crate::permissions::PermissionRequest;
 use crate::skills::{discover_for_session, Skill};
 
@@ -87,7 +87,7 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
     let action = move || async move {
         let payload = render_skill_load(&skill);
         let entry = state_for_action
-            .append(EntryKind::SkillLoaded {
+            .append(AuditEvent::SkillLoaded {
                 name: skill.name.clone(),
             })
             .await
@@ -95,7 +95,7 @@ pub async fn dispatch(state: &SessionHandle, input: Value) -> Result<ToolOutcome
         Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
             payload,
             doom_for_action,
-            entry.map(|e| e.id),
+            entry.map(|e| e.id().to_string()),
         ))
     };
     match state.run_with_permission(req, action).await? {
@@ -211,14 +211,15 @@ mod tests {
         );
         let entry_id = out.entry_id.expect("dispatch must record a journal entry");
         let entry = s
-            .read_all()
+            .replay_records()
+            .unwrap()
             .into_iter()
-            .find(|e| e.id == entry_id)
+            .find(|record| record.id().to_string() == entry_id)
             .expect("recorded entry id must be present in the journal");
         assert!(
-            matches!(&entry.kind, EntryKind::SkillLoaded { name } if name == "example"),
+            matches!(entry.event(), crate::fs::session_log::Event::Audit { event: AuditEvent::SkillLoaded { name }, .. } if name == "example"),
             "expected SkillLoaded {{ name: \"example\" }}, got {:?}",
-            entry.kind,
+            entry.event(),
         );
         s.kernel().shutdown().await.ok();
     }

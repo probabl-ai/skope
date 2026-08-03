@@ -12,9 +12,15 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
-use super::http::{classify_http_status, classify_send_error, classify_validate_status};
+use super::http::{
+    classify_http_status, classify_send_error, classify_stream_error_value,
+    classify_validate_status,
+};
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
-use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
+use super::{
+    Message, MessageBlock, Provider, ProviderCallContext, ProviderError, ProviderEvent, Role,
+    ToolSpec,
+};
 
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 const VALIDATE_TIMEOUT_SECS: u64 = 10;
@@ -47,6 +53,8 @@ impl OpenAiProvider {
 #[derive(Debug, Serialize)]
 struct Request<'a> {
     model: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    user: &'a str,
     /// `max_tokens` is deprecated on Chat Completions and rejected by
     /// o-series / newer models; `max_completion_tokens` works on all.
     max_completion_tokens: u32,
@@ -114,6 +122,7 @@ impl Provider for OpenAiProvider {
             "model": self.model,
             "max_completion_tokens": 1,
             "stream": false,
+            "user": format!("skope-validation-{}", ulid::Ulid::new()),
             "messages": [{ "role": "user", "content": "ping" }],
         });
 
@@ -148,6 +157,7 @@ impl Provider for OpenAiProvider {
 
     async fn stream(
         &self,
+        context: &ProviderCallContext,
         system: &str,
         messages: Vec<Message>,
         tools: Vec<ToolSpec>,
@@ -167,6 +177,7 @@ impl Provider for OpenAiProvider {
             .collect();
         let body = Request {
             model: &self.model,
+            user: &context.run_id,
             max_completion_tokens: self.max_tokens,
             stream: true,
             stream_options: StreamOptions {
@@ -359,6 +370,17 @@ async fn handle_sse_data(
             return Ok(());
         }
     };
+    if let Some(error) = value.get("error") {
+        return Err(match classify_stream_error_value(error) {
+            ProviderError::Transient(message) => {
+                ProviderError::Transient(format!("openai stream: {message}"))
+            }
+            ProviderError::Permanent(message) => {
+                ProviderError::Permanent(format!("openai stream: {message}"))
+            }
+            other => other,
+        });
+    }
     // Usage chunks may have an empty choices array.
     if let Some(usage) = value.get("usage") {
         *input_tokens = usage
@@ -548,6 +570,23 @@ mod tests {
     }
 
     #[test]
+    fn request_includes_conversation_id() {
+        let request = Request {
+            model: "skore-agent",
+            user: "skope-run-123",
+            max_completion_tokens: 1,
+            stream: true,
+            stream_options: StreamOptions {
+                include_usage: true,
+            },
+            messages: Vec::new(),
+            tools: Vec::new(),
+        };
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["user"], "skope-run-123");
+    }
+
+    #[test]
     fn user_tool_result_translates_to_tool_message_with_call_id() {
         let msgs = vec![Message {
             role: Role::User,
@@ -678,6 +717,28 @@ mod tests {
             ProviderEvent::TextDelta { delta } => assert_eq!(delta, "Hello"),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_error_returns_provider_error() {
+        let (tx, _rx) = mpsc::channel::<ProviderEvent>(8);
+        let mut tools = Vec::new();
+        let mut input_tokens = None;
+        let mut output_tokens = None;
+        let mut stop_reason = None;
+        let err = handle_sse_data(
+            r#"{"error":{"message":"upstream model failed","code":"provider_error"}}"#,
+            &tx,
+            &mut tools,
+            &mut input_tokens,
+            &mut output_tokens,
+            &mut stop_reason,
+        )
+        .await
+        .expect_err("error envelope must fail the provider call");
+        assert!(
+            matches!(err, ProviderError::Permanent(message) if message.contains("upstream model failed"))
+        );
     }
 
     #[tokio::test]

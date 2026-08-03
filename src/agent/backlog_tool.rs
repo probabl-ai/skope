@@ -14,7 +14,7 @@ use crate::agent::tools::{schema, xml_escape, ToolError, ToolOutcome};
 use crate::backlog::{BacklogItem, BacklogStoreError};
 use crate::core::session::{LiveEvent, PermissionOutcome};
 use crate::core::SessionHandle;
-use crate::fs::journal::EntryKind;
+use crate::fs::session_log::AuditEvent;
 use crate::permissions::PermissionRequest;
 
 // --- inputs -------------------------------------------------------------
@@ -157,7 +157,7 @@ async fn run_add(
             return Ok(ToolOutcome::err(store_err(e), doom_for_action.clone()));
         }
         let entry = state_for_action
-            .append(EntryKind::BacklogAdded {
+            .append(AuditEvent::BacklogAdded {
                 id: id.clone(),
                 item: item_clone.clone(),
                 source: source_clone.clone(),
@@ -170,7 +170,11 @@ async fn run_add(
             xml_escape(&id),
             xml_escape(&item_clone),
         );
-        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(xml, doom_for_action, entry.map(|e| e.id)))
+        Ok::<ToolOutcome, anyhow::Error>(ToolOutcome::ok(
+            xml,
+            doom_for_action,
+            entry.map(|e| e.id().to_string()),
+        ))
     };
     match state.run_with_permission(req, action).await? {
         PermissionOutcome::Ran(o) => Ok(o),
@@ -220,7 +224,7 @@ async fn run_drop(state: &SessionHandle, id: String, reason: String) -> Result<T
         return Ok(ToolOutcome::err(store_err(e), doom));
     }
     let entry = state
-        .append(EntryKind::BacklogDropped {
+        .append(AuditEvent::BacklogDropped {
             id: id.clone(),
             reason: reason.clone(),
         })
@@ -232,7 +236,11 @@ async fn run_drop(state: &SessionHandle, id: String, reason: String) -> Result<T
         xml_escape(&id),
         xml_escape(&reason),
     );
-    Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
+    Ok(ToolOutcome::ok(
+        xml,
+        doom,
+        entry.map(|e| e.id().to_string()),
+    ))
 }
 
 async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome> {
@@ -255,7 +263,7 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
     let open_count = backlog.open().count();
     let dropped_count = backlog.dropped().count();
     let entry = state
-        .append(EntryKind::BacklogRead {
+        .append(AuditEvent::BacklogRead {
             open: open_count,
             dropped: dropped_count,
         })
@@ -284,7 +292,11 @@ async fn run_read(state: &SessionHandle, open_only: bool) -> Result<ToolOutcome>
         xml.push_str("\n  </dropped>");
     }
     xml.push_str("\n</backlog>");
-    Ok(ToolOutcome::ok(xml, doom, entry.map(|e| e.id)))
+    Ok(ToolOutcome::ok(
+        xml,
+        doom,
+        entry.map(|e| e.id().to_string()),
+    ))
 }
 
 /// Drop a set of items as part of folding them into a freshly-created
@@ -323,7 +335,7 @@ pub(crate) async fn fold_into_plan(
     }
     for id in &dropped {
         let _ = state
-            .append(EntryKind::BacklogDropped {
+            .append(AuditEvent::BacklogDropped {
                 id: id.clone(),
                 reason: reason.to_string(),
             })

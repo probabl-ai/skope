@@ -141,7 +141,7 @@ where
 
     let state = SessionHandle::new(
         workspace.clone(),
-        session.clone(),
+        session,
         kernel.clone(),
         provider,
         gate,
@@ -192,7 +192,7 @@ where
     let _ = &sock; // the UDS path is meaningless without a UDS listener
     #[cfg(unix)]
     let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
-    crate::fs::daemon::LockFile::update_tcp_addr(&workspace, session.as_str(), tcp_addr)
+    crate::fs::daemon::LockFile::update_tcp_addr(&workspace, &session.to_string(), tcp_addr)
         .context("publish daemon TCP address")?;
 
     // Wrap the session so it can be swapped in place (kernel reset /
@@ -334,6 +334,7 @@ mod tests {
         }
         async fn stream(
             &self,
+            _context: &crate::agent::provider::ProviderCallContext,
             _system: &str,
             _messages: Vec<Message>,
             _tools: Vec<ToolSpec>,

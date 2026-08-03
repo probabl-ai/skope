@@ -76,7 +76,7 @@ pub enum KernelEnvelope {
     Exited,
 }
 
-/// Mirror of `fs::journal::CellStatus` on the wire to avoid a cross-layer
+/// Mirror of `fs::session_log::CellStatus` on the wire to avoid a cross-layer
 /// dependency. Translated to the journal type in `core`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -87,7 +87,7 @@ pub enum CellStatusWire {
 }
 
 /// Human-facing cell return preview. Sent by the kernel; the host attaches
-/// it verbatim to `fs::journal::ResultValue`.
+/// it verbatim to `fs::session_log::ResultValue`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ResultPayload {
     #[serde(rename = "type")]

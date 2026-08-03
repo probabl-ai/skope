@@ -11,8 +11,8 @@
 
 mod common;
 
-use common::{next_event, send_op, Daemon};
-use skope::fs::journal::{read_all, EntryKind, PermissionDecisionKind};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
+use skope::fs::session_log::{AuditEvent, Event as SessionEvent, PermissionDecision, SessionLog};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -32,22 +32,25 @@ async fn set_autonomy_persists_and_broadcasts() {
     )
     .await;
     let _ = next_event(&mut ws).await; // Welcome
-    send_op(&mut ws, &Op::Subscribe { from: None }).await;
-    // Skip Subscribed (no replay yet).
-    let _ = next_event(&mut ws).await;
+    let (_, replay) = subscribe(&mut ws, daemon.session.to_string()).await;
+    assert_initial_replay(&replay);
 
     send_op(&mut ws, &Op::SetAutonomy { level: "L3".into() }).await;
-    // Expect the `autonomy_changed` journal entry and the live broadcast,
-    // order is "journal_entry first" because append writes before live.
-    let mut saw_entry = false;
+    // Expect the durable audit record and the live broadcast.
+    let mut saw_record = false;
     let mut saw_broadcast = false;
     for _ in 0..4 {
         match next_event(&mut ws).await {
-            Event::JournalEntry { entry } => {
-                if let EntryKind::AutonomyChanged { from, to } = entry.kind {
+            Event::SessionRecord { record, .. } => {
+                if let SessionEvent::Audit {
+                    event: AuditEvent::AutonomyChanged { from, to },
+                    ..
+                } = record.event
+                {
                     assert_eq!(from, "L2");
                     assert_eq!(to, "L3");
-                    saw_entry = true;
+                    assert_eq!(record.seq.get(), 4);
+                    saw_record = true;
                 }
             }
             Event::AutonomyChanged { level } => {
@@ -56,20 +59,26 @@ async fn set_autonomy_persists_and_broadcasts() {
             }
             other => panic!("unexpected event: {other:?}"),
         }
-        if saw_entry && saw_broadcast {
+        if saw_record && saw_broadcast {
             break;
         }
     }
-    assert!(saw_entry, "no autonomy_changed entry on the journal");
+    assert!(saw_record, "no autonomy_changed record in the session log");
     assert!(saw_broadcast, "no autonomy_changed live event");
 
-    // On-disk journal records the change.
-    let on_disk = read_all(daemon.paths.journal_file(&daemon.session)).unwrap();
+    // On-disk session log records the change in sequence order.
+    let on_disk = SessionLog::open(
+        daemon.paths.session_log_file(&daemon.session),
+        daemon.session,
+    )
+    .unwrap()
+    .replay()
+    .unwrap();
     assert!(
         on_disk
             .iter()
-            .any(|e| matches!(&e.kind, EntryKind::AutonomyChanged { to, .. } if to == "L3")),
-        "journal missing autonomy_changed entry"
+            .any(|record| matches!(record.event(), SessionEvent::Audit { event: AuditEvent::AutonomyChanged { to, .. }, .. } if to == "L3")),
+        "session log missing autonomy_changed record"
     );
 
     daemon.shutdown().await;
@@ -125,7 +134,7 @@ async fn approve_permission_for_unknown_request_is_silent_noop() {
         &mut ws,
         &Op::ApprovePermission {
             request_id: "01-does-not-exist".into(),
-            decision: PermissionDecisionKind::AllowOnce,
+            decision: PermissionDecision::AllowOnce,
         },
     )
     .await;

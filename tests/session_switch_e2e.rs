@@ -6,9 +6,9 @@ mod common;
 
 use std::time::Duration;
 
-use common::{next_event, send_op, Daemon};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
 use skope::fs::daemon::LockFile;
-use skope::fs::journal::EntryKind;
+use skope::fs::session_log::{AuditEvent, Event as SessionEvent};
 use skope::transport::proto::{Event, Op};
 
 async fn drain_until<S, T>(
@@ -35,15 +35,12 @@ where
     }
 }
 
-async fn subscribed<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>)
+async fn subscribed<S>(ws: &mut tokio_tungstenite::WebSocketStream<S>, session_id: String)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    send_op(ws, &Op::Subscribe { from: None }).await;
-    drain_until(ws, 5, |ev| {
-        matches!(ev, Event::Subscribed { .. }).then_some(())
-    })
-    .await;
+    let (_, replay) = subscribe(ws, session_id).await;
+    assert_initial_replay(&replay);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -52,13 +49,13 @@ async fn session_switch_new_moves_all_clients_and_updates_lock() {
         eprintln!("skip: python interpreter not available");
         return;
     };
-    let original = daemon.session.as_str().to_string();
+    let original = daemon.session.to_string();
 
     // Two clients on different transports both subscribe.
     let mut a = daemon.ws_uds().await;
     let mut b = daemon.ws_tcp().await;
-    subscribed(&mut a).await;
-    subscribed(&mut b).await;
+    subscribed(&mut a, original.clone()).await;
+    subscribed(&mut b, original.clone()).await;
 
     // Client A creates and switches to a fresh session.
     send_op(&mut a, &Op::SessionSwitch { session: None }).await;
@@ -95,13 +92,9 @@ async fn session_switch_new_moves_all_clients_and_updates_lock() {
     })
     .await;
     assert_eq!(welcome_id, new_a);
-    send_op(&mut a, &Op::Subscribe { from: None }).await;
-    let replayed = drain_until(&mut a, 5, |ev| match ev {
-        Event::Subscribed { replayed, .. } => Some(replayed),
-        _ => None,
-    })
-    .await;
-    assert_eq!(replayed, 0, "fresh session has an empty journal");
+    let (replayed, replay) = subscribe(&mut a, new_a).await;
+    assert_eq!(replayed, 3, "fresh session has three V1 seed records");
+    assert_initial_replay(&replay);
 
     drop(a);
     drop(b);
@@ -114,25 +107,30 @@ async fn session_switch_resume_replays_old_journal_with_banner() {
         eprintln!("skip: python interpreter not available");
         return;
     };
-    let original = daemon.session.as_str().to_string();
+    let original = daemon.session.to_string();
 
     let mut ws = daemon.ws_uds().await;
-    subscribed(&mut ws).await;
+    subscribed(&mut ws, original.clone()).await;
 
-    // Put something in the original session's journal.
+    // Put something in the original session log.
     send_op(
         &mut ws,
         &Op::Append {
-            entry: Box::new(EntryKind::UserIntent {
+            entry: Box::new(AuditEvent::UserIntent {
                 text: "explore the original session".into(),
             }),
         },
     )
     .await;
     drain_until(&mut ws, 5, |ev| match ev {
-        Event::JournalEntry { entry } => {
-            matches!(entry.kind, EntryKind::UserIntent { .. }).then_some(())
-        }
+        Event::SessionRecord { record, .. } => matches!(
+            record.event,
+            SessionEvent::Audit {
+                event: AuditEvent::UserIntent { .. },
+                ..
+            }
+        )
+        .then_some(()),
         _ => None,
     })
     .await;
@@ -165,30 +163,31 @@ async fn session_switch_resume_replays_old_journal_with_banner() {
 
     // Re-subscribe: replay carries the original user_intent AND a
     // kernel_restarted{session_resumed} banner appended on resume.
-    send_op(&mut ws, &Op::Subscribe { from: None }).await;
+    let (replayed, replay) = subscribe(&mut ws, original.clone()).await;
     let mut saw_intent = false;
     let mut saw_resume_banner = false;
-    drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => {
-            match &entry.kind {
-                EntryKind::UserIntent { text } if text.contains("original session") => {
-                    saw_intent = true;
-                }
-                EntryKind::KernelRestarted { reason, .. } => {
-                    assert!(matches!(
-                        reason,
-                        skope::fs::journal::KernelRestartReason::SessionResumed
-                    ));
-                    saw_resume_banner = true;
-                }
-                _ => {}
+    for record in replay {
+        match &record.event {
+            SessionEvent::Audit {
+                event: AuditEvent::UserIntent { text },
+                ..
+            } if text.contains("original session") => {
+                saw_intent = true;
             }
-            None
+            SessionEvent::Audit {
+                event: AuditEvent::KernelRestarted { reason, .. },
+                ..
+            } => {
+                assert!(matches!(
+                    reason,
+                    skope::fs::session_log::KernelRestartReason::SessionResumed
+                ));
+                saw_resume_banner = true;
+            }
+            _ => {}
         }
-        Event::Subscribed { .. } => Some(()),
-        _ => None,
-    })
-    .await;
+    }
+    assert_eq!(replayed, 5, "resume must replay the V1 journal records");
     assert!(saw_intent, "resumed journal must replay the original entry");
     assert!(
         saw_resume_banner,
@@ -206,7 +205,7 @@ async fn session_switch_refused_while_cell_running() {
         return;
     };
     let mut ws = daemon.ws_uds().await;
-    subscribed(&mut ws).await;
+    subscribed(&mut ws, daemon.session.to_string()).await;
 
     // Start a long-running cell.
     send_op(
@@ -219,9 +218,14 @@ async fn session_switch_refused_while_cell_running() {
     )
     .await;
     drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => {
-            matches!(entry.kind, EntryKind::CellStarted { .. }).then_some(())
-        }
+        Event::SessionRecord { record, .. } => matches!(
+            record.event,
+            SessionEvent::Audit {
+                event: AuditEvent::CellStarted { .. },
+                ..
+            }
+        )
+        .then_some(()),
         _ => None,
     })
     .await;

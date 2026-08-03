@@ -25,9 +25,10 @@ use ulid::Ulid;
 use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
 use skope::fs::session::{SessionId, WorkspacePaths};
+use skope::fs::session_log::{Event as SessionEvent, Record};
 use skope::kernel::{find_python, PythonPath};
 use skope::permissions::Autonomy;
-use skope::transport::proto::Op;
+use skope::transport::proto::{Event, Op};
 
 #[allow(dead_code)] // each integration test only uses a subset of fields.
 pub struct Daemon {
@@ -54,14 +55,14 @@ impl Daemon {
         bootstrap(&paths).unwrap();
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(paths.session_dir(&session)).unwrap();
-        let daemon_lock = acquire(&paths, session.as_str()).unwrap();
+        let daemon_lock = acquire(&paths, &session.to_string()).unwrap();
         let sock = daemon_lock.sock().to_path_buf();
 
         let tcp_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
         let (tx, rx) = oneshot::channel::<()>();
         let server_paths = paths.clone();
-        let server_session = session.clone();
+        let server_session = session;
         let server_sock = sock.clone();
         let join = tokio::spawn(async move {
             let _daemon_lock = daemon_lock;
@@ -179,6 +180,63 @@ where
             }
             return ev;
         }
+    }
+}
+
+/// Subscribe and return the V1 records replayed before completion.
+#[allow(dead_code)]
+pub async fn subscribe<S>(ws: &mut WebSocketStream<S>, session_id: String) -> (usize, Vec<Record>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    send_op(
+        ws,
+        &Op::Subscribe {
+            session_id,
+            after_seq: None,
+        },
+    )
+    .await;
+    let mut records = Vec::new();
+    loop {
+        match next_event(ws).await {
+            Event::SessionRecord { record, .. } => records.push(*record),
+            Event::SessionReplayComplete { replayed, .. } => {
+                assert_eq!(
+                    records.len(),
+                    replayed,
+                    "replay count must match V1 records"
+                );
+                return (replayed, records);
+            }
+            Event::SessionLogHeader { .. } => {}
+            event => panic!("expected V1 replay record or completion, got {event:?}"),
+        }
+    }
+}
+
+/// Assert the V1 seed records that initialize every new session journal.
+#[allow(dead_code)]
+pub fn assert_initial_replay(records: &[Record]) {
+    assert_eq!(
+        records.len(),
+        3,
+        "fresh session must replay its V1 seed records"
+    );
+    assert!(matches!(
+        records[0].event,
+        SessionEvent::ContextEpochStarted { .. }
+    ));
+    assert!(matches!(
+        records[1].event,
+        SessionEvent::KernelBootstrapStarted { clean: true, .. }
+    ));
+    assert!(matches!(
+        records[2].event,
+        SessionEvent::KernelBootstrapReady { .. }
+    ));
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(record.seq.get(), (index + 1) as u64);
     }
 }
 

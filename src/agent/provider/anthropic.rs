@@ -3,17 +3,23 @@
 //! Calls `POST /v1/messages` with `stream=true` and translates the SSE
 //! stream into `ProviderEvent`s.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex};
 use tracing::{debug, warn};
 
 use super::http::{classify_http_status, classify_send_error, classify_validate_status};
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
-use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
+use super::{
+    Message, MessageBlock, Provider, ProviderCallContext, ProviderError, ProviderEvent, Role,
+    ToolSpec,
+};
 
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u32 = 8192;
@@ -31,6 +37,7 @@ pub struct AnthropicProvider {
     /// intercept without code changes.
     api_url: String,
     max_tokens: u32,
+    thinking_by_context: Arc<Mutex<HashMap<String, Vec<WireBlock>>>>,
 }
 
 impl AnthropicProvider {
@@ -46,6 +53,7 @@ impl AnthropicProvider {
             model,
             api_url: format!("{base}/v1/messages"),
             max_tokens: DEFAULT_MAX_TOKENS,
+            thinking_by_context: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 }
@@ -95,7 +103,7 @@ struct WireMessage {
     content: Vec<WireBlock>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 enum WireBlock {
     #[serde(rename = "text")]
@@ -121,6 +129,10 @@ enum WireBlock {
         #[serde(skip_serializing_if = "Option::is_none")]
         cache_control: Option<CacheControl>,
     },
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String, signature: String },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -185,6 +197,7 @@ impl Provider for AnthropicProvider {
 
     async fn stream(
         &self,
+        context: &ProviderCallContext,
         system: &str,
         messages: Vec<Message>,
         tools: Vec<ToolSpec>,
@@ -192,6 +205,15 @@ impl Provider for AnthropicProvider {
     ) -> Result<(), ProviderError> {
         let mut wire_messages: Vec<WireMessage> =
             messages.into_iter().map(to_wire_message).collect();
+        if let Some(blocks) = self
+            .thinking_by_context
+            .lock()
+            .await
+            .get(&context.context_id)
+            .cloned()
+        {
+            restore_thinking_blocks(&mut wire_messages, blocks);
+        }
         apply_cache_markers(&mut wire_messages);
         let wire_tools: Vec<WireTool> = tools
             .iter()
@@ -235,6 +257,8 @@ impl Provider for AnthropicProvider {
         let mut stream = resp.bytes_stream();
         let mut buf = Vec::new();
         let mut current_tool: Option<PartialTool> = None;
+        let mut current_thinking: Option<PartialThinking> = None;
+        let mut thinking_blocks = Vec::new();
         let mut usage = UsageAcc::default();
         let mut done_sent = false;
 
@@ -268,10 +292,12 @@ impl Provider for AnthropicProvider {
                     if data.trim().is_empty() {
                         continue;
                     }
-                    handle_sse_data(
+                    handle_sse_data_with_thinking(
                         &data,
                         &events,
                         &mut current_tool,
+                        &mut current_thinking,
+                        &mut thinking_blocks,
                         &mut usage,
                         &mut done_sent,
                     )
@@ -287,6 +313,12 @@ impl Provider for AnthropicProvider {
         if !done_sent && !events.is_closed() {
             let _ = events.send(usage.done("end_of_stream".into())).await;
         }
+        if !thinking_blocks.is_empty() {
+            self.thinking_by_context
+                .lock()
+                .await
+                .insert(context.context_id.clone(), thinking_blocks);
+        }
         Ok(())
     }
 }
@@ -296,6 +328,13 @@ struct PartialTool {
     id: String,
     name: String,
     json_buf: String,
+}
+
+#[derive(Debug, Default)]
+struct PartialThinking {
+    content: String,
+    signature: String,
+    redacted: bool,
 }
 
 /// Usage counters accumulated across the SSE stream. `message_start`
@@ -325,10 +364,12 @@ fn usage_u32(usage: &serde_json::Value, field: &str) -> Option<u32> {
     usage.get(field).and_then(|t| t.as_u64()).map(|t| t as u32)
 }
 
-async fn handle_sse_data(
+async fn handle_sse_data_with_thinking(
     data: &str,
     events: &mpsc::Sender<ProviderEvent>,
     current_tool: &mut Option<PartialTool>,
+    current_thinking: &mut Option<PartialThinking>,
+    thinking_blocks: &mut Vec<WireBlock>,
     usage_acc: &mut UsageAcc,
     done_sent: &mut bool,
 ) -> Result<(), ProviderError> {
@@ -371,6 +412,24 @@ async fn handle_sse_data(
                     name,
                     json_buf: String::new(),
                 });
+            } else if kind == "thinking" || kind == "redacted_thinking" {
+                *current_thinking = Some(PartialThinking {
+                    redacted: kind == "redacted_thinking",
+                    ..PartialThinking::default()
+                });
+                if let Some(text) = block
+                    .and_then(|b| b.get("thinking"))
+                    .and_then(|t| t.as_str())
+                {
+                    if let Some(thinking) = current_thinking.as_mut() {
+                        thinking.content.push_str(text);
+                    }
+                }
+                if let Some(data) = block.and_then(|b| b.get("data")).and_then(|d| d.as_str()) {
+                    if let Some(thinking) = current_thinking.as_mut() {
+                        thinking.content.push_str(data);
+                    }
+                }
             }
         }
         "content_block_delta" => {
@@ -399,10 +458,38 @@ async fn handle_sse_data(
                         tool.json_buf.push_str(partial);
                     }
                 }
+                "thinking_delta" => {
+                    if let Some(thinking) = current_thinking.as_mut() {
+                        if let Some(text) = delta
+                            .and_then(|d| d.get("thinking"))
+                            .and_then(|t| t.as_str())
+                        {
+                            thinking.content.push_str(text);
+                        }
+                        if let Some(signature) = delta
+                            .and_then(|d| d.get("signature"))
+                            .and_then(|s| s.as_str())
+                        {
+                            thinking.signature.push_str(signature);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         "content_block_stop" => {
+            if let Some(thinking) = current_thinking.take() {
+                thinking_blocks.push(if thinking.redacted {
+                    WireBlock::RedactedThinking {
+                        data: thinking.content,
+                    }
+                } else {
+                    WireBlock::Thinking {
+                        thinking: thinking.content,
+                        signature: thinking.signature,
+                    }
+                });
+            }
             if let Some(tool) = current_tool.take() {
                 // A tool_use block that never received id or name from
                 // content_block_start is unusable downstream. Surface
@@ -471,6 +558,27 @@ async fn handle_sse_data(
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn handle_sse_data(
+    data: &str,
+    events: &mpsc::Sender<ProviderEvent>,
+    current_tool: &mut Option<PartialTool>,
+    usage_acc: &mut UsageAcc,
+    done_sent: &mut bool,
+) -> Result<(), ProviderError> {
+    handle_sse_data_with_thinking(
+        data,
+        events,
+        current_tool,
+        &mut None,
+        &mut Vec::new(),
+        usage_acc,
+        done_sent,
+    )
+    .await
+}
+
 fn to_wire_message(m: Message) -> WireMessage {
     let role = match m.role {
         Role::User => "user",
@@ -532,6 +640,18 @@ fn apply_cache_markers(messages: &mut [WireMessage]) {
     }
 }
 
+fn restore_thinking_blocks(messages: &mut [WireMessage], blocks: Vec<WireBlock>) {
+    if let Some(message) = messages
+        .iter_mut()
+        .rev()
+        .find(|message| message.role == "assistant")
+    {
+        let mut content = blocks;
+        content.append(&mut message.content);
+        message.content = content;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -565,6 +685,27 @@ mod tests {
         .await
         .expect_err("stop with truncated json must error");
         assert!(matches!(err, ProviderError::Transient(_)));
+    }
+
+    #[test]
+    fn thinking_blocks_are_restored_before_assistant_tool_blocks() {
+        let mut messages = vec![WireMessage {
+            role: "assistant",
+            content: vec![WireBlock::ToolUse {
+                id: "toolu_1".into(),
+                name: "read".into(),
+                input: serde_json::json!({}),
+            }],
+        }];
+        restore_thinking_blocks(
+            &mut messages,
+            vec![WireBlock::Thinking {
+                thinking: "inspect first".into(),
+                signature: "sig".into(),
+            }],
+        );
+        assert!(matches!(messages[0].content[0], WireBlock::Thinking { .. }));
+        assert!(matches!(messages[0].content[1], WireBlock::ToolUse { .. }));
     }
 
     #[tokio::test]

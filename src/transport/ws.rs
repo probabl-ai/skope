@@ -14,7 +14,7 @@ use tracing::{debug, info, warn};
 
 use crate::core::ops::{dispatch, OpOutcome};
 use crate::core::{ControlEvent, Daemon};
-use crate::fs::journal::Entry;
+use crate::fs::session_log::ValidatedRecord;
 use crate::transport::proto::{Event, Op};
 
 pub async fn drive<S>(daemon: Daemon, ws: WebSocketStream<S>) -> Result<()>
@@ -23,7 +23,11 @@ where
 {
     info!("connected");
     let (mut writer, mut reader) = ws.split();
-    let mut sub: Option<broadcast::Receiver<Entry>> = None;
+    let mut sub: Option<broadcast::Receiver<ValidatedRecord>> = None;
+    // The durable high-water mark included in the most recent replay. The
+    // receiver was installed before reading the log, so it may hold records
+    // already present in that replay.
+    let mut replay_through_seq: Option<u64> = None;
     // Connection-local handle, only used to own the live receiver. Ops
     // resolve `daemon.current()` themselves; this is refreshed whenever a
     // session swap is announced on the control channel.
@@ -73,6 +77,7 @@ where
                 state = daemon.current();
                 live = state.subscribe_live();
                 sub = None;
+                replay_through_seq = None;
                 if send_event(&mut writer, &Event::SessionChanged { session_id }).await.is_err() {
                     break;
                 }
@@ -87,8 +92,15 @@ where
             }
             broadcast_msg = next_broadcast => {
                 match broadcast_msg {
-                    Some(Ok(entry)) => {
-                        let ev = Event::JournalEntry { entry: Box::new(entry) };
+                    Some(Ok(record)) => {
+                        if replay_through_seq.is_some_and(|seq| record.sequence().get() <= seq) {
+                            continue;
+                        }
+                        replay_through_seq = Some(record.sequence().get());
+                        let ev = Event::SessionRecord {
+                            session_id: daemon.current().session_id().to_string(),
+                            record: Box::new(record.record().clone()),
+                        };
                         if send_event(&mut writer, &ev).await.is_err() {
                             break;
                         }
@@ -134,7 +146,13 @@ where
                     }
                     None => break,
                 };
-                if !handle_ws_message(&daemon, &mut writer, &mut sub, msg).await? {
+                if !handle_ws_message(
+                    &daemon,
+                    &mut writer,
+                    &mut sub,
+                    &mut replay_through_seq,
+                    msg,
+                ).await? {
                     break;
                 }
             }
@@ -149,7 +167,8 @@ where
 async fn handle_ws_message<S>(
     daemon: &Daemon,
     writer: &mut SplitSink<WebSocketStream<S>, Message>,
-    sub: &mut Option<broadcast::Receiver<Entry>>,
+    sub: &mut Option<broadcast::Receiver<ValidatedRecord>>,
+    replay_through_seq: &mut Option<u64>,
     msg: Message,
 ) -> Result<bool>
 where
@@ -179,12 +198,17 @@ where
                     receiver,
                     replay,
                     ack,
+                    through_seq,
                 } => {
                     for ev in replay {
                         send_event(writer, &ev).await?;
                     }
                     send_event(writer, &ack).await?;
                     *sub = Some(receiver);
+                    // The receiver was installed before the replay snapshot;
+                    // skip its queued copies through this durable boundary.
+                    // New records have strictly higher sequences.
+                    *replay_through_seq = Some(through_seq);
                 }
             }
         }

@@ -9,7 +9,7 @@
 //! `instructions`, `input` items, `function_call` / `function_call_output`,
 //! reasoning, all streamed via SSE events typed `response.*`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -23,7 +23,10 @@ use tracing::{debug, warn};
 use super::chatgpt_auth::ChatGptAuth;
 use super::http::{classify_http_status, classify_send_error};
 use super::sse::{find_sse_terminator, sse_data, sse_term_len};
-use super::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role, ToolSpec};
+use super::{
+    Message, MessageBlock, Provider, ProviderCallContext, ProviderError, ProviderEvent, Role,
+    ToolSpec,
+};
 
 const ORIGINATOR: &str = "codex_cli_rs";
 const OPENAI_BETA: &str = "responses=experimental";
@@ -34,7 +37,8 @@ pub struct ChatGptProvider {
     model: String,
     responses_url: String,
     auth_base_url: String,
-    session_id: String,
+    response_ids: Arc<Mutex<HashMap<String, String>>>,
+    input_lengths: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 impl ChatGptProvider {
@@ -55,7 +59,8 @@ impl ChatGptProvider {
             model,
             responses_url: format!("{base}/responses"),
             auth_base_url,
-            session_id: ulid::Ulid::new().to_string(),
+            response_ids: Arc::new(Mutex::new(HashMap::new())),
+            input_lengths: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -83,6 +88,8 @@ struct Request<'a> {
     stream: bool,
     store: bool,
     prompt_cache_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_response_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -90,7 +97,7 @@ struct Reasoning {
     effort: &'static str,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 enum InputItem {
     #[serde(rename = "message")]
@@ -108,7 +115,7 @@ enum InputItem {
     FunctionCallOutput { call_id: String, output: String },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 enum ContentPart {
     #[serde(rename = "input_text")]
@@ -117,7 +124,7 @@ enum ContentPart {
     OutputText { text: String },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct WireTool<'a> {
     #[serde(rename = "type")]
     ty: &'static str,
@@ -152,6 +159,7 @@ impl Provider for ChatGptProvider {
 
     async fn stream(
         &self,
+        context: &ProviderCallContext,
         system: &str,
         messages: Vec<Message>,
         tools: Vec<ToolSpec>,
@@ -167,21 +175,51 @@ impl Provider for ChatGptProvider {
                 parameters: &t.input_schema,
             })
             .collect();
-        let body = Request {
-            model: &self.model,
-            instructions: system,
-            input,
-            tools: wire_tools,
-            reasoning: Reasoning { effort: "medium" },
-            stream: true,
-            store: false,
-            prompt_cache_key: &self.session_id,
-        };
-
         // Up to two attempts: if the first comes back 401, refresh the
         // token forcefully and retry once.
         let mut refreshed_once = false;
+        let mut native_fallback_once = false;
         loop {
+            let previous_response_id = self
+                .response_ids
+                .lock()
+                .await
+                .get(&context.context_id)
+                .cloned();
+            let request_input = if previous_response_id.is_some() {
+                let start = self
+                    .input_lengths
+                    .lock()
+                    .await
+                    .get(&context.context_id)
+                    .copied()
+                    .unwrap_or(0);
+                input
+                    .iter()
+                    .skip(start)
+                    .filter(|item| {
+                        matches!(
+                            item,
+                            InputItem::Message { role: "user", .. }
+                                | InputItem::FunctionCallOutput { .. }
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                input.clone()
+            };
+            let body = Request {
+                model: &self.model,
+                instructions: system,
+                input: request_input,
+                tools: wire_tools.clone(),
+                reasoning: Reasoning { effort: "medium" },
+                stream: true,
+                store: false,
+                prompt_cache_key: &context.context_id,
+                previous_response_id,
+            };
             let (access_token, account_id) = self.current_creds().await?;
             let send_result = self
                 .client
@@ -190,7 +228,7 @@ impl Provider for ChatGptProvider {
                 .header("chatgpt-account-id", &account_id)
                 .header("OpenAI-Beta", OPENAI_BETA)
                 .header("originator", ORIGINATOR)
-                .header("session_id", &self.session_id)
+                .header("session_id", &context.context_id)
                 .header("accept", "text/event-stream")
                 .header("content-type", "application/json")
                 .json(&body)
@@ -215,10 +253,27 @@ impl Provider for ChatGptProvider {
             if !status.is_success() {
                 let headers = resp.headers().clone();
                 let body = resp.text().await.unwrap_or_default();
+                if !native_fallback_once
+                    && status.is_client_error()
+                    && body.contains("previous_response_id")
+                {
+                    self.response_ids.lock().await.remove(&context.context_id);
+                    self.input_lengths.lock().await.remove(&context.context_id);
+                    native_fallback_once = true;
+                    continue;
+                }
                 return Err(classify_http_status(status, &headers, &body));
             }
 
-            return consume_stream(resp, events).await;
+            return consume_stream(
+                resp,
+                events,
+                context.context_id.clone(),
+                self.response_ids.clone(),
+                self.input_lengths.clone(),
+                input.len(),
+            )
+            .await;
         }
     }
 }
@@ -226,15 +281,21 @@ impl Provider for ChatGptProvider {
 async fn consume_stream(
     resp: reqwest::Response,
     events: mpsc::Sender<ProviderEvent>,
+    context_id: String,
+    response_ids: Arc<Mutex<HashMap<String, String>>>,
+    input_lengths: Arc<Mutex<HashMap<String, usize>>>,
+    input_length: usize,
 ) -> Result<(), ProviderError> {
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::new();
     let mut tools: HashMap<String, PartialTool> = HashMap::new();
     let mut tool_order: Vec<String> = Vec::new();
+    let mut emitted_items: HashSet<String> = HashSet::new();
     let mut input_tokens: Option<u32> = None;
     let mut output_tokens: Option<u32> = None;
     let mut stop_reason: Option<String> = None;
     let mut done_sent = false;
+    let mut pending_response_id: Option<String> = None;
 
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
@@ -267,11 +328,13 @@ async fn consume_stream(
             if data.trim().is_empty() {
                 continue;
             }
-            handle_sse_data(
+            handle_sse_data_with_state(
                 &data,
                 &events,
+                &mut pending_response_id,
                 &mut tools,
                 &mut tool_order,
+                &mut emitted_items,
                 &mut input_tokens,
                 &mut output_tokens,
                 &mut stop_reason,
@@ -292,6 +355,13 @@ async fn consume_stream(
             })
             .await;
     }
+    if let Some(response_id) = pending_response_id {
+        response_ids
+            .lock()
+            .await
+            .insert(context_id.clone(), response_id);
+        input_lengths.lock().await.insert(context_id, input_length);
+    }
     Ok(())
 }
 
@@ -303,11 +373,13 @@ struct PartialTool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_sse_data(
+async fn handle_sse_data_with_state(
     data: &str,
     events: &mpsc::Sender<ProviderEvent>,
+    pending_response_id: &mut Option<String>,
     tools: &mut HashMap<String, PartialTool>,
     tool_order: &mut Vec<String>,
+    emitted_items: &mut HashSet<String>,
     input_tokens: &mut Option<u32>,
     output_tokens: &mut Option<u32>,
     stop_reason: &mut Option<String>,
@@ -346,6 +418,11 @@ async fn handle_sse_data(
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string();
+            if item_id.is_empty() {
+                return Err(ProviderError::Transient(
+                    "chatgpt stream: function_call missing item id".into(),
+                ));
+            }
             let call_id = item
                 .get("call_id")
                 .and_then(|s| s.as_str())
@@ -392,6 +469,14 @@ async fn handle_sse_data(
                 .and_then(|s| s.as_str())
                 .unwrap_or("")
                 .to_string();
+            if item_id.is_empty() {
+                return Err(ProviderError::Transient(
+                    "chatgpt stream: function_call missing item id".into(),
+                ));
+            }
+            if !emitted_items.insert(item_id.clone()) {
+                return Ok(());
+            }
             // Prefer the final `arguments` from the done event if present
             // (some streams omit per-token deltas for very short args).
             let final_args = item.get("arguments").and_then(|s| s.as_str());
@@ -457,6 +542,11 @@ async fn handle_sse_data(
         "response.completed" | "response.incomplete" => {
             // response.completed carries usage + final status.
             if let Some(resp) = value.get("response") {
+                if ty == "response.completed" {
+                    if let Some(response_id) = resp.get("id").and_then(|id| id.as_str()) {
+                        *pending_response_id = Some(response_id.to_string());
+                    }
+                }
                 if let Some(usage) = resp.get("usage") {
                     *input_tokens = usage
                         .get("input_tokens")
@@ -523,6 +613,35 @@ async fn handle_sse_data(
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+async fn handle_sse_data(
+    data: &str,
+    events: &mpsc::Sender<ProviderEvent>,
+    tools: &mut HashMap<String, PartialTool>,
+    tool_order: &mut Vec<String>,
+    input_tokens: &mut Option<u32>,
+    output_tokens: &mut Option<u32>,
+    stop_reason: &mut Option<String>,
+    done_sent: &mut bool,
+) -> Result<(), ProviderError> {
+    let mut pending_response_id = None;
+    let mut emitted_items = HashSet::new();
+    handle_sse_data_with_state(
+        data,
+        events,
+        &mut pending_response_id,
+        tools,
+        tool_order,
+        &mut emitted_items,
+        input_tokens,
+        output_tokens,
+        stop_reason,
+        done_sent,
+    )
+    .await
 }
 
 fn build_input_items(messages: Vec<Message>) -> Vec<InputItem> {

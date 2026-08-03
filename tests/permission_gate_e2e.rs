@@ -7,8 +7,8 @@ mod common;
 
 use std::time::Duration;
 
-use common::{next_event, send_op, Daemon};
-use skope::fs::journal::{EntryKind, PermissionDecisionKind};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
+use skope::fs::session_log::PermissionDecision;
 use skope::transport::proto::{Event, Op};
 use tokio::time::timeout;
 
@@ -40,43 +40,31 @@ async fn pending_approval_resolves_via_op() {
     .await;
     let _ = next_event(&mut a).await; // welcome
 
-    send_op(&mut a, &Op::Subscribe { from: None }).await;
-    let _ = next_event(&mut a).await; // subscribed
+    let (_, replay) = subscribe(&mut a, daemon.session.to_string()).await;
+    assert_initial_replay(&replay);
 
     // L2 -> L3 -> L2 round-trip.
     send_op(&mut a, &Op::SetAutonomy { level: "L3".into() }).await;
     let mut saw_l3 = false;
-    for _ in 0..4 {
+    for _ in 0..2 {
         match next_event(&mut a).await {
-            Event::AutonomyChanged { level } if level == "L3" => {
-                saw_l3 = true;
-                break;
-            }
-            Event::JournalEntry { entry } => {
-                if let EntryKind::AutonomyChanged { to, .. } = &entry.kind {
-                    if to == "L3" {
-                        // OK, keep looping for the live event.
-                    }
-                }
-            }
-            other => panic!("unexpected event: {other:?}"),
+            Event::AutonomyChanged { level } if level == "L3" => saw_l3 = true,
+            Event::SessionRecord { .. } => {}
+            event => panic!("expected V1 record or L3 AutonomyChanged, got {event:?}"),
         }
     }
     assert!(saw_l3, "no AutonomyChanged broadcast");
 
     send_op(&mut a, &Op::SetAutonomy { level: "L2".into() }).await;
     let mut saw_l2 = false;
-    for _ in 0..4 {
+    for _ in 0..2 {
         match next_event(&mut a).await {
-            Event::AutonomyChanged { level } if level == "L2" => {
-                saw_l2 = true;
-                break;
-            }
-            Event::JournalEntry { .. } => {}
-            other => panic!("unexpected event: {other:?}"),
+            Event::AutonomyChanged { level } if level == "L2" => saw_l2 = true,
+            Event::SessionRecord { .. } => {}
+            event => panic!("expected V1 record or L2 AutonomyChanged, got {event:?}"),
         }
     }
-    assert!(saw_l2);
+    assert!(saw_l2, "no AutonomyChanged broadcast");
 
     // ApprovePermission for an unknown id is a silent no-op — verify
     // the connection keeps working. Broadcast entries (e.g. the second
@@ -88,7 +76,7 @@ async fn pending_approval_resolves_via_op() {
         &mut a,
         &Op::ApprovePermission {
             request_id: "01-not-real".into(),
-            decision: PermissionDecisionKind::AllowOnce,
+            decision: PermissionDecision::AllowOnce,
         },
     )
     .await;
@@ -100,7 +88,7 @@ async fn pending_approval_resolves_via_op() {
                 saw_pong = true;
                 break;
             }
-            Ok(Event::JournalEntry { .. }) | Ok(Event::AutonomyChanged { .. }) => {}
+            Ok(Event::SessionRecord { .. }) | Ok(Event::AutonomyChanged { .. }) => {}
             Ok(other) => panic!("expected Pong, got {other:?}"),
             Err(_) => panic!("timeout waiting for Pong"),
         }

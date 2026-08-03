@@ -1,13 +1,13 @@
 //! End-to-end cell execution test: connect to a daemon over UDS, run a
 //! Python cell via `Op::CellRun`, observe the live stdout event and the
-//! persisted `cell_started` + `cell_exec` entries.
+//! persisted `cell_started` + `cell_exec` audit records.
 
 mod common;
 
 use std::time::Duration;
 
-use common::{next_event, send_op, Daemon};
-use skope::fs::journal::{CellStatus, EntryKind};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
+use skope::fs::session_log::{AuditEvent, CellStatus, Event as SessionEvent};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -18,11 +18,8 @@ async fn cell_run_emits_started_and_exec() {
     };
 
     let mut ws = daemon.ws_uds().await;
-    send_op(&mut ws, &Op::Subscribe { from: None }).await;
-    match next_event(&mut ws).await {
-        Event::Subscribed { .. } => {}
-        other => panic!("expected Subscribed, got {other:?}"),
-    }
+    let (_, replay) = subscribe(&mut ws, daemon.session.to_string()).await;
+    assert_initial_replay(&replay);
 
     send_op(
         &mut ws,
@@ -60,13 +57,20 @@ async fn cell_run_emits_started_and_exec() {
             }
         };
         match ev {
-            Event::JournalEntry { entry } => match entry.kind {
-                EntryKind::CellStarted { cell_id, .. } => {
+            Event::SessionRecord { record, .. } => match record.event {
+                SessionEvent::Audit {
+                    event: AuditEvent::CellStarted { cell_id, .. },
+                    ..
+                } => {
                     assert_eq!(cell_id, "c1");
                     saw_started = true;
                 }
-                EntryKind::CellExec {
-                    cell_id, envelope, ..
+                SessionEvent::Audit {
+                    event:
+                        AuditEvent::CellExec {
+                            cell_id, envelope, ..
+                        },
+                    ..
                 } => {
                     assert_eq!(cell_id, "c1");
                     got_exec = Some(envelope);

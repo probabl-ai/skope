@@ -1,9 +1,9 @@
-//! End-to-end transport test over UDS: subscribe / append / broadcast.
+//! End-to-end transport test over UDS: replay / append / broadcast.
 
 mod common;
 
-use common::{next_event, send_op, Daemon};
-use skope::fs::journal::{read_all, EntryKind};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
+use skope::fs::session_log::{AuditEvent, Event as SessionEvent, SessionLog};
 use skope::transport::proto::{Event, Op};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -28,19 +28,14 @@ async fn daemon_handles_full_protocol() {
         }
         ev => panic!("unexpected event: {ev:?}"),
     }
-    send_op(&mut a, &Op::Subscribe { from: None }).await;
-    match next_event(&mut a).await {
-        Event::Subscribed { from, replayed } => {
-            assert!(from.is_none());
-            assert_eq!(replayed, 0);
-        }
-        ev => panic!("expected Subscribed, got {ev:?}"),
-    }
+    let (replayed, replay) = subscribe(&mut a, daemon.session.to_string()).await;
+    assert_eq!(replayed, 3);
+    assert_initial_replay(&replay);
 
     send_op(
         &mut a,
         &Op::Append {
-            entry: Box::new(EntryKind::UserIntent {
+            entry: Box::new(AuditEvent::UserIntent {
                 text: "hello world".into(),
             }),
         },
@@ -50,9 +45,13 @@ async fn daemon_handles_full_protocol() {
     let (mut seen_entry, mut seen_pong) = (false, false);
     for _ in 0..4 {
         match next_event(&mut a).await {
-            Event::JournalEntry { entry } => match entry.kind {
-                EntryKind::UserIntent { text } => {
+            Event::SessionRecord { record, .. } => match record.event {
+                SessionEvent::Audit {
+                    event: AuditEvent::UserIntent { text },
+                    ..
+                } => {
                     assert_eq!(text, "hello world");
+                    assert_eq!(record.seq.get(), 4);
                     seen_entry = true;
                 }
                 other => panic!("unexpected entry: {other:?}"),
@@ -67,23 +66,30 @@ async fn daemon_handles_full_protocol() {
     assert!(seen_entry, "client A never received its appended entry");
     assert!(seen_pong, "no pong received");
 
-    let on_disk = read_all(daemon.paths.journal_file(&daemon.session)).unwrap();
-    assert_eq!(on_disk.len(), 1);
+    let on_disk = SessionLog::open(
+        daemon.paths.session_log_file(&daemon.session),
+        daemon.session,
+    )
+    .unwrap()
+    .replay()
+    .unwrap();
+    assert_eq!(on_disk.len(), 4);
+    assert_eq!(on_disk[3].sequence().get(), 4);
 
     // Client B: late subscriber replays + sees subsequent broadcast.
     let mut b = daemon.ws_uds().await;
-    send_op(&mut b, &Op::Subscribe { from: None }).await;
-    let (replayed_entry, replayed_count) =
-        match (next_event(&mut b).await, next_event(&mut b).await) {
-            (Event::JournalEntry { entry }, Event::Subscribed { replayed, .. }) => {
-                (entry, replayed)
-            }
-            (x, y) => panic!("unexpected pair: {x:?} {y:?}"),
-        };
-    assert_eq!(replayed_count, 1);
-    match replayed_entry.kind {
-        EntryKind::UserIntent { text } => assert_eq!(text, "hello world"),
-        other => panic!("unexpected replayed entry: {other:?}"),
+    let (replayed_count, mut replay) = subscribe(&mut b, daemon.session.to_string()).await;
+    assert_eq!(replayed_count, 4);
+    assert_initial_replay(&replay[..3]);
+    assert_eq!(replay.len(), 4);
+    let replayed_entry = replay.pop().unwrap();
+    assert_eq!(replayed_entry.seq.get(), 4);
+    match replayed_entry.event {
+        SessionEvent::Audit {
+            event: AuditEvent::UserIntent { text },
+            ..
+        } => assert_eq!(text, "hello world"),
+        other => panic!("unexpected replayed record: {other:?}"),
     }
 
     send_op(&mut b, &Op::Status).await;
@@ -93,7 +99,7 @@ async fn daemon_handles_full_protocol() {
             entries_in_session,
             ..
         } => {
-            assert_eq!(entries_in_session, 1);
+            assert_eq!(entries_in_session, 4);
             assert!(clients >= 1, "client count was {clients}");
         }
         ev => panic!("expected Status, got {ev:?}"),
@@ -102,7 +108,7 @@ async fn daemon_handles_full_protocol() {
     send_op(
         &mut a,
         &Op::Append {
-            entry: Box::new(EntryKind::AgentText {
+            entry: Box::new(AuditEvent::AgentText {
                 text: "second".into(),
             }),
         },
@@ -112,9 +118,14 @@ async fn daemon_handles_full_protocol() {
     let mut got_second = false;
     for _ in 0..4 {
         match next_event(&mut b).await {
-            Event::JournalEntry { entry } => {
-                if let EntryKind::AgentText { text } = entry.kind {
+            Event::SessionRecord { record, .. } => {
+                if let SessionEvent::Audit {
+                    event: AuditEvent::AgentText { text },
+                    ..
+                } = record.event
+                {
                     assert_eq!(text, "second");
+                    assert_eq!(record.seq.get(), 5);
                     got_second = true;
                 }
             }

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 use crate::core::ops::{dispatch, OpOutcome};
 use crate::core::{Daemon, SessionHandle};
-use crate::fs::journal::{EntryKind, PermissionDecisionKind};
+use crate::fs::session_log::{AuditEvent, Event as SessionEvent, PermissionDecision};
 use crate::plans::Plan;
 use crate::transport::proto::{Event, Op, PlanApprovalAction};
 
@@ -171,9 +171,9 @@ async fn dispatch_tool(daemon: &Daemon, name: &str, args: &Value) -> Result<Valu
                         Op::ApprovePermission {
                             request_id: gate.request_id,
                             decision: if approve {
-                                PermissionDecisionKind::AllowSession
+                                PermissionDecision::AllowSession
                             } else {
-                                PermissionDecisionKind::Deny
+                                PermissionDecision::Deny
                             },
                         }
                     };
@@ -203,29 +203,39 @@ async fn dispatch_checked(daemon: &Daemon, op: Op) -> Result<()> {
 }
 
 fn snapshot(state: &SessionHandle) -> Value {
-    let entries = state.read_all();
+    let records = state.replay_records().unwrap_or_else(|error| {
+        tracing::warn!(%error, "read session records for MCP snapshot failed");
+        Vec::new()
+    });
     let gate = pending_gate(state);
     let running = state.agent_busy();
     let (plan, _) = state.plan_store().current().unwrap_or_default();
     let mut value = json!({
         "state": if gate.is_some() { "gate" } else if running { "running" } else { "idle" },
-        "session": { "id": state.session_id().as_str() },
+        "session": { "id": state.session_id().to_string() },
         "plan": plan_view(&plan),
         "context": context_view(&state.context_status()),
     });
     if let Some(gate) = gate {
         value["gate"] = serde_json::to_value(gate).unwrap_or_default();
     }
-    if let Some(text) = latest_agent_text(&entries) {
+    if let Some(text) = latest_agent_text(&records) {
         value["note"] = json!(text);
         if !running && value["state"] == "idle" {
             value["summary"] = json!(text);
         }
     }
-    if let Some(error) = entries.iter().rev().find_map(|entry| match &entry.kind {
-        EntryKind::Error { message, .. } => Some(message.clone()),
-        _ => None,
-    }) {
+    if let Some(error) = records
+        .iter()
+        .rev()
+        .find_map(|record| match record.event() {
+            SessionEvent::Audit {
+                event: AuditEvent::Error { message, .. },
+                ..
+            } => Some(message.clone()),
+            _ => None,
+        })
+    {
         value["error"] = json!(error);
     }
     value
@@ -235,11 +245,17 @@ fn context_view(context: &crate::agent::reducer::ContextStatus) -> Value {
     serde_json::to_value(context).unwrap_or_default()
 }
 
-fn latest_agent_text(entries: &[crate::fs::journal::Entry]) -> Option<String> {
-    entries.iter().rev().find_map(|entry| match &entry.kind {
-        EntryKind::AgentText { text } => Some(text.clone()),
-        _ => None,
-    })
+fn latest_agent_text(records: &[crate::fs::session_log::ValidatedRecord]) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .find_map(|record| match record.event() {
+            SessionEvent::Audit {
+                event: AuditEvent::AgentText { text },
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        })
 }
 
 fn plan_view(plan: &Plan) -> Value {
@@ -273,18 +289,25 @@ fn progress_line(plan: &Plan) -> String {
 
 fn pending_gate(state: &SessionHandle) -> Option<crate::mcp::Gate> {
     let mut pending = std::collections::HashMap::new();
-    for entry in state.read_all() {
-        match entry.kind {
-            EntryKind::PermissionRequest {
+    let records = state.replay_records().ok()?;
+    for record in records {
+        let SessionEvent::Audit { event, .. } = record.event() else {
+            continue;
+        };
+        match event {
+            AuditEvent::PermissionRequested {
                 request_id,
                 tool,
                 scope,
                 rationale,
             } => {
-                pending.insert(request_id, (tool, scope, rationale));
+                pending.insert(
+                    request_id.clone(),
+                    (tool.clone(), scope.clone(), rationale.clone()),
+                );
             }
-            EntryKind::PermissionDecision { request_id, .. } => {
-                pending.remove(&request_id);
+            AuditEvent::PermissionDecided { request_id, .. } => {
+                pending.remove(request_id);
             }
             _ => {}
         }

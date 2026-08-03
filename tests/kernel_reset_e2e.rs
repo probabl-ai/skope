@@ -1,12 +1,12 @@
 //! End-to-end kernel reset: `Op::KernelReset` replaces the Python process,
-//! emits a `kernel_restarted` journal entry, and wipes in-memory state.
+//! emits a `kernel_restarted` audit record, and wipes in-memory state.
 
 mod common;
 
 use std::time::Duration;
 
-use common::{next_event, send_op, Daemon};
-use skope::fs::journal::{CellStatus, EntryKind, KernelRestartReason};
+use common::{assert_initial_replay, next_event, send_op, subscribe, Daemon};
+use skope::fs::session_log::{AuditEvent, CellStatus, Event as SessionEvent, KernelRestartReason};
 use skope::transport::proto::{Event, Op};
 
 /// Drain events until `f` returns `Some`, or panic after `secs`.
@@ -41,11 +41,8 @@ async fn kernel_reset_gives_fresh_namespace() {
         return;
     };
     let mut ws = daemon.ws_uds().await;
-    send_op(&mut ws, &Op::Subscribe { from: None }).await;
-    drain_until(&mut ws, 5, |ev| {
-        matches!(ev, Event::Subscribed { .. }).then_some(())
-    })
-    .await;
+    let (_, replay) = subscribe(&mut ws, daemon.session.to_string()).await;
+    assert_initial_replay(&replay);
 
     // Define a variable in the kernel namespace.
     send_op(
@@ -58,8 +55,11 @@ async fn kernel_reset_gives_fresh_namespace() {
     )
     .await;
     let status = drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => match entry.kind {
-            EntryKind::CellExec { envelope, .. } => Some(envelope.status),
+        Event::SessionRecord { record, .. } => match record.event {
+            SessionEvent::Audit {
+                event: AuditEvent::CellExec { envelope, .. },
+                ..
+            } => Some(envelope.status),
             _ => None,
         },
         _ => None,
@@ -70,11 +70,15 @@ async fn kernel_reset_gives_fresh_namespace() {
     // Reset the kernel.
     send_op(&mut ws, &Op::KernelReset).await;
     let (reason, old_pid, new_pid) = drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => match entry.kind {
-            EntryKind::KernelRestarted {
-                reason,
-                old_pid,
-                new_pid,
+        Event::SessionRecord { record, .. } => match record.event {
+            SessionEvent::Audit {
+                event:
+                    AuditEvent::KernelRestarted {
+                        reason,
+                        old_pid,
+                        new_pid,
+                    },
+                ..
             } => Some((reason, old_pid, new_pid)),
             _ => None,
         },
@@ -96,8 +100,11 @@ async fn kernel_reset_gives_fresh_namespace() {
     )
     .await;
     let envelope = drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => match entry.kind {
-            EntryKind::CellExec { envelope, .. } => Some(envelope),
+        Event::SessionRecord { record, .. } => match record.event {
+            SessionEvent::Audit {
+                event: AuditEvent::CellExec { envelope, .. },
+                ..
+            } => Some(envelope),
             _ => None,
         },
         _ => None,
@@ -121,11 +128,8 @@ async fn kernel_reset_during_running_cell_finalizes_it_then_banner() {
         return;
     };
     let mut ws = daemon.ws_uds().await;
-    send_op(&mut ws, &Op::Subscribe { from: None }).await;
-    drain_until(&mut ws, 5, |ev| {
-        matches!(ev, Event::Subscribed { .. }).then_some(())
-    })
-    .await;
+    let (_, replay) = subscribe(&mut ws, daemon.session.to_string()).await;
+    assert_initial_replay(&replay);
 
     // A long-sleeping cell.
     send_op(
@@ -138,9 +142,14 @@ async fn kernel_reset_during_running_cell_finalizes_it_then_banner() {
     )
     .await;
     drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => {
-            matches!(entry.kind, EntryKind::CellStarted { .. }).then_some(())
-        }
+        Event::SessionRecord { record, .. } => matches!(
+            record.event,
+            SessionEvent::Audit {
+                event: AuditEvent::CellStarted { .. },
+                ..
+            }
+        )
+        .then_some(()),
         _ => None,
     })
     .await;
@@ -150,14 +159,19 @@ async fn kernel_reset_during_running_cell_finalizes_it_then_banner() {
     send_op(&mut ws, &Op::KernelReset).await;
     let mut saw_cell_final = false;
     drain_until(&mut ws, 15, |ev| match ev {
-        Event::JournalEntry { entry } => match entry.kind {
-            EntryKind::CellExec { cell_id, .. } | EntryKind::CellAborted { cell_id, .. }
-                if cell_id == "slow" =>
-            {
+        Event::SessionRecord { record, .. } => match record.event {
+            SessionEvent::Audit {
+                event:
+                    AuditEvent::CellExec { cell_id, .. } | AuditEvent::CellAborted { cell_id, .. },
+                ..
+            } if cell_id == "slow" => {
                 saw_cell_final = true;
                 None
             }
-            EntryKind::KernelRestarted { .. } => {
+            SessionEvent::Audit {
+                event: AuditEvent::KernelRestarted { .. },
+                ..
+            } => {
                 assert!(
                     saw_cell_final,
                     "kernel_restarted arrived before the cell was finalized"
@@ -181,9 +195,13 @@ async fn kernel_reset_during_running_cell_finalizes_it_then_banner() {
     )
     .await;
     let envelope = drain_until(&mut ws, 10, |ev| match ev {
-        Event::JournalEntry { entry } => match entry.kind {
-            EntryKind::CellExec {
-                cell_id, envelope, ..
+        Event::SessionRecord { record, .. } => match record.event {
+            SessionEvent::Audit {
+                event:
+                    AuditEvent::CellExec {
+                        cell_id, envelope, ..
+                    },
+                ..
             } if cell_id == "after" => Some(envelope),
             _ => None,
         },
