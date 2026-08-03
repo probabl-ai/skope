@@ -1,5 +1,8 @@
 # Context rollover and emergency compaction
 
+Status: historical. The rollover and compaction lifecycle is superseded by
+[41](41-typed-session-log.md).
+
 Long sessions must not grow until a provider rejects the next request. Skope
 uses automatic session rollover as the normal path and in-place compaction only
 as a last resort for a task that cannot reach a session boundary.

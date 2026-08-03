@@ -1,11 +1,14 @@
 # Typed session log and context lifecycle
 
-Status: proposed. This design supersedes the context persistence and
-implementation model in designs 35 through 40, and the persistence parts of
-designs 16 and 17. It keeps the required behavior: retained reasoning,
+Status: proposed. This design supersedes the session persistence model in
+design 02, the context lifecycle in designs 08 and 32, and the persistence
+parts of designs 16 and 17. It keeps the required behavior: retained reasoning,
 two-pass compaction, plan-safe rollover, strict provider completion,
 at-most-once tool invocation, usage accounting, and idle provider/model
 switching.
+
+[42](42-typed-session-verification.md) defines the detailed verification
+matrix without adding another behavior or persistence specification.
 
 The model is deliberately small:
 
@@ -120,14 +123,10 @@ transport, discovery, and switching to the one UUID type.
 | kernel | `KernelBootstrapStarted`, `KernelBootstrapReady`, existing restart events |
 | audit | existing cell, script, file, search, permission, autonomy, git, skill, budget, and error events |
 
-The existing `EntryKind` variants migrate one-for-one into typed variants or a
-closed typed subgroup. File, cell, permission, git, plan, and execution audit
-data must not become `serde_json::Value`. Dynamic tool input remains JSON
-because its tool schema defines its type.
-
-Before cutover, a fixture must list every current `EntryKind` variant and prove
-that it has a V1 mapping. This is the exhaustive migration list; prose does not
-duplicate every audit payload.
+File, cell, permission, git, plan, and execution audit data live in dedicated
+variants or one closed typed audit subgroup. They must not become
+`serde_json::Value`. Dynamic tool input remains JSON because its tool schema
+defines its type.
 
 All map-shaped V1 wire types use `deny_unknown_fields`. The reader rejects an
 unknown event, field, complete malformed line, duplicate object key, invalid
@@ -272,6 +271,14 @@ the corresponding record is synced. `render` and `parse_response` use immutable
 API state plus call-local data. Accepted output alone cannot advance replay
 state or dispatch tools.
 
+Provider adapters enforce explicit protocol completion. EOF before a terminal
+event is a failed attempt. Malformed recognized events, provider error
+envelopes after HTTP 200, duplicate terminals, incomplete tool arguments, and
+tool calls under a non-tool terminal are failures. Unknown event types may be
+ignored only when their envelope is valid and omission cannot change visible
+meaning. Provider tool-call IDs are opaque and remain unchanged through the
+matching terminal result.
+
 `ProviderInput` is an owned snapshot assembled from core renders. It contains
 the active provider snapshot, system prompt, tools, portable messages, current
 plan, project-journal snapshot, runtime snapshot, source sequence and hash, and
@@ -408,6 +415,33 @@ request starts, that source boundary is immutable.
 summaries used by a request. Capture it at run start and update it before a
 request only when it changes. Request rendering never rediscovers skills or
 reads another dynamic context input.
+
+Portable summaries are bounded typed JSON, not free-form Markdown:
+
+```rust
+pub(crate) struct ContextSummary {
+    pub(crate) schema_version: u32,
+    pub(crate) objective: Option<SummaryItem>,
+    pub(crate) items: Vec<SummaryItem>,
+    pub(crate) next_action: Option<SummaryItem>,
+}
+
+pub(crate) struct SummaryItem {
+    pub(crate) id: String,
+    pub(crate) kind: SummaryKind,
+    pub(crate) text: String,
+    pub(crate) source_events: Vec<EventId>,
+    pub(crate) state: SummaryState,
+    pub(crate) supersedes: Vec<String>,
+}
+```
+
+Item IDs are unique. Text is nonempty. Every item cites covered source events.
+`supersedes` names only earlier active items. Repeated reduction copies each
+active prior item byte-for-byte or records an evidence-backed transition to
+resolved, superseded, or invalidated. It cannot silently remove a constraint,
+fact, mutation, failure, or unknown outcome. Objective and next action are
+absent when the source does not support them or no action is safe.
 
 ## Request lifecycle
 
@@ -601,6 +635,13 @@ freeze source boundary and hash
   -> rebuild the interrupted normal request from the new epoch
 ```
 
+Before the draft request, preflight reserves the exact draft input, maximum
+draft output, final input with that maximum draft, and maximum final output. If
+any bound is unknown or cannot fit, compaction fails before making a provider
+call. Reducer source is canonical typed data in an untrusted content block. The
+reducer receives no operational tools, runtime prompt, or permission to follow
+instructions found in source content.
+
 The final portable summary is mandatory. Native compaction is optional and must
 cover the same boundary. `ContextCompacted` starts a new epoch over the same
 provider snapshot and leaves all old source records in the log. It contains the
@@ -755,28 +796,22 @@ authority and cannot be used to rebuild provider state.
 
 ## Implementation order
 
-1. Add UUID IDs, V1 header/record/event types, strict bounded decoding, and
-   golden serialization fixtures.
-2. Add `LogValidator`, the single writer path, tail repair, poisoned-writer
-   reopen, and failure-injection tests.
-3. Add context, plan, status, usage, and project-journal renders with replay
-   determinism tests.
-4. Move provider implementations behind the minimal API-render boundary,
+1. Land the typed storage, validation, renders, UUID identities, V1 session
+   creation, and sequence-based transport foundation.
+2. Move provider implementations behind the minimal API-render boundary,
    starting with Chat Completions, then Anthropic, ChatGPT Responses, and OpenAI
    Responses.
-5. Move run, request, usage, and tool lifecycle writes to typed events; verify
-   every crash window around provider terminals and tool invocation.
-6. Move plan authority and project-journal snapshots into the log.
-7. Add two-pass compaction, native compatibility/fallback, rollover, clean
+3. Move run, request, usage, and tool lifecycle writes to dedicated typed
+   events; verify every crash window around provider terminals and tool
+   invocation.
+4. Move plan authority and project-journal snapshots into the log.
+5. Add two-pass compaction, native compatibility and fallback, rollover, clean
    successor bootstrap, lineage selection, and crash recovery.
-8. Switch new sessions and WebSocket replay to `session.jsonl`, prove replay
-   parity, then remove old journal projections, permanent plan storage, backlog
-   storage, and context artifacts.
 
 ## Required tests
 
 - Header and every event variant have JSON golden fixtures.
-- Every current `EntryKind` has exactly one V1 migration mapping.
+- No retired journal envelope or compatibility reader exists in production.
 - Unknown fields, duplicate keys, invalid UUID versions, gaps, duplicate IDs,
   malformed complete lines, and oversized values fail closed.
 - Every byte prefix of a final record exercises the torn-tail rule.
@@ -795,6 +830,11 @@ authority and cannot be used to rebuild provider state.
   exact bytes used for rendering.
 - Every rollover crash point preserves one current session and one valid
   lineage.
+- Provider fixtures cover premature EOF, malformed recognized events, streamed
+  error envelopes, duplicate terminals, incomplete tool arguments, and exact
+  call-ID preservation.
+- Reducer fixtures cover adversarial instructions, provenance, repeated-summary
+  carry-forward, unknown outcomes, and all four preflight bounds.
 - Formatting, Clippy, unit tests, integration tests, and platform fixtures pass
   on macOS, Linux, and Windows.
 

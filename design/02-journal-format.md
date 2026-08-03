@@ -1,5 +1,8 @@
 # Journal format
 
+Status: historical. The session persistence format is superseded by
+[41](41-typed-session-log.md).
+
 The journal **is** the chat **is** the audit trail **is** the session state. One file per session, append-only, on disk, under skope's hidden state dir.
 
 ```

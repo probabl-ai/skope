@@ -1,5 +1,8 @@
 # Skore integration
 
+Status: integration behavior retained. Session persistence is superseded by
+[41](41-typed-session-log.md).
+
 Skore is the substrate for evaluation. The skore Project is the agent's persistent evidential memory.
 
 ## What lives where

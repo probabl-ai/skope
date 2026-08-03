@@ -1,5 +1,8 @@
 # Python state and checkpoints
 
+Status: kernel-state behavior retained. Session persistence and recovery are
+superseded by [41](41-typed-session-log.md).
+
 The kernel namespace is ephemeral. Durable state lives on disk (skore Project, files, the journal). Checkpointing expensive in-memory values is a v1 feature.
 
 ## v0 posture

@@ -1,5 +1,8 @@
 # Architecture overview
 
+Status: architecture retained. Session persistence and lifecycle details are
+superseded by [41](41-typed-session-log.md).
+
 Three layers. One binary. One transport.
 
 ```

@@ -1,5 +1,8 @@
 # Agent loop
 
+Status: behavior retained. Session event and context lifecycle details are
+superseded by [41](41-typed-session-log.md).
+
 Plan-first. Two modes: cell exploration (Mode A) and file authoring (Mode B). The agent decides which to use; the loop dispatches both through the same machinery.
 
 ## The loop

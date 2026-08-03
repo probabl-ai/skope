@@ -1,5 +1,8 @@
 # Context pipeline
 
+Status: historical. The context lifecycle and render model are superseded by
+[41](41-typed-session-log.md).
+
 The agent builds its LLM prompt by running journal entries through a **middleware chain**. Each middleware is a small pure function. v0 ships a few simple ones; later additions are just new entries in the chain.
 
 ## The shape

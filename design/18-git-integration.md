@@ -1,5 +1,8 @@
 # Git integration
 
+Status: git behavior retained. Session event names and persistence are
+superseded by [41](41-typed-session-log.md).
+
 Skope treats the workspace's git history as the durable record of
 *completed plan steps*. Every step that reaches `Done` becomes a
 commit; anything the user (or earlier ad-hoc work) left uncommitted

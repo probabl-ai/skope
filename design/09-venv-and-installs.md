@@ -1,5 +1,8 @@
 # Venv and installs
 
+Status: environment behavior retained. Session persistence and event shapes are
+superseded by [41](41-typed-session-log.md).
+
 > First-run behavior was finalized in [27](27-first-run-and-provider-setup.md).
 > Pixi markers select pixi; every other workspace defaults to uv. An empty
 > workspace runs `uv init` followed by `uv sync`.

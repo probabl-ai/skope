@@ -1,5 +1,8 @@
 # Turn budget & repetition guard
 
+Status: budget behavior retained. Session event names and lifecycle integration
+are superseded by [41](41-typed-session-log.md).
+
 The agent loop has two safety mechanisms that bound work per user prompt:
 a **tool-iteration budget** that limits how many turns the model gets
 before the loop forces a self-review, and a **repetition guard** that

@@ -1,5 +1,8 @@
 # VS Code integration
 
+Status: integration direction retained. Session persistence is superseded by
+[41](41-typed-session-log.md).
+
 A thin VS Code extension. Skope's daemon does the heavy lifting; the extension is a webview host + a few commands.
 
 ## What the extension does

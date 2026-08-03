@@ -1,5 +1,8 @@
 # Script runner (`script_run`)
 
+Status: script behavior retained. Session event names and recovery integration
+are superseded by [41](41-typed-session-log.md).
+
 The agent's `cell_run` covers Python that should share state with the
 session's long-lived kernel namespace. It does **not** cover scripts on
 disk that should run in a fresh process — training runs, batch jobs,
