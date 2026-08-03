@@ -27,7 +27,8 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [20](20-providers.md) | Providers | One provider per daemon; Anthropic + OpenAI Responses, selection |
 | [21](21-provider-auth.md) | Provider auth | API key + ChatGPT-subscription OAuth (PKCE), token store |
 | [22](22-turn-budget.md) | Turn budget & repetition guard | 64-turn windows × 3 soft resets, doom-loop detector |
-| [24](24-tui.md) | TUI client | Terminal alternative to the web view; same WS protocol |
+| [24](24-tui.md) | TUI client (abandoned) | Historical terminal-client design; not in implementation scope |
+| [25](25-sessions-and-kernel-reset.md) | Sessions and kernel reset | Workspace-wide session switching and clean kernel replacement |
 | [26](26-mcp-bridge.md) | MCP bridge | Historical stdio bridge design; superseded by [31](31-mcp-daemon-endpoint.md) |
 | [27](27-first-run-and-provider-setup.md) | First run and provider setup | Zero-friction daemon startup, login, config paths, uv/pixi |
 | [28](28-remote-async-mcp.md) | Remote async over MCP | Historical bridge analysis; superseded by [31](31-mcp-daemon-endpoint.md) |
@@ -35,10 +36,19 @@ Working notes that capture the design as we iterate. Read in order if you're new
 | [30](30-mcp-schema.md) | MCP wire schema | Historical bridge schema; superseded by [31](31-mcp-daemon-endpoint.md) |
 | [31](31-mcp-daemon-endpoint.md) | MCP daemon endpoint | Stateless MCP HTTP hosted by `skope daemon`; supersedes the bridge docs |
 | [32](32-context-rollover.md) | Context rollover | Two-stage validated handoff at task boundaries; emergency compaction as a last resort |
+| [33](33-agent-harness.md) | Agent harness | Durable tool turns, retries, cancellation, and Hub compatibility |
+| [34](34-provider-context.md) | Provider context | Run/context identity and provider-native state boundaries |
+| [35](35-context-engine.md) | Context engine | Proposed durable transcript, recovery, safe-point rollover, and projection contracts |
+| [36](36-context-reduction.md) | Context reduction | Exact budgeting and mandatory two-pass portable compaction |
+| [37](37-provider-contexts.md) | Provider contexts | Durable private reasoning, native compatibility, and idle switching |
+| [38](38-context-verification.md) | Context verification | Crash matrices, goldens, privacy tests, and delivery gates |
+| [39](39-context-design-review.md) | Context design review | Five plan-and-critique cycles recorded as ten stages |
+| [40](40-context-implementation-plan.md) | Context implementation (historical) | Superseded implementation model |
+| [41](41-typed-session-log.md) | Typed session lifecycle | V1 event log, renders, usage, compaction, provider context, and rollover |
 
 ## What we believe
 
-- **One binary, one transport, one source of truth on disk.** Skope is the daemon + embedded SPA + bundled Python helper, talking WebSocket. State lives in `journal.jsonl`, `plan/PLAN.md`, and `skore_project/`.
+- **One binary, one transport, one session source of truth.** Skope is the daemon + embedded SPA + bundled Python helper, talking WebSocket. Session state lives in typed `session.jsonl` events; renders are disposable.
 - **Plan-first agent, two modes.** Cells for exploration, files for codification. Same loop, same approval machinery.
 - **Methodology in skills, mechanics in code.** Skills are markdown files the agent loads on demand. The skope binary doesn't bake the methodology in; it ships skills that encode it.
 - **Skore is the substrate.** Reports, diagnosis, comparisons live in skore Project. The agent reads them; the LLM never sees raw report bytes.

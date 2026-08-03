@@ -1,5 +1,8 @@
 # Backlog
 
+Status: superseded by the project `journal.md` design in
+[41](41-typed-session-log.md).
+
 Workspace-scoped parking lot for ideas that aren't worth committing to a
 plan right now. The agent surfaces backlog items at natural moments —
 notably right after `plan.finish` — but never auto-promotes them. The

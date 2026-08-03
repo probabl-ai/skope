@@ -1,5 +1,8 @@
 # Planning
 
+Status: behavior retained. Plan persistence and edit-file authority are
+superseded by [41](41-typed-session-log.md).
+
 Every non-trivial agent run is anchored to a **plan**: a markdown document
 the agent drafts up front, the user approves at L2 (auto-approved at L3),
 and the agent then works against. The plan is the *direction-level

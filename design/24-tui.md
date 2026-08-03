@@ -1,5 +1,9 @@
 # TUI client
 
+Status: abandoned. This document is retained as historical design context and
+is not part of the implementation plan. Designs 03 and 41 are authoritative
+for current transport and session-log behavior.
+
 A terminal client for skope, an alternative to the embedded web view. Same
 daemon, same WebSocket protocol; just a different renderer.
 

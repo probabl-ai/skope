@@ -9,11 +9,12 @@ restart the daemon.
 
 **One daemon, one active session, switched in place.** The daemon keeps a
 single active session per workspace (unchanged), but can swap it at runtime:
-tear down the current `SessionHandle`, build a new one (fresh journal writer,
-broadcast channels, plan/backlog stores, fresh kernel), and tell every
-connected client to re-bootstrap. Clients are never disconnected — the web UI
-is served by this same daemon, so a daemon restart would kill the page that
-asked for the switch.
+tear down the current `SessionState`, build a new one (validated session log,
+typed renders, broadcast channels, fresh kernel), and tell every connected
+client to re-bootstrap. Clients are never disconnected — the web UI is served
+by this same daemon, so a daemon restart would kill the page that asked for the
+switch. Design 41 defines session identity and persistence; design 03 defines
+the replay wire contract.
 
 A switch moves **all** connected clients together. Per-client sessions
 (daemon hosting several live kernels) is explicitly out of scope for v0.
@@ -26,49 +27,51 @@ Client → server:
 {"op": "kernel_reset"}                       // fresh interpreter, same session
 {"op": "session_list"}                       // enumerate sessions on disk
 {"op": "session_switch", "session": null}    // create + switch to a fresh session
-{"op": "session_switch", "session": "2026-06-10-091422-calm-river"}
+{"op": "session_switch", "session": "019..."}
 ```
 
 Server → client:
 
 ```jsonc
-{"event": "session_list", "current": "2026-…", "sessions": [
-  {"id": "2026-…-calm-river", "last_active": "2026-06-10T09:14:22Z",
-   "entries": 87, "title": "fit a baseline on june.csv"}
+{"event": "session_list", "current": "019...", "sessions": [
+  {"id": "019...", "label": "calm-river",
+   "last_active": "2026-06-10T09:14:22Z", "records": 87,
+   "title": "fit a baseline on june.csv"}
 ]}
-{"event": "session_changed", "session_id": "2026-…-calm-river"}
+{"event": "session_changed", "session_id": "019...", "label": "calm-river"}
 ```
 
-`session_list` metadata is computed cheaply: one `stat` of `journal.jsonl`
-for `last_active` (mtime), a line count for `entries`, and a bounded
-head-scan (first 16 KiB) for `title` — the first `user_intent` text,
-truncated. No full journal parses.
+`session_list` metadata is computed cheaply: one `stat` of `session.jsonl` for
+`last_active` (mtime), a line count excluding the header for `records`, and a
+bounded head-scan (first 16 KiB) for `title` — the first `UserMessage` text,
+truncated. Listing does not replace strict validation when a session is opened.
 
 Sessions are ordered most recently active first (`last_active` mtime, then
-creation order for sessions without a journal yet), so the freshest session
+creation order for sessions without a session log yet), so the freshest session
 is on top of every picker. Clients render the list as delivered — no
 client-side re-sorting.
 
 `session_changed` is broadcast to **every** connection, including the
 initiator (one code path for all clients). On receiving it a client must:
 
-1. Clear all transcript-derived state (entries, dedupe set, streaming
-   buffers, running flags, pending permission cards, plan/backlog caches).
+1. Clear all transcript-derived state (records, sequence cursor, streaming
+   buffers, running flags, pending permission cards, plan/journal caches).
 2. Re-send `hello` — the fresh `welcome` carries the new session's id, plan
-   and backlog.
-3. Re-send `subscribe {from: null}` — full replay of the new journal.
+   and project-journal state.
+3. Re-send `subscribe {session_id, after_seq: null}` — full replay of the new
+   session log.
 
 This is exactly the connect-time bootstrap, so clients treat
 `session_changed` as a soft reconnect.
 
-## Journal addition
+## Session-log event
 
 ```jsonc
 {"type": "kernel_restarted", "reason": "user_requested" | "session_resumed",
  "old_pid": 4242, "new_pid": 4321}
 ```
 
-A journal entry, **not** a live event: it replays on subscribe, so the
+A session record, **not** a live event: it replays on subscribe, so the
 restart banner is durable and correctly positioned between the stale cells
 and whatever runs next. Clients render it as the design/14 banner:
 
@@ -76,7 +79,7 @@ and whatever runs next. Clients render it as the design/14 banner:
 > Re-run cells you need, or load artifacts from disk.
 
 `reason: session_resumed` is appended when a switch resumes an existing
-session — its journal shows old cells whose in-memory values no longer
+session — its log shows old cells whose in-memory values no longer
 exist, so the same banner applies (`old_pid` is omitted; the previous kernel
 belonged to a different daemon run).
 
@@ -93,14 +96,14 @@ belonged to a different daemon run).
 
 ## Daemon mechanics
 
-`core::daemon::Daemon` wraps the swappable `SessionHandle`:
+`core::daemon::Daemon` wraps the swappable `SessionState`:
 
-- `current: RwLock<SessionHandle>` — ops resolve the handle per-op, so an op
+- `current: RwLock<SessionState>` — ops resolve the state per-op, so an op
   racing a swap always lands on the new session.
 - a daemon-scoped control broadcast carrying `SessionChanged` — per-session
   broadcast channels stay as they are (replay correctness pairs a receiver
-  with one journal); each WS connection listens on the control channel,
-  re-fetches `current()`, drops its journal receiver, and forwards
+  with one session log); each WS connection listens on the control channel,
+  re-fetches `current()`, drops its record receiver, and forwards
   `session_changed` to its client.
 - a `lifecycle` mutex serializing reset/switch against each other.
 
@@ -110,8 +113,8 @@ old session/kernel is untouched and the op is cleanly retryable.
 Switch details: autonomy level carries over; session-scoped permission
 allows are reset (fresh `PermissionStore`, persisted "always" rules
 survive); pending permission prompts are structurally excluded by the
-agent-busy refusal and defensively cancelled (auto-deny into the old
-journal); the lock file's `session_id` is rewritten while preserving the pid
+agent-busy refusal and defensively cancelled (auto-deny into the old session
+log); the lock file's `session_id` is rewritten while preserving the pid
 and published UDS/TCP endpoints. If the metadata file disappeared, the daemon
 rebuilds it from its live endpoint state.
 
@@ -130,7 +133,7 @@ reset-kill, switch-kill, and spontaneous kernel crashes with one mechanism.
 
 ## Known cosmetic effects
 
-- `status.clients` counts journal-broadcast receivers on the *current*
+- `status.clients` counts record-broadcast receivers on the *current*
   session, so it dips right after a switch until clients resubscribe.
 - A brief double-kernel overlap (<1 s) exists during spawn-first; one idle
   python interpreter for the duration of the swap.
