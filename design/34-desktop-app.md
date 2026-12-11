@@ -36,16 +36,22 @@ In:
   `/opt/homebrew/bin` and `/usr/local/bin`, then the inherited `PATH`. The
   daemon gets the same `PATH` so it can find `uv`. This matters because an app
   started from Finder or the Dock inherits only a minimal `PATH`.
-- A macOS `skope.app` bundle, unsigned, built locally with the Tauri CLI:
-  `cd desktop && cargo tauri build --bundles app` (output in
-  `desktop/target/release/bundle/macos/`). Install the CLI with
-  `cargo install tauri-cli --version "^2" --locked`.
+- A macOS `skope.app` bundle, unsigned, built locally with the Tauri CLI
+  (`cargo install tauri-cli --version "^2" --locked`). Output is in
+  `desktop/target/release/bundle/macos/`.
+  - `just desktop-app` builds the root `skope` release binary and bundles it
+    as a Tauri sidecar (`Contents/MacOS/skope`), via the extra config
+    `desktop/tauri.bundle.conf.json`. The app finds it next to its own
+    executable, so no separate `skope` install is needed.
+  - `cd desktop && cargo tauri build --bundles app` builds a slim app without
+    the sidecar; it needs `skope` on the search path. The sidecar lives in a
+    separate config because `externalBin` makes every build, including plain
+    `cargo run`, require the binary to exist.
 
 Out:
 
-- Bundling `skope` into the app as a Tauri sidecar. v0 needs `skope` already
-  installed (`uv tool install skope`). A bundled build follows once the
-  installer story is settled.
+- Bundling `uv`. The workspace environment is still created with `uv`
+  (design 09), so `uv` must be installed on the machine.
 - Installers (dmg, msi, deb), code signing, notarization, auto-update. The
   local `.app` is unsigned: fine on the machine that built it, but Gatekeeper
   blocks it once downloaded.
@@ -74,6 +80,6 @@ already reach the daemon's loopback port; the desktop app does not change that.
 
 ## Open questions
 
-- Sidecar bundling vs requiring a separate `skope` install.
+- Bundling `uv` (and a Python) so the app is fully self-contained.
 - Whether to remember recent workspaces.
 - Windows: `skope` resolves to `skope.exe`; verify the child is killed on exit.

@@ -42,3 +42,10 @@ test:
 # Remove build artifacts.
 clean:
     cargo clean
+
+# Build desktop/target/release/bundle/macos/skope.app with the skope binary
+# bundled inside. Needs the Tauri CLI (`cargo install tauri-cli --version "^2" --locked`).
+desktop-app: release
+    @mkdir -p desktop/binaries
+    @cp target/release/skope "desktop/binaries/skope-$(rustc -vV | sed -n 's/host: //p')"
+    cd desktop && cargo tauri build --bundles app --config tauri.bundle.conf.json
