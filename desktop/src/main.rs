@@ -4,7 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -56,6 +56,7 @@ fn main() -> Result<()> {
 fn launch(handle: &AppHandle) -> Result<()> {
     let workspace = pick_workspace(handle)?;
     let skope = find_skope()?;
+    require_env_manager(&workspace)?;
     let port = free_port()?;
     tracing::info!(workspace = %workspace.display(), skope = %skope.display(), port, "starting daemon");
 
@@ -107,7 +108,13 @@ fn tool_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = home
         .map(PathBuf::from)
         .into_iter()
-        .flat_map(|home| [home.join(".local/bin"), home.join(".cargo/bin")])
+        .flat_map(|home| {
+            [
+                home.join(".local/bin"),
+                home.join(".cargo/bin"),
+                home.join(".pixi/bin"),
+            ]
+        })
         .collect();
     dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
     dirs
@@ -127,22 +134,63 @@ fn search_path() -> Result<std::ffi::OsString> {
 
 /// `SKOPE_BIN`, else next to this executable, else the search path.
 fn find_skope() -> Result<PathBuf> {
-    let name = if cfg!(windows) { "skope.exe" } else { "skope" };
     if let Some(path) = std::env::var_os("SKOPE_BIN") {
         return Ok(PathBuf::from(path));
     }
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
+        .and_then(|exe| exe.parent().map(|dir| dir.join(exe_name("skope"))));
     beside
-        .into_iter()
-        .chain(search_dirs().into_iter().map(|dir| dir.join(name)))
-        .find(|candidate| candidate.is_file())
+        .filter(|path| path.is_file())
+        .or_else(|| find_on_search_path("skope"))
         .ok_or_else(|| {
             anyhow!(
                 "`skope` was not found. Install it with `uv tool install skope`, or set SKOPE_BIN."
             )
         })
+}
+
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn find_on_search_path(name: &str) -> Option<PathBuf> {
+    let file = exe_name(name);
+    search_dirs()
+        .into_iter()
+        .map(|dir| dir.join(&file))
+        .find(|candidate| candidate.is_file())
+}
+
+/// The manager the daemon will use for this workspace: pixi when it has pixi
+/// markers, otherwise uv (design 09).
+fn env_manager(workspace: &Path) -> &'static str {
+    if workspace.join("pixi.toml").is_file() || workspace.join("pixi.lock").is_file() {
+        "pixi"
+    } else {
+        "uv"
+    }
+}
+
+/// Fail early, with an install hint, if the workspace's environment manager is
+/// missing; the daemon would otherwise exit with a terse error.
+fn require_env_manager(workspace: &Path) -> Result<()> {
+    let manager = env_manager(workspace);
+    if find_on_search_path(manager).is_some() {
+        return Ok(());
+    }
+    let docs = match manager {
+        "pixi" => "https://pixi.sh",
+        _ => "https://docs.astral.sh/uv/",
+    };
+    bail!(
+        "`{manager}` was not found. skope uses it to create the workspace's Python environment.\n\n\
+         Install it (for example `brew install {manager}`; see {docs}), then reopen skope."
+    )
 }
 
 fn free_port() -> Result<u16> {
@@ -229,6 +277,16 @@ mod tests {
         std::env::set_var("SKOPE_BIN", &path);
         assert_eq!(find_skope().unwrap(), path);
         std::env::remove_var("SKOPE_BIN");
+    }
+
+    #[test]
+    fn pixi_markers_select_pixi_otherwise_uv() {
+        let dir = std::env::temp_dir().join(format!("skope-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(env_manager(&dir), "uv");
+        std::fs::write(dir.join("pixi.toml"), "").unwrap();
+        assert_eq!(env_manager(&dir), "pixi");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

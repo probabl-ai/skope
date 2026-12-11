@@ -33,7 +33,7 @@ In:
 - Stop the daemon when the app exits.
 - Find the `skope` binary from `SKOPE_BIN`, else next to the app executable,
   else the search path. The search path is `~/.local/bin`, `~/.cargo/bin`,
-  `/opt/homebrew/bin` and `/usr/local/bin`, then the inherited `PATH`. The
+  `~/.pixi/bin`, `/opt/homebrew/bin` and `/usr/local/bin`, then the inherited `PATH`. The
   daemon gets the same `PATH` so it can find `uv`. This matters because an app
   started from Finder or the Dock inherits only a minimal `PATH`.
 - A macOS `skope.app` bundle, unsigned, built locally with the Tauri CLI
@@ -64,8 +64,10 @@ Out:
 
 ## Behaviour
 
-1. Resolve the workspace and the `skope` binary; fail with a native dialog if
-   either is missing.
+1. Resolve the workspace and the `skope` binary, and check that the workspace's
+   environment manager is installed (`pixi` if the workspace has `pixi.toml` or
+   `pixi.lock`, else `uv`). Fail with a native dialog if any is missing; for the
+   manager, the dialog says what it is for and how to install it.
 2. Reserve a free loopback port, spawn the daemon, poll the port (up to 180 s:
    the first run of a new workspace runs `uv sync`).
 3. Navigate the window. If the daemon exits early or the wait times out, show a
