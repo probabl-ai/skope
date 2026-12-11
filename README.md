@@ -1,23 +1,62 @@
+> [!WARNING]
+> **Research preview.** skope is early and changing fast. There is no sandbox
+> yet: Python cells and agent edits run as your user, so do not point it at a
+> workspace or credentials you cannot afford to lose. Commands, protocol
+> messages and the on-disk journal format may change without notice.
+
 # skope
 
-LLM-native sandboxed Python session with a plan-first agent. Single Rust binary,
-WebSocket transport, append-only on-disk state.
+A Python session you share with an AI agent. One persistent kernel, an approval
+gate on every write, and an append-only journal of everything that happened.
+Use it from the built-in web UI, or let Claude Code or OpenCode drive the same
+session over MCP.
 
-Design docs live in [`design/`](design/README.md). Contribution rules live in
+## What works today
+
+- **Persistent Python kernel** shared by you and the agent; cells run against
+  one long-lived namespace.
+- **Append-only journal** per session under `.skope/sessions/`: every cell,
+  edit and approval is recorded and can be read back.
+- **Approval gate** with L2/L3 autonomy levels, a writable allow-list, and a
+  snapshot before every write.
+- **Web UI and MCP endpoint** (`/mcp`) served by one local daemon.
+- **Provider login** for Probabl, Anthropic, OpenAI, or a custom compatible
+  endpoint.
+
+## Where it is going
+
+Landlock + seccomp confinement of the kernel on Linux, and a plan-first agent
+workflow. These are design goals, not shipped features. See
+[`design/core-ideas.md`](design/core-ideas.md) and the rest of
+[`design/`](design/README.md). Contribution rules live in
 [`AGENTS.md`](AGENTS.md).
 
 ## Status
 
-v0, walking skeleton. Builds and tests on macOS, Linux, and Windows (CI covers all three).
-No sandbox yet on any platform — the kernel runs as a plain subprocess;
-Landlock + seccomp confinement on Linux is the production target
-(see `design/core-ideas.md`).
+**🚧 Experimental**. Builds and tests on macOS, Linux, and Windows (CI covers
+all three). The PyPI release currently ships a macOS arm64 wheel only.
 
 ## Requirements
 
 - [`uv`](https://docs.astral.sh/uv/) for the default workspace environment,
   or pixi for a pixi workspace
 - Rust stable, a C compiler, and `just` only when building from source
+
+## Install
+
+skope ships as a PyPI wheel — a self-contained binary:
+
+```sh
+uv tool install skope     # or: pip install skope
+skope tui                  # opens a terminal client (auto-spawns the daemon)
+
+uvx skope tui              # zero-install trial
+```
+
+skope runs Python cells with whatever `python3` is on PATH, **not** its own
+install env — so activate your project's environment first (or use
+`uv run skope tui`) to give cells access to your packages. Override explicitly
+with `--python /path/to/python`.
 
 ## Quickstart
 
