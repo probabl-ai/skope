@@ -2,7 +2,7 @@
 
 > First-run behavior was finalized in [27](27-first-run-and-provider-setup.md).
 > Pixi markers select pixi; every other workspace defaults to uv. An empty
-> workspace runs `uv init` followed by `uv sync`.
+> workspace runs `uv init --no-workspace` followed by `uv sync`.
 
 The kernel runs inside the workspace's virtual environment. The agent installs packages through the workspace's package manager so the lockfile stays honest.
 
@@ -46,7 +46,9 @@ On daemon startup, in order:
 4. Else if `pyproject.toml` exists but no lock → use **uv**, run
    `uv lock` to materialize one.
 5. Else (empty workspace) → bootstrap with **uv**:
-   `uv init && uv add skore skrub scikit-learn`.
+   `uv init --no-workspace && uv add skore skrub scikit-learn`. `--no-workspace`
+   keeps a workspace nested inside another project standalone instead of
+   letting uv add it to the parent's `pyproject.toml`.
 
 If both `uv.lock` *and* `pixi.lock` exist, daemon refuses to start with
 an error pointing at the conflict. The user picks one.

@@ -20,7 +20,9 @@ pub fn resolve(workspace: &Path) -> Result<PythonPath> {
     }
 
     if !workspace.join("pyproject.toml").is_file() {
-        run_manager("uv", ["init"], workspace)?;
+        // Without --no-workspace, uv adopts a workspace nested inside another
+        // project as a member of it and edits the parent's pyproject.toml.
+        run_manager("uv", ["init", "--no-workspace"], workspace)?;
     }
     run_manager("uv", ["sync"], workspace)?;
     interpreter(workspace, Manager::Uv)
@@ -90,5 +92,26 @@ mod tests {
         .unwrap();
         assert!(pyproject_uses_pixi(&root));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bootstrap_inside_another_uv_project_stays_standalone() {
+        if Command::new("uv").arg("--version").output().is_err() {
+            return;
+        }
+        let parent = std::env::temp_dir().join(format!("skope-env-{}", ulid::Ulid::new()));
+        let child = parent.join("nested");
+        std::fs::create_dir_all(&child).unwrap();
+        let parent_pyproject = "[project]\nname = \"parent\"\nversion = \"0.0.0\"\n";
+        std::fs::write(parent.join("pyproject.toml"), parent_pyproject).unwrap();
+
+        let python = resolve(&child).unwrap();
+
+        assert!(python.0.starts_with(&child));
+        assert_eq!(
+            std::fs::read_to_string(parent.join("pyproject.toml")).unwrap(),
+            parent_pyproject
+        );
+        let _ = std::fs::remove_dir_all(parent);
     }
 }
