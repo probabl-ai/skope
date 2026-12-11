@@ -749,7 +749,7 @@ mod tests {
             ),
             (crate::config::DEFAULT_PROBABL_MODEL, GPT_5_6_CONTEXT_WINDOW),
             (crate::config::DEFAULT_OPENAI_MODEL, DEFAULT_CONTEXT_WINDOW),
-            (crate::config::DEFAULT_CHATGPT_MODEL, DEFAULT_CONTEXT_WINDOW),
+            (crate::config::DEFAULT_CHATGPT_MODEL, GPT_5_6_CONTEXT_WINDOW),
         ];
 
         for (model, window) in cases {

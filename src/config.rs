@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-4-8";
 pub const DEFAULT_OPENAI_MODEL: &str = "gpt-5.5";
-pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.5";
+pub const DEFAULT_CHATGPT_MODEL: &str = "gpt-5.6";
 pub const DEFAULT_PROBABL_MODEL: &str = "openrouter/openai/gpt-5.6-luna";
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
