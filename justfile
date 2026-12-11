@@ -8,6 +8,14 @@ build:
 release:
     cargo build --release
 
+# Build a release binary into dist/, named by target triple, for handing
+# out to external testers. Run once per OS (macOS + Linux); the release
+# profile already strips symbols.
+dist: release
+    @mkdir -p dist
+    @cp target/release/skope "dist/skope-$(rustc -vV | sed -n 's/host: //p')"
+    @echo "→ dist/skope-$(rustc -vV | sed -n 's/host: //p')"
+
 # Run the CLI (pass extra args after `--`, e.g. `just run -- version`).
 run *ARGS:
     cargo run -- {{ARGS}}

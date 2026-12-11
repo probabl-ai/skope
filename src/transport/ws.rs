@@ -13,18 +13,23 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::{debug, info, warn};
 
 use crate::core::ops::{dispatch, OpOutcome};
-use crate::core::SessionHandle;
+use crate::core::{ControlEvent, Daemon};
 use crate::fs::journal::Entry;
 use crate::transport::proto::{Event, Op};
 
-pub async fn drive<S>(state: SessionHandle, ws: WebSocketStream<S>) -> Result<()>
+pub async fn drive<S>(daemon: Daemon, ws: WebSocketStream<S>) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     info!("connected");
     let (mut writer, mut reader) = ws.split();
     let mut sub: Option<broadcast::Receiver<Entry>> = None;
+    // Connection-local handle, only used to own the live receiver. Ops
+    // resolve `daemon.current()` themselves; this is refreshed whenever a
+    // session swap is announced on the control channel.
+    let mut state = daemon.current();
     let mut live = state.subscribe_live();
+    let mut control = daemon.subscribe_control();
 
     // `tokio::sync::broadcast` doesn't replay history to subscribers that
     // connect after a send. The startup provider probe runs in the
@@ -53,6 +58,33 @@ where
         // including AgentCancel, the one op the user needs exactly when
         // output is heaviest. Random polling keeps every arm live.
         tokio::select! {
+            ctrl = control.recv() => {
+                // A session swap (or control-channel lag) → re-bind to the
+                // new session's live channel, drop the old journal receiver
+                // (the client re-subscribes after `session_changed`), and
+                // tell the client to re-bootstrap.
+                let session_id = match ctrl {
+                    Ok(ControlEvent::SessionChanged { session_id }) => session_id,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        daemon.current().session_id().to_string()
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                state = daemon.current();
+                live = state.subscribe_live();
+                sub = None;
+                if send_event(&mut writer, &Event::SessionChanged { session_id }).await.is_err() {
+                    break;
+                }
+                // Re-push the new session's cached provider status so the
+                // agent badge is correct on the freshly-bootstrapped client.
+                if let Some(ev) = state.current_provider_status() {
+                    let ev: Event = ev.into();
+                    if send_event(&mut writer, &ev).await.is_err() {
+                        break;
+                    }
+                }
+            }
             broadcast_msg = next_broadcast => {
                 match broadcast_msg {
                     Some(Ok(entry)) => {
@@ -102,7 +134,7 @@ where
                     }
                     None => break,
                 };
-                if !handle_ws_message(&state, &mut writer, &mut sub, msg).await? {
+                if !handle_ws_message(&daemon, &mut writer, &mut sub, msg).await? {
                     break;
                 }
             }
@@ -115,7 +147,7 @@ where
 
 /// Returns `Ok(false)` to disconnect (close frame received).
 async fn handle_ws_message<S>(
-    state: &SessionHandle,
+    daemon: &Daemon,
     writer: &mut SplitSink<WebSocketStream<S>, Message>,
     sub: &mut Option<broadcast::Receiver<Entry>>,
     msg: Message,
@@ -137,7 +169,7 @@ where
                     return Ok(true);
                 }
             };
-            match dispatch(state, op).await {
+            match dispatch(daemon, op).await {
                 OpOutcome::Send(events) => {
                     for ev in events {
                         send_event(writer, &ev).await?;

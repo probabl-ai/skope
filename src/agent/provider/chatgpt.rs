@@ -287,6 +287,8 @@ async fn consume_stream(
                 stop_reason: stop_reason.unwrap_or_else(|| "end_of_stream".into()),
                 input_tokens,
                 output_tokens,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
             })
             .await;
     }
@@ -476,6 +478,8 @@ async fn handle_sse_data(
                     stop_reason: stop_reason.clone().unwrap_or_else(|| "completed".into()),
                     input_tokens: *input_tokens,
                     output_tokens: *output_tokens,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: None,
                 })
                 .await;
             *done_sent = true;
@@ -807,6 +811,7 @@ mod tests {
                 stop_reason,
                 input_tokens,
                 output_tokens,
+                ..
             } => {
                 assert_eq!(stop_reason, "completed");
                 assert_eq!(input_tokens, Some(10));

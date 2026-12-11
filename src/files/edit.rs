@@ -21,7 +21,6 @@ use crate::files::paths::{
     canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
 };
 use crate::files::read_cache::{ReadCache, ReadRecord};
-use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
 #[derive(Debug, Clone)]
@@ -37,7 +36,7 @@ pub struct EditResult {
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     root: &Path,
-    session: &SessionId,
+    allow: Option<&[String]>,
     snapshots: &Snapshots,
     cache: &Arc<ReadCache>,
     path: &str,
@@ -49,7 +48,7 @@ pub fn execute(
     }
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
-    if !is_writable_path(&rel, session) {
+    if !is_writable_path(&rel, allow) {
         return Err(FileError::PathNotAllowed { path: rel }.into());
     }
     if !abs.exists() {
@@ -127,12 +126,12 @@ pub fn execute(
 mod tests {
     use super::*;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::session::WorkspacePaths;
+    use crate::fs::session::{SessionId, WorkspacePaths};
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;
 
-    fn tmp_session() -> (PathBuf, SessionId, Snapshots, Arc<ReadCache>) {
+    fn tmp_session() -> (PathBuf, Snapshots, Arc<ReadCache>) {
         let mut p = env::temp_dir();
         p.push(format!("skope-edit-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
@@ -142,7 +141,7 @@ mod tests {
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let snap = Snapshots::for_session(&ws, &session);
         let cache = Arc::new(ReadCache::new());
-        (p, session, snap, cache)
+        (p, snap, cache)
     }
 
     /// Helper that records a fresh read entry for `path` so edits can proceed.
@@ -159,12 +158,12 @@ mod tests {
 
     #[test]
     fn happy_path_replaces_unique_substring() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "x = 1\ny = 2\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let r = execute(&root, &sid, &snap, &cache, "src/x.py", "y = 2", "y = 99").unwrap();
+        let r = execute(&root, None, &snap, &cache, "src/x.py", "y = 2", "y = 99").unwrap();
         let after = std::fs::read_to_string(&p).unwrap();
         assert_eq!(after, "x = 1\ny = 99\n");
         assert_eq!(r.bytes_before, "x = 1\ny = 2\n".len() as u64);
@@ -182,11 +181,11 @@ mod tests {
 
     #[test]
     fn edit_without_read_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/x.py"), "a\n").unwrap();
         // No record_read call.
-        let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a", "b").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/x.py", "a", "b").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -198,7 +197,7 @@ mod tests {
 
     #[test]
     fn edit_after_external_modification_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "a\n").unwrap();
@@ -206,7 +205,7 @@ mod tests {
         // Sleep then modify externally so mtime ticks.
         std::thread::sleep(std::time::Duration::from_millis(1100));
         std::fs::write(&p, "a-changed\n").unwrap();
-        let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a-changed", "b").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/x.py", "a-changed", "b").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -218,12 +217,12 @@ mod tests {
 
     #[test]
     fn old_string_not_found_errors() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "hello\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "src/x.py", "world", "earth").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/x.py", "world", "earth").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -235,12 +234,12 @@ mod tests {
 
     #[test]
     fn ambiguous_match_errors_with_hint() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "a\na\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a", "b").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/x.py", "a", "b").unwrap_err();
         let m = format!("{err:#}");
         assert!(m.contains("not unique"), "got {m}");
         assert!(m.contains("context"), "got {m}");
@@ -248,12 +247,12 @@ mod tests {
 
     #[test]
     fn identical_old_and_new_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "a\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "src/x.py", "a", "a").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/x.py", "a", "a").unwrap_err();
         assert!(
             matches!(err.downcast_ref::<FileError>(), Some(FileError::EmptyEdit)),
             "got {err:#}"
@@ -262,12 +261,14 @@ mod tests {
 
     #[test]
     fn out_of_allow_list_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        // With a configured allow-list, writes outside it are refused.
+        let allow = [String::from("src/")];
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("data")).unwrap();
         let p = root.join("data/x.csv");
         std::fs::write(&p, "a\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "data/x.csv", "a", "b").unwrap_err();
+        let err = execute(&root, Some(&allow), &snap, &cache, "data/x.csv", "a", "b").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -279,8 +280,8 @@ mod tests {
 
     #[test]
     fn missing_file_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
-        let err = execute(&root, &sid, &snap, &cache, "src/missing.py", "a", "b").unwrap_err();
+        let (root, snap, cache) = tmp_session();
+        let err = execute(&root, None, &snap, &cache, "src/missing.py", "a", "b").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -294,14 +295,14 @@ mod tests {
     fn after_edit_subsequent_edit_works() {
         // The post-edit read-cache refresh means the agent can chain edits
         // without re-reading.
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/x.py");
         std::fs::write(&p, "1\n2\n3\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
 
-        execute(&root, &sid, &snap, &cache, "src/x.py", "2", "TWO").unwrap();
-        execute(&root, &sid, &snap, &cache, "src/x.py", "TWO", "two").unwrap();
+        execute(&root, None, &snap, &cache, "src/x.py", "2", "TWO").unwrap();
+        execute(&root, None, &snap, &cache, "src/x.py", "TWO", "two").unwrap();
         let after = std::fs::read_to_string(&p).unwrap();
         assert_eq!(after, "1\ntwo\n3\n");
     }

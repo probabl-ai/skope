@@ -101,7 +101,7 @@ fn file_create_writes_file_and_snapshot() {
 
     let r = create::execute(
         &root,
-        &session,
+        None,
         &snap,
         "experiments/baseline.py",
         "print('hi')\n",
@@ -123,7 +123,9 @@ fn file_create_rejects_outside_allow_list() {
     let session = SessionId::new_now().unwrap();
     std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
     let snap = Snapshots::for_session(&ws, &session);
-    let err = create::execute(&root, &session, &snap, "data/secret.csv", "x").unwrap_err();
+    // A configured allow-list clamps writes; `data/` is outside it.
+    let allow = [String::from("src/"), String::from("experiments/")];
+    let err = create::execute(&root, Some(&allow), &snap, "data/secret.csv", "x").unwrap_err();
     assert!(matches!(
         err.downcast_ref::<FileError>(),
         Some(FileError::PathNotAllowed { .. })
@@ -147,16 +149,7 @@ fn file_edit_read_then_edit_round_trip() {
     // Read first.
     let _ = read::execute(&root, &cache, "src/foo.py", None).unwrap();
 
-    let r = edit::execute(
-        &root,
-        &session,
-        &snap,
-        &cache,
-        "src/foo.py",
-        "y = 2",
-        "y = 999",
-    )
-    .unwrap();
+    let r = edit::execute(&root, None, &snap, &cache, "src/foo.py", "y = 2", "y = 999").unwrap();
     let after = std::fs::read_to_string(&p).unwrap();
     assert_eq!(after, "x = 1\ny = 999\n");
     assert_eq!(r.path_relative, "src/foo.py");
@@ -181,7 +174,7 @@ fn file_edit_without_read_is_rejected() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::write(root.join("src/foo.py"), "a\n").unwrap();
 
-    let err = edit::execute(&root, &session, &snap, &cache, "src/foo.py", "a", "b").unwrap_err();
+    let err = edit::execute(&root, None, &snap, &cache, "src/foo.py", "a", "b").unwrap_err();
     assert!(matches!(
         err.downcast_ref::<FileError>(),
         Some(FileError::NotReadFirst { .. })
@@ -208,7 +201,7 @@ fn file_delete_round_trip() {
     std::fs::write(&p, "bye\n").unwrap();
     let _ = read::execute(&root, &cache, "src/zap.py", None).unwrap();
 
-    let r = delete::execute(&root, &session, &snap, &cache, "src/zap.py").unwrap();
+    let r = delete::execute(&root, None, &snap, &cache, "src/zap.py").unwrap();
     assert!(!p.exists());
     assert_eq!(r.bytes_removed, 4);
     let prev = snap
@@ -232,7 +225,7 @@ fn file_move_round_trip() {
     std::fs::write(root.join("src/a.py"), "stuff\n").unwrap();
     let _ = read::execute(&root, &cache, "src/a.py", None).unwrap();
 
-    let r = movefile::execute(&root, &session, &snap, &cache, "src/a.py", "src/b.py").unwrap();
+    let r = movefile::execute(&root, None, &snap, &cache, "src/a.py", "src/b.py").unwrap();
     assert!(!root.join("src/a.py").exists());
     assert!(root.join("src/b.py").exists());
     assert_eq!(r.bytes, 6);

@@ -1,7 +1,7 @@
 //! Shared test harness for integration tests.
 //!
-//! `Daemon::spawn` boots a real daemon on a temp workspace with a free TCP
-//! port; `ws_uds`/`ws_tcp` open WebSocket clients on either transport.
+//! `Daemon::spawn` boots a real daemon on a temp workspace with an OS-picked
+//! TCP port; `ws_uds`/`ws_tcp` open WebSocket clients on either transport.
 //! `shutdown` returns once the server task has cleanly stopped.
 
 use std::env;
@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use futures_util::SinkExt;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::TcpStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::client_async;
@@ -52,21 +54,22 @@ impl Daemon {
         bootstrap(&paths).unwrap();
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(paths.session_dir(&session)).unwrap();
-        let sock = acquire(&paths, session.as_str()).unwrap();
+        let daemon_lock = acquire(&paths, session.as_str()).unwrap();
+        let sock = daemon_lock.sock().to_path_buf();
 
-        let port = pick_free_port();
-        let tcp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let tcp_bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
 
         let (tx, rx) = oneshot::channel::<()>();
         let server_paths = paths.clone();
         let server_session = session.clone();
         let server_sock = sock.clone();
         let join = tokio::spawn(async move {
+            let _daemon_lock = daemon_lock;
             core::run(
                 server_paths,
                 server_session,
                 server_sock,
-                tcp_addr,
+                tcp_bind,
                 python,
                 None, // no provider in tests
                 ProviderStatus {
@@ -82,21 +85,21 @@ impl Daemon {
             .await
             .unwrap();
         });
-        // Wait until both listeners accept connections; a fixed sleep
-        // flakes on slow CI runners.
+        // Endpoint publication means every listener has bound.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let uds_up = UnixStream::connect(&sock).await.is_ok();
-            let tcp_up = TcpStream::connect(tcp_addr).await.is_ok();
-            if uds_up && tcp_up {
-                break;
+        let tcp_addr = loop {
+            if let Some(addr) = LockFile::read(&paths)
+                .unwrap()
+                .and_then(|lock| lock.tcp_addr)
+            {
+                break addr;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "daemon listeners did not come up within 10s"
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        };
 
         Self {
             paths,
@@ -108,11 +111,21 @@ impl Daemon {
         }
     }
 
+    /// Open a WebSocket over the daemon's UDS (unix). The returned stream
+    /// type is generic to the test helpers (`send_op`/`next_event`), so
+    /// Windows transparently routes `ws_uds` over loopback TCP instead —
+    /// letting the shared e2e tests run unchanged on both platforms.
+    #[cfg(unix)]
     pub async fn ws_uds(&self) -> WebSocketStream<UnixStream> {
         let stream = UnixStream::connect(&self.sock).await.unwrap();
         let request = "ws://localhost/".into_client_request().unwrap();
         let (ws, _) = client_async(request, stream).await.unwrap();
         ws
+    }
+
+    #[cfg(windows)]
+    pub async fn ws_uds(&self) -> WebSocketStream<TcpStream> {
+        self.ws_tcp().await
     }
 
     pub async fn ws_tcp(&self) -> WebSocketStream<TcpStream> {
@@ -174,9 +187,4 @@ fn tmp_workspace() -> WorkspacePaths {
     p.push(format!("skope-it-{}", Ulid::new()));
     std::fs::create_dir_all(&p).unwrap();
     WorkspacePaths::new(p)
-}
-
-fn pick_free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }

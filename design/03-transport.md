@@ -1,13 +1,20 @@
 # Transport
 
-One transport: **WebSocket**. All clients connect the same way; multiple clients can attach simultaneously.
+Skope clients use **WebSocket**. MCP consumers use the daemon's stateless
+Streamable HTTP endpoint at `/mcp`. Both run on the same loopback listener;
+multiple clients can attach simultaneously.
 
-## Why WebSocket (not HTTP+SSE, not stdio)
+## Why WebSocket for skope clients
 
 - **Bidirectional in one connection.** Client commands + server events flow through the same socket. Approvals are natural request/response.
 - **One protocol per client.** No "POST for commands + SSE for events" split.
 - **Same wire for every client.** Web UI, VS Code extension, sub-agent host — identical setup.
-- **Cheap to implement.** No header machinery, no reconnect-with-Last-Event-ID semantics.
+- **Cheap to implement.** No header machinery or reconnect-with-Last-Event-ID
+  semantics is needed for the core client protocol.
+
+MCP uses Streamable HTTP because Claude Code and OpenCode already support it.
+The MCP adapter is stateless: it does not expose SSE, assign MCP session ids,
+or keep client cursors. Every request reads the current daemon state.
 
 opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP editor wrappers, TUI in Go, web). Skope's scope is narrower; WebSocket fits.
 
@@ -16,21 +23,44 @@ opencode chose HTTP+SSE because they have heterogeneous clients (curl, ACP edito
 One daemon per workspace directory.
 
 - **Auto-spawned** on first client connect.
-- **Idle-shutdown** after N minutes with no clients (configurable; default 30).
-- **Discovery via `daemon/lock`** — a tiny file in the workspace containing pid + socket path.
+- **Discovery via `daemon/lock`** — a tiny file in the workspace containing
+  the pid and the daemon's local endpoints.
+- **Ownership via `daemon/owner.lock`** — an OS-level exclusive file lock held
+  for the daemon's lifetime, preventing concurrent claims of one workspace.
 
 ```
 daemon/lock
 {
   "pid": 48211,
   "sock": "daemon/sock",
+  "tcp_addr": "127.0.0.1:8765",
   "started_at": "2025-..."
 }
 ```
 
 Any client opening a workspace:
-1. Reads `daemon/lock`. If pid is alive, connect to its socket.
+1. Reads `daemon/lock`. If pid is alive, connect to its Unix socket on Unix
+   or `tcp_addr` on Windows.
 2. Otherwise spawn a fresh daemon, wait for the lock file, connect.
+
+The directly invoked `skope daemon` binds `127.0.0.1:8765` by default and
+fails if that address is unavailable. `--http` is exact: a custom port is not
+silently replaced, while `--http 127.0.0.1:0` explicitly requests an
+OS-selected port. Auto-spawning clients use port `0` unless the user forwarded
+an explicit `--http`, allowing independent workspaces to run concurrently.
+Clients never probe `8765` for an existing daemon; they attach only through the
+workspace lock or an explicit client address.
+
+The daemon acquires `owner.lock`, writes the metadata lock, then fills
+in `tcp_addr` after every listener has bound. A published TCP endpoint is the
+startup-readiness marker. It records the listener's actual address, so
+port `0` and non-default loopback ports remain discoverable. `tcp_addr` is
+optional when reading the file so locks written by older Unix versions remain
+valid. A live legacy pid is still authoritative even without `owner.lock`, so
+upgrading cannot start a competing daemon. Windows clients reject a live
+legacy lock that has no TCP endpoint and require that daemon to be restarted.
+If metadata is removed while a current daemon remains live, its next session
+update recreates the file with both endpoints.
 
 ## Wire protocol
 
@@ -52,6 +82,11 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 {"op": "autonomy", "level": "L2"}                    // change autonomy
 {"op": "subscribe", "from": null}                    // replay full journal on connect
 {"op": "subscribe", "from": "01J..."}                // replay from a known entry id
+// Sessions + kernel reset (see design/25).
+{"op": "kernel_reset"}                               // fresh interpreter, same session
+{"op": "session_list"}                               // enumerate sessions on disk
+{"op": "session_switch", "session": null}            // create + switch to a fresh session
+{"op": "session_switch", "session": "2026-06-10-091422-calm-river"}
 ```
 
 ### Server → client
@@ -65,6 +100,13 @@ JSON messages over WebSocket. No subscription topics. One client, one socket, fu
 {"event": "kernel_state",       "state": "idle" | "running" | "stalled"}
 {"event": "loop_state",         "state": "idle" | "thinking" | "tool" | "waiting_approval"}
 {"event": "error",              "where": "loop"|"kernel"|"daemon", "message": "..."}
+// Sessions (see design/25). session_changed is broadcast to every client;
+// recipients clear local state and re-send hello + subscribe.
+{"event": "session_list",       "current": "2026-…", "sessions": [{"id": "…", "last_active": "…", "entries": 87, "title": "…"}]}
+{"event": "session_changed",    "session_id": "2026-…-calm-river"}
+// welcome and status include context; this live event updates it after each
+// normal provider request or rollover transition.
+{"event": "context_status", "context": {"model":"openrouter/openai/gpt-5.6", "observed_tokens":12000, "effective_limit_tokens":1031568, "usage_ratio":0.0116, "estimated":false, "rollover_pending":false, "rollover_threshold":0.333333, "compaction_threshold":0.428571}}
 ```
 
 That's the whole protocol. Everything that happens in the agent appears as a `journal_entry` event with the matching JSONL entry as payload.
@@ -132,8 +174,26 @@ If fd 3 is not present (e.g. running the bootstrap by hand for debugging),
 the kernel falls back to writing envelopes to `sys.__stdout__`; the
 daemon does not support that mode.
 
+### Windows: named pipe instead of fd 3
+
+Windows has no fd inheritance, so the protocol channel there is a **named
+pipe** rather than an inherited fd. The daemon creates a server pipe
+(`\\.\pipe\skope-protocol-<ulid>`) and passes its name to the kernel via
+`SKOPE_PROTOCOL_PIPE`; the bootstrap opens that path (`open(name, "wb")`)
+and writes the same JSON envelopes to it. fd 0/1/2 and the barrier
+framing are unchanged. The daemon↔TUI control channel likewise drops the
+Unix socket and uses the existing loopback TCP listener. See
+`src/kernel/process.rs` (`spawn_with_channel`) and `src/platform.rs`.
+
+Windows kernel and script processes start suspended, are assigned to Job
+Objects, then resume. Console break events provide cooperative cancellation;
+forced shutdown terminates the Job Object so descendants cannot escape during
+the assignment window or outlive the direct child. An auto-spawned daemon is
+placed in a new process group and listens for both Ctrl-C and Ctrl-Break, but
+is not Job-owned because an MCP-spawned daemon intentionally survives bridge
+process restarts.
+
 ## Open questions
 
 1. **Unix socket on supported platforms** vs. always-TCP. Unix sockets give filesystem-permission auth for free. (Lean: TCP for v0, both later. You said "doesn't matter at this moment".)
 2. **Replay-on-reconnect** size cap. If the journal is huge, replaying everything every connect is wasteful. (Lean: clients remember last id starting v1; v0 just replays.)
-3. **Multiple daemons for one workspace** if someone runs two `skope` commands. (Lean: lock file with pid check refuses second daemon; second invocation just connects to the first.)

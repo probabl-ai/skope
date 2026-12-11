@@ -5,15 +5,20 @@
 //! (see `src/main.rs`).
 
 pub mod agent;
+pub mod auth;
 pub mod backlog;
 pub mod config;
 pub mod core;
+pub mod environment;
 pub mod files;
 pub mod fs;
 pub mod git;
+pub mod invocation;
 pub mod kernel;
+pub mod mcp;
 pub mod permissions;
 pub mod plans;
+pub mod platform;
 pub mod scripts;
 pub mod skills;
 pub mod snapshots;

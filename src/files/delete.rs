@@ -17,7 +17,6 @@ use anyhow::{Context, Result};
 use crate::files::error::FileError;
 use crate::files::paths::{canonicalize_within, count_lines, is_writable_path, relative_display};
 use crate::files::read_cache::ReadCache;
-use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
 #[derive(Debug, Clone)]
@@ -30,14 +29,14 @@ pub struct DeleteResult {
 
 pub fn execute(
     root: &Path,
-    session: &SessionId,
+    allow: Option<&[String]>,
     snapshots: &Snapshots,
     cache: &Arc<ReadCache>,
     path: &str,
 ) -> Result<DeleteResult> {
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
-    if !is_writable_path(&rel, session) {
+    if !is_writable_path(&rel, allow) {
         return Err(FileError::PathNotAllowed { path: rel }.into());
     }
     if !abs.exists() {
@@ -83,12 +82,12 @@ mod tests {
     use super::*;
     use crate::files::read_cache::ReadRecord;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::session::WorkspacePaths;
+    use crate::fs::session::{SessionId, WorkspacePaths};
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;
 
-    fn tmp_session() -> (PathBuf, SessionId, Snapshots, Arc<ReadCache>) {
+    fn tmp_session() -> (PathBuf, Snapshots, Arc<ReadCache>) {
         let mut p = env::temp_dir();
         p.push(format!("skope-del-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
@@ -97,7 +96,7 @@ mod tests {
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let snap = Snapshots::for_session(&ws, &session);
-        (p, session, snap, Arc::new(ReadCache::new()))
+        (p, snap, Arc::new(ReadCache::new()))
     }
 
     fn record_read(cache: &Arc<ReadCache>, abs: &Path) {
@@ -113,12 +112,12 @@ mod tests {
 
     #[test]
     fn delete_removes_file_and_records_snapshot() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let p = root.join("src/zap.py");
         std::fs::write(&p, "doomed\nbye\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let r = execute(&root, &sid, &snap, &cache, "src/zap.py").unwrap();
+        let r = execute(&root, None, &snap, &cache, "src/zap.py").unwrap();
         assert!(!p.exists());
         assert_eq!(r.bytes_removed, "doomed\nbye\n".len() as u64);
         assert_eq!(r.lines_removed, 2);
@@ -131,10 +130,10 @@ mod tests {
 
     #[test]
     fn delete_without_read_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/zap.py"), "x\n").unwrap();
-        let err = execute(&root, &sid, &snap, &cache, "src/zap.py").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/zap.py").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::NotReadFirst { .. })
@@ -143,12 +142,13 @@ mod tests {
 
     #[test]
     fn delete_outside_allow_list_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let allow = [String::from("src/")];
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("data")).unwrap();
         let p = root.join("data/x.csv");
         std::fs::write(&p, "x").unwrap();
         record_read(&cache, &std::fs::canonicalize(&p).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "data/x.csv").unwrap_err();
+        let err = execute(&root, Some(&allow), &snap, &cache, "data/x.csv").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::PathNotAllowed { .. })
@@ -157,8 +157,8 @@ mod tests {
 
     #[test]
     fn delete_missing_file_errors() {
-        let (root, sid, snap, cache) = tmp_session();
-        let err = execute(&root, &sid, &snap, &cache, "src/missing.py").unwrap_err();
+        let (root, snap, cache) = tmp_session();
+        let err = execute(&root, None, &snap, &cache, "src/missing.py").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::NotFound { .. })

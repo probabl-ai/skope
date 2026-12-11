@@ -19,6 +19,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -48,7 +49,9 @@ pub struct ScriptHandle {
 
 struct Inner {
     script_id: String,
-    pid: Option<u32>,
+    pid: u32,
+    cancelled: Arc<AtomicBool>,
+    tree: crate::platform::ProcessTree,
     drivers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -67,9 +70,10 @@ impl ScriptHandle {
         args: Vec<String>,
     ) -> Result<(Self, broadcast::Receiver<ScriptEnvelope>)> {
         let script_id = Ulid::new().to_string();
-        let mut child =
+        let spawned =
             spawn_script(python, workspace_root, &script, &args).context("spawn script")?;
-        let pid = child.id();
+        let mut child = spawned.child;
+        let pid = spawned.tree.pid();
         let stdout = child
             .stdout
             .take()
@@ -87,13 +91,14 @@ impl ScriptHandle {
         // already exists, so this send is never dropped.
         let _ = env_tx.send(ScriptEnvelope::Started {
             script_id: script_id.clone(),
-            pid: pid.unwrap_or(0),
+            pid,
             path: script.clone(),
             args: args.clone(),
         });
 
         let started_at = Instant::now();
         let child_slot = Arc::new(Mutex::new(Some(child)));
+        let cancelled = Arc::new(AtomicBool::new(false));
 
         let mut drivers = Vec::new();
         let span = info_span!("script.stdout", script_id = %script_id);
@@ -118,7 +123,14 @@ impl ScriptHandle {
         ));
         let span = info_span!("script.wait", script_id = %script_id);
         drivers.push(tokio::spawn(
-            wait_driver(child_slot, env_tx.clone(), script_id.clone(), started_at).instrument(span),
+            wait_driver(
+                child_slot,
+                env_tx.clone(),
+                script_id.clone(),
+                started_at,
+                cancelled.clone(),
+            )
+            .instrument(span),
         ));
 
         Ok((
@@ -126,6 +138,8 @@ impl ScriptHandle {
                 inner: Arc::new(Inner {
                     script_id,
                     pid,
+                    cancelled,
+                    tree: spawned.tree,
                     drivers: Mutex::new(drivers),
                 }),
             },
@@ -137,44 +151,48 @@ impl ScriptHandle {
         &self.inner.script_id
     }
 
-    pub fn pid(&self) -> Option<u32> {
+    pub fn pid(&self) -> u32 {
         self.inner.pid
     }
 
-    /// Best-effort SIGINT to the child's process group. Succeeds even
+    /// Best-effort interrupt of the child's process group. Succeeds even
     /// if the child already exited.
     pub fn interrupt(&self) {
-        if let Some(pid) = self.inner.pid {
-            signal_pgid(pid as libc::pid_t, libc::SIGINT);
-        }
+        self.inner.cancelled.store(true, Ordering::Release);
+        let _ = self.inner.tree.interrupt();
     }
 
-    /// Cooperative shutdown: SIGINT → 2 s grace → SIGTERM → 2 s grace →
-    /// SIGKILL on the child's process group. Idempotent.
+    /// Cooperative shutdown of the child's process group. On unix:
+    /// SIGINT → 2 s grace → SIGTERM → 2 s grace → SIGKILL. On Windows
+    /// there is no graceful SIGTERM tier, so `terminate`/`kill` both map
+    /// to `TerminateProcess`; the escalation still gives the child a
+    /// CTRL_BREAK grace window first. Idempotent.
     ///
     /// Does not block on the readers; their EOFs will follow naturally
     /// from the child closing its end of the pipes. The owning
     /// session-loop driver should drain the broadcast until it sees
     /// `Done`.
     pub async fn shutdown(&self) -> Result<()> {
-        let Some(pid) = self.inner.pid else {
-            return Ok(());
-        };
-        let pid = pid as libc::pid_t;
-        // SIGINT.
-        signal_pgid(pid, libc::SIGINT);
+        let pid = self.inner.pid;
+        // Interrupt (SIGINT / CTRL_BREAK).
+        self.inner.cancelled.store(true, Ordering::Release);
+        if let Err(error) = self.inner.tree.interrupt() {
+            debug!(pid, %error, "script interrupt failed");
+        }
         if wait_for_exit(self, SHUTDOWN_GRACE).await {
             return Ok(());
         }
-        // SIGTERM.
-        warn!(pid, "script did not exit on SIGINT; sending SIGTERM");
-        signal_pgid(pid, libc::SIGTERM);
+        // Terminate (SIGTERM / TerminateProcess).
+        warn!(pid, "script did not exit on interrupt; terminating");
+        if let Err(error) = self.inner.tree.terminate() {
+            debug!(pid, %error, "script terminate failed");
+        }
         if wait_for_exit(self, SHUTDOWN_GRACE).await {
             return Ok(());
         }
-        // SIGKILL.
-        warn!(pid, "script still running; sending SIGKILL");
-        signal_pgid(pid, libc::SIGKILL);
+        // Force kill (SIGKILL / TerminateProcess).
+        warn!(pid, "script still running; force killing");
+        self.inner.tree.kill().context("kill script tree")?;
         Ok(())
     }
 
@@ -182,10 +200,14 @@ impl ScriptHandle {
     /// has exited (e.g. via `shutdown` or by observing the `Done`
     /// envelope) before invoking.
     pub async fn join(&self) {
+        if self.inner.tree.is_alive() {
+            let _ = self.inner.tree.kill();
+        }
         let mut drivers = self.inner.drivers.lock().await;
         for d in drivers.drain(..) {
             let _ = d.await;
         }
+        self.inner.tree.disarm();
     }
 }
 
@@ -246,6 +268,7 @@ async fn wait_driver(
     out: broadcast::Sender<ScriptEnvelope>,
     script_id: String,
     started_at: Instant,
+    cancelled: Arc<AtomicBool>,
 ) {
     let status: Option<ExitStatus> = {
         let mut guard = child.lock().await;
@@ -261,7 +284,7 @@ async fn wait_driver(
         }
     };
     let duration_ms = started_at.elapsed().as_millis() as u64;
-    let (status_wire, exit_code) = classify_status(status);
+    let (status_wire, exit_code) = classify_status(status, cancelled.load(Ordering::Acquire));
     let _ = out.send(ScriptEnvelope::Done {
         script_id,
         status: status_wire,
@@ -273,7 +296,10 @@ async fn wait_driver(
     let _ = child.lock().await.take();
 }
 
-fn classify_status(status: Option<ExitStatus>) -> (ScriptStatusWire, Option<i32>) {
+fn classify_status(status: Option<ExitStatus>, cancelled: bool) -> (ScriptStatusWire, Option<i32>) {
+    if cancelled {
+        return (ScriptStatusWire::Aborted, None);
+    }
     match status {
         Some(s) => {
             if let Some(code) = s.code() {
@@ -295,36 +321,13 @@ fn classify_status(status: Option<ExitStatus>) -> (ScriptStatusWire, Option<i32>
     }
 }
 
-/// Send `sig` to the process group whose leader has PID `pid`. Best-effort:
-/// `killpg` failing (e.g. ESRCH because the group is already gone) is logged
-/// at debug but not propagated.
-fn signal_pgid(pid: libc::pid_t, sig: libc::c_int) {
-    // SAFETY: killpg is a POSIX call with no side effects beyond signal
-    // delivery.
-    let rc = unsafe { libc::killpg(pid, sig) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        debug!(pid, sig, error = %err, "killpg failed");
-    }
-}
-
-/// Poll `pid` every 50 ms up to `grace` for exit (via `kill(pid, 0)`
-/// returning ESRCH). Returns true if the process has gone.
+/// Poll `pid` every 50 ms up to `grace` for exit. Returns true if the
+/// process has gone.
 async fn wait_for_exit(handle: &ScriptHandle, grace: Duration) -> bool {
-    let Some(pid) = handle.inner.pid else {
-        return true;
-    };
-    let pid = pid as libc::pid_t;
     let deadline = Instant::now() + grace;
     loop {
-        // SAFETY: kill(pid, 0) is a permission/existence probe with no
-        // side effects.
-        let rc = unsafe { libc::kill(pid, 0) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error().raw_os_error();
-            if err == Some(libc::ESRCH) {
-                return true;
-            }
+        if !handle.inner.tree.is_alive() {
+            return true;
         }
         if Instant::now() >= deadline {
             return false;
@@ -503,6 +506,33 @@ mod tests {
             matches!(outcome, ScriptStatusWire::Aborted),
             "unexpected status: {outcome:?}"
         );
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn join_kills_descendant_holding_stdout_open() {
+        let Some(python) = maybe_python() else {
+            return;
+        };
+        let ws = tmp_workspace();
+        let script = write_script(
+            &ws,
+            "child.py",
+            "import subprocess, sys\n\
+             subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n",
+        );
+        let (handle, mut sub) = ScriptHandle::spawn(&python, &ws, script, Vec::new())
+            .await
+            .unwrap();
+        loop {
+            if matches!(sub.recv().await.unwrap(), ScriptEnvelope::Done { .. }) {
+                break;
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), handle.join())
+            .await
+            .expect("join hung on descendant-held pipe");
         std::fs::remove_dir_all(&ws).ok();
     }
 

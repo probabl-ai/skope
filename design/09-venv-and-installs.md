@@ -1,5 +1,9 @@
 # Venv and installs
 
+> First-run behavior was finalized in [27](27-first-run-and-provider-setup.md).
+> Pixi markers select pixi; every other workspace defaults to uv. An empty
+> workspace runs `uv init` followed by `uv sync`.
+
 The kernel runs inside the workspace's virtual environment. The agent installs packages through the workspace's package manager so the lockfile stays honest.
 
 ## v0 scope: uv and pixi
@@ -55,6 +59,9 @@ have to track).
 
 - **uv**: `<workspace>/.venv/bin/python`.
 - **pixi**: `<workspace>/.pixi/envs/default/bin/python`.
+
+On Windows these are `<workspace>\.venv\Scripts\python.exe` and
+`<workspace>\.pixi\envs\default\python.exe`.
 
 VS Code interpreter wiring is deferred (see `design/11`).
 

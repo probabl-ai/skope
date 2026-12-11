@@ -19,7 +19,6 @@
 //! handle waits for the initial `Ready` envelope before returning
 //! (bounded by `READY_TIMEOUT`).
 
-use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,6 +96,7 @@ pub struct KernelHandle {
 
 struct Inner {
     pid: u32,
+    tree: crate::platform::ProcessTree,
     cmd_tx: mpsc::Sender<KernelCommand>,
     envelopes: broadcast::Sender<KernelEnvelope>,
     child: Mutex<Option<Child>>,
@@ -119,20 +119,21 @@ impl KernelHandle {
 
     /// Like `start`, but takes the workspace root to seed `PYTHONPATH`.
     pub async fn start_in(python: PythonPath, workspace_root: Option<&Path>) -> Result<Self> {
-        let mut spawned = process::spawn(&python, workspace_root).context("spawn python")?;
-        let pid = spawned.child.id().context("child has no pid")?;
-        let stdin = spawned
-            .child
+        let process::SpawnedKernel {
+            mut child,
+            protocol,
+            tree,
+        } = process::spawn(&python, workspace_root).context("spawn python")?;
+        let pid = tree.pid();
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| anyhow!("no child stdin"))?;
-        let stdout = spawned
-            .child
+        let stdout = child
             .stdout
             .take()
             .ok_or_else(|| anyhow!("no child stdout"))?;
-        let stderr = spawned
-            .child
+        let stderr = child
             .stderr
             .take()
             .ok_or_else(|| anyhow!("no child stderr"))?;
@@ -144,8 +145,22 @@ impl KernelHandle {
         // miss the kernel's `ready` envelope due to a race.
         let mut sub = env_tx.subscribe();
 
-        // Adopt the protocol fd as an async-readable handle.
-        let protocol = adopt_protocol_fd(spawned.protocol)?;
+        let ready_deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let protocol =
+            match tokio::time::timeout_at(ready_deadline, adopt_protocol_fd(protocol)).await {
+                Ok(Ok(protocol)) => protocol,
+                Ok(Err(error)) => {
+                    cleanup_failed_start(&tree, &mut child, Vec::new()).await;
+                    return Err(error);
+                }
+                Err(_) => {
+                    cleanup_failed_start(&tree, &mut child, Vec::new()).await;
+                    return Err(anyhow!(
+                        "kernel protocol channel did not connect within {:?}",
+                        READY_TIMEOUT
+                    ));
+                }
+            };
 
         let tracker: Tracker = Arc::new(Mutex::new(CloseTracker::default()));
         let close_notify: CloseNotify = Arc::new(tokio::sync::Notify::new());
@@ -189,7 +204,7 @@ impl KernelHandle {
         ));
 
         // Wait for ready.
-        let ready = tokio::time::timeout(READY_TIMEOUT, async {
+        let ready = tokio::time::timeout_at(ready_deadline, async {
             loop {
                 match sub.recv().await {
                     Ok(KernelEnvelope::Ready { python, platform }) => {
@@ -205,17 +220,31 @@ impl KernelHandle {
                 }
             }
         })
-        .await
-        .map_err(|_| anyhow!("kernel did not become ready in {:?}", READY_TIMEOUT))??;
+        .await;
+        let ready = match ready {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(error)) => {
+                cleanup_failed_start(&tree, &mut child, drivers).await;
+                return Err(error);
+            }
+            Err(_) => {
+                cleanup_failed_start(&tree, &mut child, drivers).await;
+                return Err(anyhow!(
+                    "kernel did not become ready in {:?}",
+                    READY_TIMEOUT
+                ));
+            }
+        };
 
         info!(pid, py = %ready.0, platform = %ready.1, "kernel ready");
 
         Ok(Self {
             inner: Arc::new(Inner {
                 pid,
+                tree,
                 cmd_tx,
                 envelopes: env_tx,
-                child: Mutex::new(Some(spawned.child)),
+                child: Mutex::new(Some(child)),
                 drivers: Mutex::new(drivers),
             }),
         })
@@ -237,18 +266,11 @@ impl KernelHandle {
             .map_err(|_| anyhow!("kernel command channel closed"))
     }
 
-    /// Send SIGINT to the running kernel (used to cancel a cell).
+    /// Interrupt the running kernel (used to cancel a cell). Delivers
+    /// SIGINT on unix / CTRL_BREAK on Windows to the kernel's process
+    /// group. Best-effort — a kernel that already exited is not an error.
     pub fn interrupt(&self) -> Result<()> {
-        // SAFETY: kill is a standard POSIX call with no side effects beyond
-        // signal delivery. Always safe.
-        let rc = unsafe { libc::kill(self.inner.pid as libc::pid_t, libc::SIGINT) };
-        if rc != 0 {
-            return Err(anyhow::anyhow!(
-                "kill SIGINT failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        Ok(())
+        self.inner.tree.interrupt().context("interrupt kernel tree")
     }
 
     /// Cooperative shutdown: send `shutdown`, wait briefly for exit, then
@@ -268,27 +290,52 @@ impl KernelHandle {
                 }
                 _ => {
                     debug!("kernel did not exit within 200ms; SIGKILL");
-                    let _ = child.kill().await;
+                    self.inner.tree.kill().context("kill kernel tree")?;
                     let _ = child.wait().await;
                 }
             }
+        }
+        if self.inner.tree.is_alive() {
+            self.inner
+                .tree
+                .kill()
+                .context("kill remaining kernel tree")?;
         }
         // Drivers will end naturally when stdin/stdout close; await them.
         let mut drivers = self.inner.drivers.lock().await;
         for d in drivers.drain(..) {
             let _ = d.await;
         }
+        self.inner.tree.disarm();
         Ok(())
     }
 }
 
-/// Wrap the raw protocol fd in a tokio-friendly async reader.
+async fn cleanup_failed_start(
+    tree: &crate::platform::ProcessTree,
+    child: &mut tokio::process::Child,
+    drivers: Vec<JoinHandle<()>>,
+) {
+    if tree.kill().is_err() {
+        let _ = child.start_kill();
+    }
+    let _ = child.wait().await;
+    for driver in drivers {
+        driver.abort();
+        let _ = driver.await;
+    }
+    tree.disarm();
+}
+
+/// Wrap the raw protocol channel in a tokio-friendly async reader.
 ///
-/// Uses `tokio::net::unix::pipe::Receiver`, which registers the pipe
-/// with the runtime's reactor and supports zero-copy async reads. The
-/// fd must be non-blocking; we set the flag here before handing it
-/// over.
-fn adopt_protocol_fd(fd: OwnedFd) -> Result<tokio::net::unix::pipe::Receiver> {
+/// Unix: `tokio::net::unix::pipe::Receiver`, which registers the pipe
+/// with the runtime's reactor and supports zero-copy async reads. The fd
+/// must be non-blocking; we set the flag here before handing it over.
+#[cfg(unix)]
+async fn adopt_protocol_fd(
+    fd: process::ProtocolChannel,
+) -> Result<tokio::net::unix::pipe::Receiver> {
     use std::os::fd::AsRawFd;
     let raw = fd.as_raw_fd();
     // SAFETY: fcntl on an owned fd. Setting O_NONBLOCK is safe.
@@ -302,6 +349,17 @@ fn adopt_protocol_fd(fd: OwnedFd) -> Result<tokio::net::unix::pipe::Receiver> {
         }
     }
     Ok(tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?)
+}
+
+/// Windows: the channel is a named-pipe server; wait for the kernel to
+/// connect (it opens the pipe by name at bootstrap), then read from it.
+#[cfg(windows)]
+async fn adopt_protocol_fd(server: process::ProtocolChannel) -> Result<process::ProtocolChannel> {
+    server
+        .connect()
+        .await
+        .context("kernel protocol pipe connect")?;
+    Ok(server)
 }
 
 async fn stdin_driver(
@@ -340,7 +398,7 @@ async fn stdin_driver(
 /// (they can occur during kernel crashes and are never silently
 /// substituted with a `Diagnostic`).
 async fn protocol_driver(
-    protocol: tokio::net::unix::pipe::Receiver,
+    protocol: impl tokio::io::AsyncRead + Unpin,
     out: broadcast::Sender<KernelEnvelope>,
     tracker: Tracker,
     close_notify: CloseNotify,
@@ -375,6 +433,13 @@ async fn protocol_driver(
             }
         }
     }
+    // The kernel is gone. Publish a synthetic `Exited` so a `cell_run`
+    // blocked on the envelope channel finalizes immediately instead of
+    // waiting out the cell timeout. The in-flight run holds a clone of
+    // the handle (hence the sender), so `RecvError::Closed` never fires
+    // on its own. Best-effort: no subscribers during a clean shutdown is
+    // fine.
+    let _ = out.send(KernelEnvelope::Exited);
 }
 
 /// Block until the close-barrier for `cell_id` has been observed on
@@ -592,6 +657,28 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_publishes_exited_envelope() {
+        // A subscriber holding a receiver must observe `Exited` when the
+        // kernel goes away — this is what lets an in-flight cell_run
+        // finalize instead of waiting out the cell timeout.
+        let Some(python) = maybe_python() else {
+            eprintln!("skip: python3/python not found on PATH");
+            return;
+        };
+        let kernel = KernelHandle::start(python).await.expect("kernel start");
+        let mut sub = kernel.subscribe();
+        kernel.shutdown().await.unwrap();
+        let mut saw_exited = false;
+        // Drain whatever is buffered; the final envelope must be `Exited`.
+        while let Ok(ev) = sub.try_recv() {
+            if matches!(ev, KernelEnvelope::Exited) {
+                saw_exited = true;
+            }
+        }
+        assert!(saw_exited, "expected an Exited envelope after shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn kernel_boots_and_returns_one_plus_one() {
         let Some(python) = maybe_python() else {
             eprintln!("skip: python3/python not found on PATH");
@@ -626,6 +713,73 @@ mod tests {
             }
         }
         assert!(saw_return);
+        kernel.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn interrupt_aborts_cell_and_preserves_kernel() {
+        let Some(python) = maybe_python() else {
+            return;
+        };
+        let kernel = KernelHandle::start(python).await.unwrap();
+        let mut sub = kernel.subscribe();
+        // SIGBREAK is cooperative on Windows and is handled when Python
+        // regains control; one long sleep does not wake as SIGINT does.
+        #[cfg(windows)]
+        let slow_code = "import time\nprint('up', flush=True)\nwhile True: time.sleep(0.05)";
+        #[cfg(not(windows))]
+        let slow_code = "import time\nprint('up', flush=True)\ntime.sleep(60)";
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "slow".into(),
+                code: slow_code.into(),
+            })
+            .await
+            .unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(ev, KernelEnvelope::Stdout { ref data, .. } if data.contains("up")) {
+                break;
+            }
+        }
+        kernel.interrupt().unwrap();
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let KernelEnvelope::Done { status, .. } = ev {
+                assert!(matches!(
+                    status,
+                    crate::kernel::proto::CellStatusWire::Aborted
+                ));
+                break;
+            }
+        }
+
+        kernel
+            .send(KernelCommand::Run {
+                cell_id: "next".into(),
+                code: "1 + 1".into(),
+            })
+            .await
+            .unwrap();
+        let mut result = None;
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev {
+                KernelEnvelope::Return { result: value, .. } => result = value.preview,
+                KernelEnvelope::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(result.as_deref(), Some("2"));
         kernel.shutdown().await.unwrap();
     }
 

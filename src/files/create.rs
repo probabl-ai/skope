@@ -1,7 +1,7 @@
-//! Create a new file inside the workspace's writable allow-list.
+//! Create a new file inside the workspace's writable scope.
 //!
 //! - The path must canonicalize inside the workspace root.
-//! - The relative path must match `paths::is_writable_path`.
+//! - The relative path must pass `paths::is_writable_path`.
 //! - The file must not already exist (use `file_edit` for modifications).
 //! - A pre-create snapshot is recorded before the write.
 //! - The write is atomic: write to a temp file in the same directory,
@@ -15,7 +15,6 @@ use crate::files::error::FileError;
 use crate::files::paths::{
     canonicalize_within, count_lines, is_writable_path, relative_display, write_atomic,
 };
-use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
 #[derive(Debug, Clone)]
@@ -30,14 +29,14 @@ pub struct CreateResult {
 /// can attach the journal entry id back to it.
 pub fn execute(
     root: &Path,
-    session: &SessionId,
+    allow: Option<&[String]>,
     snapshots: &Snapshots,
     path: &str,
     content: &str,
 ) -> Result<CreateResult> {
     let abs = canonicalize_within(root, Path::new(path))?;
     let rel = relative_display(root, &abs);
-    if !is_writable_path(&rel, session) {
+    if !is_writable_path(&rel, allow) {
         return Err(FileError::PathNotAllowed { path: rel }.into());
     }
     if abs.exists() {
@@ -69,12 +68,12 @@ pub fn execute(
 mod tests {
     use super::*;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::session::WorkspacePaths;
+    use crate::fs::session::{SessionId, WorkspacePaths};
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;
 
-    fn tmp_session() -> (PathBuf, SessionId, Snapshots) {
+    fn tmp_session() -> (PathBuf, Snapshots) {
         let mut p = env::temp_dir();
         p.push(format!("skope-create-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
@@ -83,13 +82,13 @@ mod tests {
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let snap = Snapshots::for_session(&ws, &session);
-        (p, session, snap)
+        (p, snap)
     }
 
     #[test]
     fn create_in_allow_list_succeeds() {
-        let (root, sid, snap) = tmp_session();
-        let r = execute(&root, &sid, &snap, "src/new.py", "x = 1\ny = 2\n").unwrap();
+        let (root, snap) = tmp_session();
+        let r = execute(&root, None, &snap, "src/new.py", "x = 1\ny = 2\n").unwrap();
         assert_eq!(r.path_relative, "src/new.py");
         assert_eq!(r.bytes_written, 12);
         assert_eq!(r.lines_added, 2);
@@ -102,8 +101,10 @@ mod tests {
 
     #[test]
     fn create_outside_allow_list_rejected() {
-        let (root, sid, snap) = tmp_session();
-        let err = execute(&root, &sid, &snap, "data/raw.csv", "x").unwrap_err();
+        // A configured allow-list refuses paths outside it.
+        let allow = [String::from("src/")];
+        let (root, snap) = tmp_session();
+        let err = execute(&root, Some(&allow), &snap, "data/raw.csv", "x").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -114,11 +115,20 @@ mod tests {
     }
 
     #[test]
+    fn create_in_workspace_wide_default_succeeds() {
+        // The default (None) lets the agent write a typical project layout
+        // the old hardcoded list refused.
+        let (root, snap) = tmp_session();
+        let r = execute(&root, None, &snap, "notebooks/explore.py", "x = 1\n").unwrap();
+        assert_eq!(r.path_relative, "notebooks/explore.py");
+    }
+
+    #[test]
     fn create_refuses_existing_file() {
-        let (root, sid, snap) = tmp_session();
+        let (root, snap) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/exists.py"), "old\n").unwrap();
-        let err = execute(&root, &sid, &snap, "src/exists.py", "new").unwrap_err();
+        let err = execute(&root, None, &snap, "src/exists.py", "new").unwrap_err();
         assert!(
             matches!(
                 err.downcast_ref::<FileError>(),
@@ -133,8 +143,8 @@ mod tests {
 
     #[test]
     fn create_rejects_escape() {
-        let (root, sid, snap) = tmp_session();
-        let err = execute(&root, &sid, &snap, "../escape.py", "x").unwrap_err();
+        let (root, snap) = tmp_session();
+        let err = execute(&root, None, &snap, "../escape.py", "x").unwrap_err();
         assert!(format!("{err:#}").contains("escapes workspace"));
     }
 
@@ -144,9 +154,9 @@ mod tests {
         // would-be file path. The snapshot was recorded before the
         // write attempt; the rollback should remove it so we don't
         // leak an orphan step.
-        let (root, sid, snap) = tmp_session();
+        let (root, snap) = tmp_session();
         std::fs::create_dir_all(root.join("src/blocked.py")).unwrap();
-        let err = execute(&root, &sid, &snap, "src/blocked.py", "x").unwrap_err();
+        let err = execute(&root, None, &snap, "src/blocked.py", "x").unwrap_err();
         // The error path returned, but the snapshot directory must not
         // remain. We can't read the step_id from the error, so verify
         // by walking the snapshots root: it should contain zero entries.
@@ -163,8 +173,8 @@ mod tests {
     fn create_in_experiments_succeeds() {
         // experiments/ is the agent's scratch home now that the old
         // sessions/<session>/ scratch allowance is gone.
-        let (root, sid, snap) = tmp_session();
-        let r = execute(&root, &sid, &snap, "experiments/01_scratch.py", "scratch\n").unwrap();
+        let (root, snap) = tmp_session();
+        let r = execute(&root, None, &snap, "experiments/01_scratch.py", "scratch\n").unwrap();
         assert_eq!(r.path_relative, "experiments/01_scratch.py");
     }
 }

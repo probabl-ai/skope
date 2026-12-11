@@ -8,7 +8,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::fs::journal::PermissionDecisionKind;
-use crate::tui::state::{App, Mode};
+use crate::tui::state::{App, Mode, PendingConfirm};
 
 /// What the event loop should do in response to a key.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,18 @@ pub enum Action {
     PrintBacklog,
     /// Print `/help` text.
     PrintHelp,
+    /// Open the session picker overlay (sends `Op::SessionList`).
+    OpenSessionPicker,
+    /// Resolve `/session <query>` once the session list arrives.
+    ResolveSessionQuery(String),
+    /// Switch sessions. `None` creates a fresh session.
+    SwitchSession(Option<String>),
+    /// Reset the Python kernel (`Op::KernelReset`).
+    KernelReset,
+    /// Clear the local transcript view (does not touch the journal).
+    ClearTranscript,
+    /// Force a full redraw (Ctrl-L).
+    ForceRedraw,
 }
 
 /// Map a key press onto an `Action`. Mutates the composer (insert /
@@ -77,6 +89,84 @@ pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
     } else {
         // Any other key resets the double-press timer.
         app.last_ctrl_c_at = None;
+    }
+
+    // Armed destructive confirm (e.g. /reset). It stays armed until a
+    // decisive key: `y` fires the action, `n`/Esc cancels, and any other key
+    // is swallowed but leaves the prompt up (so a stray keystroke never
+    // aborts the reset nor lands in the composer). Ctrl-C is handled above,
+    // so it still cancels/quits even while a confirm is armed.
+    if let Some(confirm) = app.confirm {
+        match key.code {
+            Char('y') | Char('Y') => {
+                app.confirm = None;
+                return match confirm {
+                    PendingConfirm::KernelReset => Action::KernelReset,
+                };
+            }
+            Char('n') | Char('N') | Esc => {
+                app.confirm = None;
+                app.snapshot.footer_note = Some("reset cancelled".into());
+            }
+            _ => {}
+        }
+        return Action::Repaint;
+    }
+
+    // Session picker overlay captures keys (plan overlay, below, wins if
+    // both are open — checked after this only because the daemon never
+    // opens both at once).
+    if let Some(picker) = app.session_picker.as_ref() {
+        let len = picker.sessions.len();
+        let selected_id = picker.sessions.get(picker.selected).map(|m| m.id.clone());
+        match key.code {
+            Up | Char('k') => {
+                if let Some(p) = app.session_picker.as_mut() {
+                    p.selected = p.selected.saturating_sub(1);
+                }
+                return Action::Repaint;
+            }
+            Down | Char('j') => {
+                if let Some(p) = app.session_picker.as_mut() {
+                    if len > 0 {
+                        p.selected = (p.selected + 1).min(len - 1);
+                    }
+                }
+                return Action::Repaint;
+            }
+            Home => {
+                if let Some(p) = app.session_picker.as_mut() {
+                    p.selected = 0;
+                }
+                return Action::Repaint;
+            }
+            End => {
+                if let Some(p) = app.session_picker.as_mut() {
+                    p.selected = len.saturating_sub(1);
+                }
+                return Action::Repaint;
+            }
+            Char('n') => {
+                app.session_picker = None;
+                return Action::SwitchSession(None);
+            }
+            Enter => {
+                app.session_picker = None;
+                return match selected_id {
+                    Some(id) if id == app.snapshot.session_id => {
+                        app.snapshot.footer_note = Some("already on this session".into());
+                        Action::Repaint
+                    }
+                    Some(id) => Action::SwitchSession(Some(id)),
+                    None => Action::Repaint,
+                };
+            }
+            Esc | Char('q') => {
+                app.session_picker = None;
+                return Action::Repaint;
+            }
+            _ => return Action::None,
+        }
     }
 
     // Plan window overlay captures keys before anything else (except
@@ -164,6 +254,12 @@ pub fn dispatch(app: &mut App, key: KeyEvent) -> Action {
     // Ctrl-S: force-send (works in any mode, single- or multi-line).
     if ctrl && matches!(key.code, Char('s')) {
         return submit(app);
+    }
+
+    // Ctrl-L: force a full redraw (recover from terminal corruption by
+    // stray background output).
+    if ctrl && matches!(key.code, Char('l')) {
+        return Action::ForceRedraw;
     }
 
     // F2 toggles autonomy; F10 quits.
@@ -321,6 +417,20 @@ fn parse_slash(app: &mut App, rest: &str) -> Action {
             }
         }
         "backlog" => Action::PrintBacklog,
+        "sessions" => Action::OpenSessionPicker,
+        "session" => match it.next() {
+            Some(q) => Action::ResolveSessionQuery(q.to_string()),
+            None => Action::OpenSessionPicker,
+        },
+        "new" => Action::SwitchSession(None),
+        "reset" => {
+            app.confirm = Some(PendingConfirm::KernelReset);
+            note(
+                app,
+                "reset kernel? in-memory python state will be lost — [y/n]",
+            )
+        }
+        "clear" => Action::ClearTranscript,
         "auto" => match it.next() {
             Some(level @ ("L2" | "L3")) => Action::SetAutonomy(level.to_string()),
             _ => note(app, "usage: /auto L2|L3"),
@@ -383,10 +493,35 @@ fn note(app: &mut App, msg: &str) -> Action {
     Action::Repaint
 }
 
+/// Every slash command, for `/help` and the live composer hint.
+pub const SLASH_COMMANDS: &[&str] = &[
+    "sessions", "session", "new", "reset", "clear", "status", "plan", "backlog", "auto", "cancel",
+    "show", "allow", "deny", "help", "quit", "exit",
+];
+
+/// Commands whose name starts with what the user has typed after `/`.
+/// Display-only (the composer shows these as a dim hint). Returns empty
+/// once a space is typed — the command word is complete.
+pub fn slash_suggestions(buffer: &str) -> Vec<&'static str> {
+    let Some(rest) = buffer.strip_prefix('/') else {
+        return Vec::new();
+    };
+    if rest.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let rest = rest.to_lowercase();
+    SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|c| c.starts_with(&rest))
+        .take(6)
+        .collect()
+}
+
 /// Help text printed by `/help`. Returned by the app loop as a footer
 /// note for now; pretty rendering is a follow-up.
 pub fn help_text() -> &'static str {
-    "Enter send · Tab mode · Esc clear · Ctrl-S send (multi) · Ctrl-C cancel/quit · F2 autonomy · F10 quit · PgUp/PgDn scroll | /status /plan /backlog /auto L2|L3 /cancel /show <id> /allow <id> [once|session|always] /deny <id> /help /quit (/exit)"
+    "Enter send · Tab mode · Esc clear · Ctrl-S send (multi) · Ctrl-C cancel/quit · Ctrl-L redraw · F2 autonomy · F10 quit · PgUp/PgDn scroll | /sessions /session <id> /new /reset /clear /status /plan /backlog /auto L2|L3 /cancel /show <id> /allow <id> [once|session|always] /deny <id> /help /quit (/exit)"
 }
 
 #[cfg(test)]
@@ -590,5 +725,191 @@ mod tests {
         app.composer.insert_str("/auto L3");
         let a = dispatch(&mut app, k(KeyCode::Enter));
         assert_eq!(a, Action::SetAutonomy("L3".into()));
+    }
+
+    fn picker_app() -> App {
+        use crate::fs::session::SessionMeta;
+        use crate::tui::state::SessionPicker;
+        let mut app = App::default();
+        app.snapshot.session_id = "2026-06-10-100000-calm-river".into();
+        app.session_picker = Some(SessionPicker {
+            sessions: vec![
+                SessionMeta {
+                    id: "2026-06-10-100000-calm-river".into(),
+                    last_active: None,
+                    entries: 0,
+                    title: None,
+                },
+                SessionMeta {
+                    id: "2026-06-09-090000-bright-fox".into(),
+                    last_active: None,
+                    entries: 0,
+                    title: None,
+                },
+            ],
+            selected: 0,
+            loading: false,
+        });
+        app
+    }
+
+    #[test]
+    fn slash_sessions_opens_picker() {
+        let mut app = App::default();
+        app.composer.insert_str("/sessions");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::OpenSessionPicker);
+    }
+
+    #[test]
+    fn slash_session_with_query_resolves() {
+        let mut app = App::default();
+        app.composer.insert_str("/session calm");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::ResolveSessionQuery("calm".into()));
+    }
+
+    #[test]
+    fn slash_new_switches_none() {
+        let mut app = App::default();
+        app.composer.insert_str("/new");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::SwitchSession(None));
+    }
+
+    #[test]
+    fn picker_jk_and_arrows_clamp() {
+        let mut app = picker_app();
+        // Down moves to index 1 and clamps there (len == 2).
+        dispatch(&mut app, k(KeyCode::Char('j')));
+        assert_eq!(app.session_picker.as_ref().unwrap().selected, 1);
+        dispatch(&mut app, k(KeyCode::Down));
+        assert_eq!(app.session_picker.as_ref().unwrap().selected, 1);
+        // Up / k back to 0 and clamp.
+        dispatch(&mut app, k(KeyCode::Char('k')));
+        assert_eq!(app.session_picker.as_ref().unwrap().selected, 0);
+        dispatch(&mut app, k(KeyCode::Up));
+        assert_eq!(app.session_picker.as_ref().unwrap().selected, 0);
+    }
+
+    #[test]
+    fn picker_enter_switches_selected() {
+        let mut app = picker_app();
+        // Move to the second (non-current) session and switch.
+        dispatch(&mut app, k(KeyCode::Char('j')));
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(
+            a,
+            Action::SwitchSession(Some("2026-06-09-090000-bright-fox".into()))
+        );
+        assert!(app.session_picker.is_none(), "picker closes on switch");
+    }
+
+    #[test]
+    fn picker_enter_on_current_session_just_closes() {
+        let mut app = picker_app();
+        // selected == 0 == current session.
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.session_picker.is_none());
+    }
+
+    #[test]
+    fn picker_n_is_new_session() {
+        let mut app = picker_app();
+        let a = dispatch(&mut app, k(KeyCode::Char('n')));
+        assert_eq!(a, Action::SwitchSession(None));
+        assert!(app.session_picker.is_none());
+    }
+
+    #[test]
+    fn picker_esc_closes() {
+        let mut app = picker_app();
+        dispatch(&mut app, k(KeyCode::Esc));
+        assert!(app.session_picker.is_none());
+    }
+
+    #[test]
+    fn reset_arms_confirm_then_y_fires() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::Repaint); // armed, footer note set
+        assert!(app.confirm.is_some());
+        let a = dispatch(&mut app, k(KeyCode::Char('y')));
+        assert_eq!(a, Action::KernelReset);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn reset_confirm_n_cancels_and_swallows() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        dispatch(&mut app, k(KeyCode::Enter));
+        assert!(app.confirm.is_some());
+        // `n` cancels and must NOT be inserted into the composer.
+        let a = dispatch(&mut app, k(KeyCode::Char('n')));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.confirm.is_none());
+        assert_eq!(app.composer.buffer, "", "cancel key must be swallowed");
+    }
+
+    #[test]
+    fn reset_confirm_esc_cancels() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        dispatch(&mut app, k(KeyCode::Enter));
+        assert!(app.confirm.is_some());
+        let a = dispatch(&mut app, k(KeyCode::Esc));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn reset_confirm_other_key_stays_armed_and_swallows() {
+        let mut app = App::default();
+        app.composer.insert_str("/reset");
+        dispatch(&mut app, k(KeyCode::Enter));
+        assert!(app.confirm.is_some());
+        // A non-decisive key is swallowed but leaves the prompt armed.
+        let a = dispatch(&mut app, k(KeyCode::Char('x')));
+        assert_eq!(a, Action::Repaint);
+        assert!(app.confirm.is_some(), "stray key must not disarm");
+        assert_eq!(app.composer.buffer, "", "key must be swallowed");
+        // A following `y` still fires.
+        let a = dispatch(&mut app, k(KeyCode::Char('y')));
+        assert_eq!(a, Action::KernelReset);
+        assert!(app.confirm.is_none());
+    }
+
+    #[test]
+    fn ctrl_l_forces_redraw() {
+        let mut app = App::default();
+        let a = dispatch(&mut app, kc(KeyCode::Char('l'), KeyModifiers::CONTROL));
+        assert_eq!(a, Action::ForceRedraw);
+    }
+
+    #[test]
+    fn slash_clear_clears_transcript() {
+        let mut app = App::default();
+        app.composer.insert_str("/clear");
+        let a = dispatch(&mut app, k(KeyCode::Enter));
+        assert_eq!(a, Action::ClearTranscript);
+    }
+
+    #[test]
+    fn slash_suggestions_prefix_match() {
+        // `/s` matches sessions, session, status, show (in command order).
+        let s = slash_suggestions("/s");
+        assert!(s.contains(&"sessions"));
+        assert!(s.contains(&"session"));
+        assert!(s.contains(&"status"));
+        assert!(s.contains(&"show"));
+        // A full word + space: no suggestions (command is complete).
+        assert!(slash_suggestions("/auto ").is_empty());
+        // Not a slash command at all.
+        assert!(slash_suggestions("hello").is_empty());
+        // Unique prefix.
+        assert_eq!(slash_suggestions("/res"), vec!["reset"]);
     }
 }

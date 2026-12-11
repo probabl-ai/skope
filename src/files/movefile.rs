@@ -22,7 +22,6 @@ use anyhow::{Context, Result};
 use crate::files::error::FileError;
 use crate::files::paths::{canonicalize_within, is_writable_path, relative_display};
 use crate::files::read_cache::ReadCache;
-use crate::fs::session::SessionId;
 use crate::snapshots::Snapshots;
 
 #[derive(Debug, Clone)]
@@ -38,7 +37,7 @@ pub struct MoveResult {
 
 pub fn execute(
     root: &Path,
-    session: &SessionId,
+    allow: Option<&[String]>,
     snapshots: &Snapshots,
     cache: &Arc<ReadCache>,
     from: &str,
@@ -49,10 +48,10 @@ pub fn execute(
     let abs_to = canonicalize_within(root, Path::new(to))?;
     let rel_to = relative_display(root, &abs_to);
 
-    if !is_writable_path(&rel_from, session) {
+    if !is_writable_path(&rel_from, allow) {
         return Err(FileError::PathNotAllowed { path: rel_from }.into());
     }
-    if !is_writable_path(&rel_to, session) {
+    if !is_writable_path(&rel_to, allow) {
         return Err(FileError::PathNotAllowed { path: rel_to }.into());
     }
     if !abs_from.exists() {
@@ -121,12 +120,12 @@ mod tests {
     use super::*;
     use crate::files::read_cache::ReadRecord;
     use crate::fs::daemon::bootstrap;
-    use crate::fs::session::WorkspacePaths;
+    use crate::fs::session::{SessionId, WorkspacePaths};
     use std::env;
     use std::path::PathBuf;
     use ulid::Ulid;
 
-    fn tmp_session() -> (PathBuf, SessionId, Snapshots, Arc<ReadCache>) {
+    fn tmp_session() -> (PathBuf, Snapshots, Arc<ReadCache>) {
         let mut p = env::temp_dir();
         p.push(format!("skope-mv-{}", Ulid::new()));
         std::fs::create_dir_all(&p).unwrap();
@@ -135,7 +134,7 @@ mod tests {
         let session = SessionId::new_now().unwrap();
         std::fs::create_dir_all(ws.session_dir(&session)).unwrap();
         let snap = Snapshots::for_session(&ws, &session);
-        (p, session, snap, Arc::new(ReadCache::new()))
+        (p, snap, Arc::new(ReadCache::new()))
     }
 
     fn record_read(cache: &Arc<ReadCache>, abs: &Path) {
@@ -151,13 +150,13 @@ mod tests {
 
     #[test]
     fn move_within_allow_list_succeeds() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let from = root.join("src/a.py");
         std::fs::write(&from, "data\n").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
 
-        let r = execute(&root, &sid, &snap, &cache, "src/a.py", "src/b.py").unwrap();
+        let r = execute(&root, None, &snap, &cache, "src/a.py", "src/b.py").unwrap();
         assert!(!from.exists());
         assert!(root.join("src/b.py").exists());
         assert_eq!(r.bytes, 5);
@@ -171,12 +170,13 @@ mod tests {
 
     #[test]
     fn move_out_of_allow_list_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let allow = [String::from("src/")];
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let from = root.join("src/a.py");
         std::fs::write(&from, "x").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "src/a.py", "data/a.py").unwrap_err();
+        let err = execute(&root, Some(&allow), &snap, &cache, "src/a.py", "data/a.py").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::PathNotAllowed { .. })
@@ -185,12 +185,21 @@ mod tests {
 
     #[test]
     fn move_in_from_non_allow_list_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let allow = [String::from("src/")];
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("data")).unwrap();
         let from = root.join("data/a.csv");
         std::fs::write(&from, "x").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "data/a.csv", "src/a.csv").unwrap_err();
+        let err = execute(
+            &root,
+            Some(&allow),
+            &snap,
+            &cache,
+            "data/a.csv",
+            "src/a.csv",
+        )
+        .unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::PathNotAllowed { .. })
@@ -199,10 +208,10 @@ mod tests {
 
     #[test]
     fn move_without_read_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.py"), "x").unwrap();
-        let err = execute(&root, &sid, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::NotReadFirst { .. })
@@ -211,13 +220,13 @@ mod tests {
 
     #[test]
     fn move_to_existing_destination_rejected() {
-        let (root, sid, snap, cache) = tmp_session();
+        let (root, snap, cache) = tmp_session();
         std::fs::create_dir_all(root.join("src")).unwrap();
         let from = root.join("src/a.py");
         std::fs::write(&from, "x").unwrap();
         std::fs::write(root.join("src/b.py"), "y").unwrap();
         record_read(&cache, &std::fs::canonicalize(&from).unwrap());
-        let err = execute(&root, &sid, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
+        let err = execute(&root, None, &snap, &cache, "src/a.py", "src/b.py").unwrap_err();
         assert!(matches!(
             err.downcast_ref::<FileError>(),
             Some(FileError::AlreadyExists { .. })

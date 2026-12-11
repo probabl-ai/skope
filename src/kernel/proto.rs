@@ -66,6 +66,14 @@ pub enum KernelEnvelope {
     /// Free-form diagnostic (bad command, internal failure). Not tied to
     /// any cell.
     Diagnostic { message: String },
+    /// Synthetic, host-side envelope: the kernel process is gone (the
+    /// protocol pipe hit EOF or a read error). **Never** emitted by the
+    /// Python side — the protocol driver fabricates it just before it
+    /// exits so a `cell_run` blocked on the envelope channel learns the
+    /// kernel died instead of waiting out `cell_timeout_s`. (An in-flight
+    /// `cell_run` holds a clone of the handle, keeping the broadcast
+    /// sender alive, so it would otherwise never see `RecvError::Closed`.)
+    Exited,
 }
 
 /// Mirror of `fs::journal::CellStatus` on the wire to avoid a cross-layer

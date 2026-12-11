@@ -25,6 +25,9 @@ impl Op {
             Op::ApprovePlan { .. } => "approve_plan",
             Op::EditPlan { .. } => "edit_plan",
             Op::SetAutonomy { .. } => "set_autonomy",
+            Op::KernelReset => "kernel_reset",
+            Op::SessionList => "session_list",
+            Op::SessionSwitch { .. } => "session_switch",
         }
     }
 }
@@ -96,6 +99,21 @@ pub enum Op {
     EditPlan { request_id: String, content: String },
     /// Change the session autonomy level (`"L2"` or `"L3"`).
     SetAutonomy { level: String },
+    /// Replace the Python kernel with a fresh process, same session. All
+    /// in-memory state is lost. Refused while an agent run is in flight; a
+    /// running cell is interrupted first. See `design/25`.
+    KernelReset,
+    /// Enumerate sessions on disk (most recently active first) with picker
+    /// metadata. The daemon replies with `Event::SessionList`.
+    SessionList,
+    /// Switch the daemon's active session in place. `session: null` (or
+    /// omitted) creates a fresh session. On success the daemon broadcasts
+    /// `Event::SessionChanged` to every client. Refused while a cell or
+    /// agent run is in flight. See `design/25`.
+    SessionSwitch {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
 }
 
 /// A user's terminal response to a pending plan approval.
@@ -120,6 +138,7 @@ impl Event {
     pub fn name(&self) -> &'static str {
         match self {
             Event::Welcome { .. } => "welcome",
+            Event::ContextStatus { .. } => "context_status",
             Event::JournalEntry { .. } => "journal_entry",
             Event::Subscribed { .. } => "subscribed",
             Event::Pong => "pong",
@@ -142,6 +161,8 @@ impl Event {
             Event::AgentTurnBudgetReset { .. } => "agent_turn_budget_reset",
             Event::AgentTurnBudgetExhausted { .. } => "agent_turn_budget_exhausted",
             Event::Lagged { .. } => "lagged",
+            Event::SessionList { .. } => "session_list",
+            Event::SessionChanged { .. } => "session_changed",
         }
     }
 }
@@ -165,6 +186,9 @@ pub enum Event {
         backlog: Option<crate::backlog::Backlog>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         backlog_warnings: Vec<crate::backlog::BacklogWarning>,
+        /// Latest prompt occupancy and context rollover policy.
+        #[serde(default)]
+        context: crate::agent::reducer::ContextStatus,
     },
     JournalEntry {
         entry: Box<Entry>,
@@ -181,6 +205,12 @@ pub enum Event {
         uptime_ms: u64,
         clients: usize,
         entries_in_session: usize,
+        #[serde(default)]
+        context: crate::agent::reducer::ContextStatus,
+    },
+    /// Latest prompt occupancy and context rollover policy.
+    ContextStatus {
+        context: crate::agent::reducer::ContextStatus,
     },
     Error {
         message: String,
@@ -236,6 +266,10 @@ pub enum Event {
         input_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_input_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +370,18 @@ pub enum Event {
         stream: String,
         skipped: u64,
     },
+    /// Reply to `Op::SessionList`: every session on disk, most recently
+    /// active first, plus which one is currently active. See `design/25`.
+    SessionList {
+        current: String,
+        sessions: Vec<crate::fs::session::SessionMeta>,
+    },
+    /// The daemon swapped its active session (via `Op::SessionSwitch`).
+    /// Broadcast to every client — each must clear local transcript state
+    /// and re-bootstrap (`hello` + `subscribe`). See `design/25`.
+    SessionChanged {
+        session_id: String,
+    },
 }
 
 /// Transcribe an in-process [`LiveEvent`](crate::core::session::LiveEvent)
@@ -346,6 +392,7 @@ impl From<crate::core::session::LiveEvent> for Event {
     fn from(ev: crate::core::session::LiveEvent) -> Self {
         use crate::core::session::LiveEvent as L;
         match ev {
+            L::ContextStatus { context } => Event::ContextStatus { context },
             L::CellStdout { cell_id, chunk } => Event::CellStdout { cell_id, chunk },
             L::CellStderr { cell_id, chunk } => Event::CellStderr { cell_id, chunk },
             L::ScriptStdout { script_id, chunk } => Event::ScriptStdout { script_id, chunk },
@@ -374,6 +421,8 @@ impl From<crate::core::session::LiveEvent> for Event {
                 tool_uses,
                 input_tokens,
                 output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
                 stop_reason,
                 error,
             } => Event::AgentProviderResponse {
@@ -384,6 +433,8 @@ impl From<crate::core::session::LiveEvent> for Event {
                 tool_uses,
                 input_tokens,
                 output_tokens,
+                cache_creation_input_tokens,
+                cache_read_input_tokens,
                 stop_reason,
                 error,
             },
@@ -483,11 +534,49 @@ mod tests {
                 request_id: "r3".into(),
                 content: "# Plan\n".into(),
             },
+            Op::KernelReset,
+            Op::SessionList,
+            Op::SessionSwitch { session: None },
+            Op::SessionSwitch {
+                session: Some("2026-06-10-091422-calm-river".into()),
+            },
         ];
         for op in cases {
             let s = serde_json::to_string(&op).unwrap();
             let parsed: Op = serde_json::from_str(&s).unwrap();
             assert_eq!(parsed, op);
+        }
+    }
+
+    #[test]
+    fn session_switch_none_omits_field_on_wire() {
+        let s = serde_json::to_string(&Op::SessionSwitch { session: None }).unwrap();
+        assert_eq!(s, r#"{"op":"session_switch"}"#, "got {s}");
+        // And a payload without the field parses back to None.
+        let parsed: Op = serde_json::from_str(r#"{"op":"session_switch"}"#).unwrap();
+        assert_eq!(parsed, Op::SessionSwitch { session: None });
+    }
+
+    #[test]
+    fn session_events_roundtrip() {
+        let cases: Vec<Event> = vec![
+            Event::SessionChanged {
+                session_id: "2026-06-10-091422-calm-river".into(),
+            },
+            Event::SessionList {
+                current: "2026-06-10-091422-calm-river".into(),
+                sessions: vec![crate::fs::session::SessionMeta {
+                    id: "2026-06-10-091422-calm-river".into(),
+                    last_active: Some("2026-06-10T09:14:22Z".into()),
+                    entries: 87,
+                    title: Some("fit a baseline".into()),
+                }],
+            },
+        ];
+        for ev in cases {
+            let s = serde_json::to_string(&ev).unwrap();
+            let parsed: Event = serde_json::from_str(&s).unwrap();
+            assert_eq!(parsed, ev);
         }
     }
 
@@ -583,6 +672,7 @@ mod tests {
                 plan_warnings: Vec::new(),
                 backlog: None,
                 backlog_warnings: Vec::new(),
+                context: crate::agent::reducer::ContextStatus::default(),
             },
             Event::Subscribed {
                 from: None,
@@ -595,6 +685,7 @@ mod tests {
                 uptime_ms: 1234,
                 clients: 1,
                 entries_in_session: 0,
+                context: crate::agent::reducer::ContextStatus::default(),
             },
             Event::Error {
                 message: "x".into(),
@@ -618,6 +709,30 @@ mod tests {
     fn event_uses_event_discriminator() {
         let s = serde_json::to_string(&Event::Pong).unwrap();
         assert!(s.contains("\"event\":\"pong\""), "got {s}");
+    }
+
+    #[test]
+    fn context_status_roundtrips_and_old_welcome_defaults_it() {
+        let context = crate::agent::reducer::ContextStatus::new(
+            "openrouter/openai/gpt-5.6",
+            Some(crate::agent::reducer::ContextUsage {
+                observed_tokens: 12_000,
+                effective_limit: 1_031_568,
+                estimated: true,
+            }),
+            true,
+        );
+        let event = Event::ContextStatus {
+            context: context.clone(),
+        };
+        let wire = serde_json::to_string(&event).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), event);
+
+        let old = r#"{"event":"welcome","session_id":"s","pid":1,"version":"0.0.1"}"#;
+        let parsed: Event = serde_json::from_str(old).unwrap();
+        assert!(
+            matches!(parsed, Event::Welcome { context: parsed_context, .. } if parsed_context == crate::agent::reducer::ContextStatus::default())
+        );
     }
 
     #[test]

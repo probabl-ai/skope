@@ -5,6 +5,7 @@
 //! resolves. Each accepted connection is handed off to `transport::ws` (UDS
 //! WebSocket) or `transport::tcp` (HTTP routing + WS upgrade).
 
+pub mod daemon;
 pub mod ops;
 pub mod session;
 
@@ -12,6 +13,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use tokio::net::UnixListener;
 use tracing::{error, info, info_span, warn, Instrument};
 
@@ -21,8 +23,11 @@ use crate::fs::session::{SessionId, WorkspacePaths};
 use crate::git::GitRepo;
 use crate::kernel::{KernelHandle, PythonPath};
 use crate::permissions::{Autonomy, Gate, PermissionStore};
-use crate::transport::{tcp, ws};
+use crate::transport::tcp;
+#[cfg(unix)]
+use crate::transport::ws;
 
+pub use daemon::{ControlEvent, Daemon};
 pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 
 /// Single source of truth for the "agent disabled, here's how to fix it"
@@ -34,8 +39,7 @@ pub use session::{LiveEvent, PermissionOutcome, SessionHandle};
 ///
 /// Clients (TUI, web) just display this string verbatim — no
 /// provider-list logic duplicated per client.
-pub const AGENT_DISABLED_HINT: &str =
-    "no provider credentials — see `skope --help` or ~/.skope/config.json";
+pub const AGENT_DISABLED_HINT: &str = "no provider credentials — run `skope login`";
 
 /// Probe the provider once and broadcast the result via `emit_live`. On
 /// a permanent error (bad key / bad model id) we also `disable_provider`
@@ -115,6 +119,9 @@ where
     }
 
     info!(python = %python.as_path().display(), "starting python kernel");
+    // Keep a copy of the interpreter path: the Daemon needs it to respawn
+    // kernels on reset / session switch.
+    let python_for_daemon = python.clone();
     let kernel = KernelHandle::start_in(python, Some(workspace.root()))
         .await
         .context("start kernel")?;
@@ -173,16 +180,47 @@ where
         ));
     }
 
-    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
+    // Bind every listener before publishing the TCP endpoint. Publication
+    // is the startup-readiness marker used by auto-spawning clients.
     let tcp_listener = tokio::net::TcpListener::bind(tcp_bind)
         .await
         .with_context(|| format!("bind TCP {tcp_bind}"))?;
     let tcp_addr = tcp_listener.local_addr().context("read TCP local addr")?;
 
-    info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");
-    info!(addr = %tcp_addr, "daemon listening (HTTP/WS) — open http://{tcp_addr}/");
+    // UDS is unix-only; Windows clients discover the TCP endpoint in the lock.
+    #[cfg(windows)]
+    let _ = &sock; // the UDS path is meaningless without a UDS listener
+    #[cfg(unix)]
+    let uds = UnixListener::bind(&sock).with_context(|| format!("bind UDS {}", sock.display()))?;
+    crate::fs::daemon::LockFile::update_tcp_addr(&workspace, session.as_str(), tcp_addr)
+        .context("publish daemon TCP address")?;
 
+    // Wrap the session so it can be swapped in place (kernel reset /
+    // session switch) without dropping connections. Accept loops and the
+    // WS driver work against the `Daemon`, not a fixed `SessionHandle`.
+    let daemon = Daemon::new(
+        workspace.clone(),
+        python_for_daemon,
+        cfg.clone(),
+        state.clone(),
+        tcp_addr,
+    );
+
+    #[cfg(unix)]
+    info!(sock = %sock.display(), session = %session, "daemon listening (UDS)");
+    info!(
+        addr = %tcp_addr,
+        web = %format!("http://{tcp_addr}/"),
+        mcp = %format!("http://{tcp_addr}/mcp"),
+        "daemon listening (Web UI + MCP)"
+    );
+
+    // `tokio::select!` does not accept `#[cfg]` on its branches, so the
+    // UDS branch (unix-only) forces two versions of the accept loop. The
+    // per-connection work is factored into `spawn_*_client` so only the
+    // branch wiring differs between platforms.
     tokio::pin!(shutdown);
+    #[cfg(unix)]
     loop {
         tokio::select! {
             _ = &mut shutdown => {
@@ -190,46 +228,75 @@ where
                 break;
             }
             accepted = uds.accept() => match accepted {
-                Ok((stream, _addr)) => {
-                    let id = state.next_client_id();
-                    let s = state.clone();
-                    let span = info_span!("client", id = id, transport = "uds");
-                    tokio::spawn(async move {
-                        match tokio_tungstenite::accept_async(stream).await {
-                            Ok(socket) => {
-                                if let Err(e) = ws::drive(s, socket).await {
-                                    warn!(error = %e, "client task ended with error");
-                                }
-                            }
-                            Err(e) => warn!(error = %e, "ws handshake failed"),
-                        }
-                    }.instrument(span));
-                }
+                Ok((stream, _addr)) => spawn_uds_client(&daemon, stream),
                 Err(e) => error!(error = %e, "uds accept failed"),
             },
             accepted = tcp_listener.accept() => match accepted {
-                Ok((stream, peer)) => {
-                    let id = state.next_client_id();
-                    let s = state.clone();
-                    let span = info_span!("client", id = id, transport = "tcp", peer = %peer);
-                    tokio::spawn(async move {
-                        if let Err(e) = tcp::handle_connection(s, stream).await {
-                            warn!(error = %e, "tcp task ended with error");
-                        }
-                    }.instrument(span));
-                }
+                Ok((stream, peer)) => spawn_tcp_client(&daemon, stream, peer),
+                Err(e) => error!(error = %e, "tcp accept failed"),
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                info!("shutdown signal received");
+                break;
+            }
+            accepted = tcp_listener.accept() => match accepted {
+                Ok((stream, peer)) => spawn_tcp_client(&daemon, stream, peer),
                 Err(e) => error!(error = %e, "tcp accept failed"),
             },
         }
     }
 
-    drop(uds);
+    #[cfg(unix)]
+    {
+        drop(uds);
+        let _ = std::fs::remove_file(&sock);
+    }
     drop(tcp_listener);
-    let _ = std::fs::remove_file(&sock);
-    if let Err(e) = kernel.shutdown().await {
+    if let Err(e) = daemon.shutdown().await {
         warn!(error = %e, "kernel shutdown failed");
     }
     Ok(())
+}
+
+/// Spawn a client task for a TCP connection (loopback HTTP/WS).
+fn spawn_tcp_client(daemon: &Daemon, stream: tokio::net::TcpStream, peer: std::net::SocketAddr) {
+    let id = daemon.next_client_id();
+    let d = daemon.clone();
+    let span = info_span!("client", id = id, transport = "tcp", peer = %peer);
+    tokio::spawn(
+        async move {
+            if let Err(e) = tcp::handle_connection(d, stream).await {
+                warn!(error = %e, "tcp task ended with error");
+            }
+        }
+        .instrument(span),
+    );
+}
+
+/// Spawn a client task for a UDS connection (unix only).
+#[cfg(unix)]
+fn spawn_uds_client(daemon: &Daemon, stream: tokio::net::UnixStream) {
+    let id = daemon.next_client_id();
+    let d = daemon.clone();
+    let span = info_span!("client", id = id, transport = "uds");
+    tokio::spawn(
+        async move {
+            match tokio_tungstenite::accept_async(stream).await {
+                Ok(socket) => {
+                    if let Err(e) = ws::drive(d, socket).await {
+                        warn!(error = %e, "client task ended with error");
+                    }
+                }
+                Err(e) => warn!(error = %e, "ws handshake failed"),
+            }
+        }
+        .instrument(span),
+    );
 }
 
 #[cfg(test)]

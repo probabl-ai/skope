@@ -289,8 +289,8 @@ pub(super) async fn run_create_tool(state: &SessionHandle, input: Value) -> Resu
     let action = move || async move {
         let root = state_for_action.workspace().root().to_path_buf();
         let snapshots = state_for_action.snapshots().clone();
-        let session = state_for_action.session_id().clone();
-        let result = match create::execute(&root, &session, &snapshots, &path, &content) {
+        let allow = state_for_action.config().writable_allow_list();
+        let result = match create::execute(&root, allow, &snapshots, &path, &content) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(ToolOutcome::err(
@@ -351,12 +351,12 @@ pub(super) async fn run_edit_tool(state: &SessionHandle, input: Value) -> Result
     let doom_for_action = doom.clone();
     let action = move || async move {
         let root = state_for_action.workspace().root().to_path_buf();
-        let session = state_for_action.session_id().clone();
         let snapshots = state_for_action.snapshots().clone();
         let cache = state_for_action.read_cache().clone();
+        let allow = state_for_action.config().writable_allow_list();
         let result = match edit::execute(
             &root,
-            &session,
+            allow,
             &snapshots,
             &cache,
             &path,
@@ -424,10 +424,10 @@ pub(super) async fn run_delete_tool(state: &SessionHandle, input: Value) -> Resu
     let doom_for_action = doom.clone();
     let action = move || async move {
         let root = state_for_action.workspace().root().to_path_buf();
-        let session = state_for_action.session_id().clone();
         let snapshots = state_for_action.snapshots().clone();
         let cache = state_for_action.read_cache().clone();
-        let result = match delete::execute(&root, &session, &snapshots, &cache, &path) {
+        let allow = state_for_action.config().writable_allow_list();
+        let result = match delete::execute(&root, allow, &snapshots, &cache, &path) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(ToolOutcome::err(
@@ -487,10 +487,10 @@ pub(super) async fn run_move_tool(state: &SessionHandle, input: Value) -> Result
     let doom_for_action = doom.clone();
     let action = move || async move {
         let root = state_for_action.workspace().root().to_path_buf();
-        let session = state_for_action.session_id().clone();
         let snapshots = state_for_action.snapshots().clone();
         let cache = state_for_action.read_cache().clone();
-        let result = match movefile::execute(&root, &session, &snapshots, &cache, &from, &to) {
+        let allow = state_for_action.config().writable_allow_list();
+        let result = match movefile::execute(&root, allow, &snapshots, &cache, &from, &to) {
             Ok(r) => r,
             Err(e) => {
                 return Ok(ToolOutcome::err(

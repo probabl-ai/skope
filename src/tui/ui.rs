@@ -92,6 +92,13 @@ impl Terminal {
         let safe_cols = cols.saturating_sub(1);
         let mut out = io::stdout();
 
+        // Full clear on demand (Ctrl-L): wipe stray background output that
+        // landed outside our managed rows, then repaint everything.
+        if app.force_clear {
+            out.queue(Clear(ClearType::All)).ok();
+            app.force_clear = false;
+        }
+
         // 1) header (row 0)
         out.queue(MoveTo(0, 0)).ok();
         out.queue(Clear(ClearType::CurrentLine)).ok();
@@ -185,10 +192,24 @@ impl Terminal {
             self.no_color,
         )?;
 
-        // 6) plan window overlay (drawn over everything when present)
+        // 6) overlays (drawn over everything when present). The plan
+        // window wins over the session picker if both are somehow open.
         if let Some(overlay) = &app.plan_overlay {
             paint_plan_overlay(&mut out, overlay, cols, rows, self.no_color)?;
             // No input cursor while the window owns the screen.
+            out.queue(Hide).ok();
+            out.flush().ok();
+            return Ok(());
+        }
+        if let Some(picker) = &app.session_picker {
+            paint_session_picker(
+                &mut out,
+                picker,
+                &app.snapshot.session_id,
+                cols,
+                rows,
+                self.no_color,
+            )?;
             out.queue(Hide).ok();
             out.flush().ok();
             return Ok(());
@@ -320,6 +341,110 @@ fn paint_plan_overlay(
     Ok(())
 }
 
+/// Draw the centered session-picker window. Mirrors `paint_plan_overlay`'s
+/// geometry; rows come from `render::session_picker_lines` (one per session)
+/// and scroll follows the selected row so it stays visible.
+fn paint_session_picker(
+    out: &mut impl Write,
+    picker: &crate::tui::state::SessionPicker,
+    current_id: &str,
+    cols: usize,
+    rows: usize,
+    no_color: bool,
+) -> Result<()> {
+    let box_w = cols.saturating_sub(6).max(20);
+    let box_h = rows.saturating_sub(4).max(8);
+    let x0 = (cols.saturating_sub(box_w)) / 2;
+    let y0 = (rows.saturating_sub(box_h)) / 2;
+    let inner_w = box_w.saturating_sub(4);
+    let body_h = box_h.saturating_sub(4);
+
+    let title = "Sessions";
+    let legend = "↑/↓ j/k select  ·  Enter switch  ·  n new session  ·  Esc close";
+
+    let now = time::OffsetDateTime::now_utc();
+    let body: Vec<Line> = render::session_picker_lines(picker, current_id, now);
+    // Window the rows so the selected one stays visible.
+    let scroll = if body_h == 0 {
+        0
+    } else {
+        picker
+            .selected
+            .saturating_sub(body_h - 1)
+            .min(body.len().saturating_sub(body_h))
+    };
+
+    let border = |out: &mut dyn Write| -> Result<()> {
+        if !no_color {
+            out.queue(SetForegroundColor(Color::Magenta)).ok();
+        }
+        Ok(())
+    };
+    let reset = |out: &mut dyn Write| {
+        if !no_color {
+            out.queue(ResetColor).ok();
+        }
+    };
+
+    let top = format!("┌─ {title} ").chars().collect::<String>();
+    let top_fill = box_w.saturating_sub(top.chars().count() + 1);
+    out.queue(MoveTo(x0 as u16, y0 as u16)).ok();
+    border(out)?;
+    out.queue(Print(&top)).ok();
+    out.queue(Print(&"─".repeat(top_fill))).ok();
+    out.queue(Print("┐")).ok();
+    reset(out);
+
+    for i in 0..body_h {
+        let row = (y0 + 1 + i) as u16;
+        out.queue(MoveTo(x0 as u16, row)).ok();
+        border(out)?;
+        out.queue(Print("│ ")).ok();
+        reset(out);
+        if let Some(line) = body.get(scroll + i) {
+            paint_line(out, line, inner_w, no_color)?;
+            let used = line.width().min(inner_w);
+            if used < inner_w {
+                out.queue(Print(&" ".repeat(inner_w - used))).ok();
+            }
+        } else {
+            out.queue(Print(&" ".repeat(inner_w))).ok();
+        }
+        border(out)?;
+        out.queue(Print(" │")).ok();
+        reset(out);
+    }
+
+    let legend_row = (y0 + 1 + body_h) as u16;
+    out.queue(MoveTo(x0 as u16, legend_row)).ok();
+    border(out)?;
+    out.queue(Print("│ ")).ok();
+    reset(out);
+    if !no_color {
+        out.queue(SetForegroundColor(Color::DarkGrey)).ok();
+    }
+    let legend_txt = take_chars(legend, inner_w);
+    out.queue(Print(&legend_txt)).ok();
+    let lused = legend_txt.chars().count();
+    if lused < inner_w {
+        out.queue(Print(&" ".repeat(inner_w - lused))).ok();
+    }
+    reset(out);
+    border(out)?;
+    out.queue(Print(" │")).ok();
+    reset(out);
+
+    let bottom_row = (y0 + 2 + body_h) as u16;
+    out.queue(MoveTo(x0 as u16, bottom_row)).ok();
+    border(out)?;
+    out.queue(Print("└")).ok();
+    out.queue(Print(&"─".repeat(box_w.saturating_sub(2)))).ok();
+    out.queue(Print("┘")).ok();
+    reset(out);
+
+    Ok(())
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.active {
@@ -390,7 +515,24 @@ fn paint_composer(
     line.push(Span::styled(prompt_style, prompt));
     line.push(Span::plain(composer.buffer.clone()));
 
-    if let Some(note) = footer_note {
+    // While typing a slash command, show matching commands as a dim hint
+    // on the right (display-only). It takes precedence over the footer note
+    // since the user is mid-command.
+    let suggestions = crate::tui::input::slash_suggestions(&composer.buffer);
+    if !suggestions.is_empty() {
+        let hint = suggestions
+            .iter()
+            .map(|c| format!("/{c}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let used = line.width();
+        let hint_w = hint.chars().count() + 3;
+        if cols > used + hint_w + 4 {
+            let pad = cols.saturating_sub(used + hint_w);
+            line.push(Span::plain(" ".repeat(pad)));
+            line.push(Span::styled(Style::Dim, format!(" · {hint}")));
+        }
+    } else if let Some(note) = footer_note {
         // pad to right side
         let used = line.width();
         let note_w = note.chars().count() + 3; // " · "
@@ -485,6 +627,14 @@ fn build_transcript(app: &App, cols: usize) -> Vec<Line> {
     // Streaming agent placeholder (replaced on `agent_text` arrival).
     if let Some(text) = &app.streaming_agent {
         blocks.push(render::streaming_lines(text));
+    }
+
+    // Fresh, settled session with nothing to show: a quiet hint.
+    if blocks.is_empty() && !app.replaying {
+        blocks.push(vec![Line::from_styled(
+            Style::Dim,
+            "new session — type a prompt · /sessions to switch · /help".to_string(),
+        )]);
     }
 
     assemble_blocks(blocks, cols)

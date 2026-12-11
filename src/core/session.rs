@@ -234,6 +234,10 @@ pub struct ScriptRunResult {
 
 #[derive(Debug, Clone)]
 pub enum LiveEvent {
+    /// Current context occupancy and rollover policy.
+    ContextStatus {
+        context: crate::agent::reducer::ContextStatus,
+    },
     CellStdout {
         cell_id: String,
         chunk: String,
@@ -273,6 +277,8 @@ pub enum LiveEvent {
         tool_uses: serde_json::Value,
         input_tokens: Option<u32>,
         output_tokens: Option<u32>,
+        cache_creation_input_tokens: Option<u32>,
+        cache_read_input_tokens: Option<u32>,
         stop_reason: Option<String>,
         error: Option<String>,
     },
@@ -353,13 +359,23 @@ struct Inner {
     writer: Mutex<JournalWriter>,
     broadcast: broadcast::Sender<Entry>,
     live: broadcast::Sender<LiveEvent>,
-    kernel: KernelHandle,
+    /// The session's Python kernel. Behind an `RwLock` so `Op::KernelReset`
+    /// / session switch can swap in a fresh process without rebuilding the
+    /// whole `SessionHandle`. The lock is only ever held long enough to
+    /// clone the (Arc-backed) handle or `mem::replace` it — never across an
+    /// `.await` — so a `std::sync` lock is correct and cheap. Uses the same
+    /// poison-tolerant `unwrap_or_else(|p| p.into_inner())` pattern as the
+    /// other std locks on `Inner`.
+    kernel: std::sync::RwLock<KernelHandle>,
     /// Wrapped in a mutex so the background startup probe can clear the
     /// provider on a permanent error without rebuilding `SessionHandle`.
     /// Reads happen once per `AgentRun`, so an uncontended `std::Mutex`
     /// is cheaper than dragging in `arc-swap` (which can't hold a
     /// `dyn Trait` directly anyway: `RefCnt` requires `Sized`).
     provider: std::sync::Mutex<Option<Arc<dyn Provider>>>,
+    /// Provider model retained for operational context status if validation
+    /// later disables the provider.
+    context_model: String,
     /// Latest `AgentProviderStatus` we've emitted. Cached because
     /// `tokio::sync::broadcast` does not replay history to subscribers
     /// that connect after the send — the WS driver reads this on every
@@ -376,6 +392,12 @@ struct Inner {
     current_script: Mutex<Option<crate::scripts::ScriptHandle>>,
     agent_in_flight: AtomicBool,
     agent_cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    rollover_pending: AtomicBool,
+    handoff_in_progress: AtomicBool,
+    /// Serializes cell admission with handoff admission. A successful handoff
+    /// admission means no cell can acquire the execution slot afterward.
+    handoff_gate: std::sync::Mutex<()>,
+    latest_context_usage: AtomicU64,
     started_at: Instant,
     next_client_id: AtomicU64,
     gate: Gate,
@@ -409,6 +431,32 @@ impl SessionHandle {
     ) -> Result<Self> {
         let journal_path = workspace.journal_file(&session);
         let writer = JournalWriter::for_session(&workspace, &session)?;
+        let context_model = provider
+            .as_ref()
+            .map(|provider| provider.model().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        // A completed rollover is terminal for its predecessor. Older
+        // journals lack `estimated`, so retain compatibility while scanning.
+        let pending_usage = read_all(&journal_path).ok().and_then(|entries| {
+            let mut pending = None;
+            for entry in entries {
+                match entry.kind {
+                    EntryKind::RolloverPending {
+                        observed_tokens,
+                        effective_limit,
+                        estimated,
+                    } => {
+                        pending = Some((observed_tokens, effective_limit, estimated));
+                    }
+                    EntryKind::ContextReduced {
+                        mode: crate::fs::journal::ContextReductionMode::Rollover,
+                        ..
+                    } => pending = None,
+                    _ => {}
+                }
+            }
+            pending
+        });
         let (tx, _rx) = broadcast::channel::<Entry>(BROADCAST_CAPACITY);
         let (live_tx, _live_rx) = broadcast::channel::<LiveEvent>(LIVE_CAPACITY);
         let snapshots = Arc::new(Snapshots::for_session(&workspace, &session));
@@ -432,13 +480,23 @@ impl SessionHandle {
                 writer: Mutex::new(writer),
                 broadcast: tx,
                 live: live_tx,
-                kernel,
+                kernel: std::sync::RwLock::new(kernel),
                 provider: std::sync::Mutex::new(provider),
+                context_model,
                 last_provider_status: std::sync::Mutex::new(None),
                 cell_in_flight: AtomicBool::new(false),
                 current_script: Mutex::new(None),
                 agent_in_flight: AtomicBool::new(false),
                 agent_cancel: Mutex::new(None),
+                rollover_pending: AtomicBool::new(pending_usage.is_some()),
+                handoff_in_progress: AtomicBool::new(false),
+                handoff_gate: std::sync::Mutex::new(()),
+                latest_context_usage: AtomicU64::new(pending_usage.map_or(
+                    0,
+                    |(observed, limit, estimated)| {
+                        ((estimated as u64) << 63) | ((observed as u64) << 32) | limit as u64
+                    },
+                )),
                 started_at: Instant::now(),
                 next_client_id: AtomicU64::new(0),
                 gate,
@@ -721,15 +779,114 @@ impl SessionHandle {
         *guard = None;
     }
 
+    /// Install a reserved cancellation token after a rollover promotion.
+    pub async fn adopt_agent(&self, cancel: Arc<tokio::sync::Notify>) {
+        let mut guard = self.inner.agent_cancel.lock().await;
+        self.inner.agent_in_flight.store(true, Ordering::SeqCst);
+        *guard = Some(cancel);
+    }
+
+    pub fn rollover_pending(&self) -> bool {
+        self.inner.rollover_pending.load(Ordering::SeqCst)
+    }
+
+    /// Whether a rollover has frozen this source session's mutation boundary.
+    pub fn handoff_in_progress(&self) -> bool {
+        self.inner.handoff_in_progress.load(Ordering::SeqCst)
+    }
+
+    /// Freeze mutations only when no cell owns the execution slot.
+    pub fn try_begin_handoff(&self) -> bool {
+        let _guard = self
+            .inner
+            .handoff_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.handoff_in_progress() || self.inner.cell_in_flight.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.inner.handoff_in_progress.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn end_handoff(&self) {
+        self.inner
+            .handoff_in_progress
+            .store(false, Ordering::SeqCst);
+    }
+
+    pub fn mark_rollover_pending(&self, usage: crate::agent::reducer::ContextUsage) {
+        self.inner.rollover_pending.store(true, Ordering::SeqCst);
+        self.record_context_usage(usage);
+    }
+
+    pub fn record_context_usage(&self, usage: crate::agent::reducer::ContextUsage) {
+        self.inner.latest_context_usage.store(
+            ((usage.estimated as u64) << 63)
+                | ((usage.observed_tokens as u64) << 32)
+                | usage.effective_limit as u64,
+            Ordering::SeqCst,
+        );
+        self.emit_live(LiveEvent::ContextStatus {
+            context: self.context_status(),
+        });
+    }
+
+    pub fn context_usage(&self) -> Option<crate::agent::reducer::ContextUsage> {
+        let raw = self.inner.latest_context_usage.load(Ordering::SeqCst);
+        (raw != 0).then_some(crate::agent::reducer::ContextUsage {
+            observed_tokens: ((raw & !(1 << 63)) >> 32) as u32,
+            effective_limit: raw as u32,
+            estimated: raw & (1 << 63) != 0,
+        })
+    }
+
+    /// Current context occupancy, based only on the latest normal request.
+    pub fn context_status(&self) -> crate::agent::reducer::ContextStatus {
+        crate::agent::reducer::ContextStatus::new(
+            &self.inner.context_model,
+            self.context_usage(),
+            self.rollover_pending(),
+        )
+    }
+
     /// Signal cancellation to the active agent run, if any.
     pub async fn cancel_agent(&self) {
         if let Some(n) = self.inner.agent_cancel.lock().await.as_ref() {
-            n.notify_waiters();
+            // `notify_one` retains a permit if promotion has not started the
+            // successor yet. `notify_waiters` loses that cancellation gap.
+            n.notify_one();
         }
     }
 
-    pub fn kernel(&self) -> &KernelHandle {
-        &self.inner.kernel
+    /// Clone of the session's current kernel handle. Returns a clone (not a
+    /// borrow) because the kernel lives behind an `RwLock` to support
+    /// in-place reset/switch; `KernelHandle` is `Arc`-backed so the clone is
+    /// cheap. Callers that span a reset deliberately keep talking to the
+    /// generation they captured (see `cell_run`).
+    pub fn kernel(&self) -> KernelHandle {
+        self.inner
+            .kernel
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Swap in a fresh kernel, returning the old handle so the caller can
+    /// shut it down. Used by `Daemon::kernel_reset` / `session_switch`.
+    pub fn replace_kernel(&self, new: KernelHandle) -> KernelHandle {
+        let mut guard = self.inner.kernel.write().unwrap_or_else(|p| p.into_inner());
+        std::mem::replace(&mut *guard, new)
+    }
+
+    /// True while a cell or script holds the single Python execution slot.
+    pub fn cell_busy(&self) -> bool {
+        self.inner.cell_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// True while an agent run is in flight.
+    pub fn agent_busy(&self) -> bool {
+        self.inner.agent_in_flight.load(Ordering::SeqCst)
     }
 
     pub fn provider(&self) -> Option<Arc<dyn Provider>> {
@@ -764,7 +921,15 @@ impl SessionHandle {
     /// Reserve the kernel for one cell. Returns `false` if another cell is
     /// already running.
     pub fn try_acquire_cell(&self) -> bool {
-        !self.inner.cell_in_flight.swap(true, Ordering::SeqCst)
+        let _guard = self
+            .inner
+            .handoff_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.handoff_in_progress() || self.inner.cell_in_flight.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        true
     }
 
     pub fn release_cell(&self) {
@@ -810,6 +975,25 @@ impl SessionHandle {
         // Best-effort: the channel may have no receivers, that's fine.
         let _ = self.inner.broadcast.send(entry.clone());
         Ok(entry)
+    }
+
+    /// Append only when the durable journal tail still matches `expected`.
+    /// Holding the writer lock across the check and append closes the gap for
+    /// dispatches that passed their pre-freeze check before handoff admission.
+    pub async fn append_if_tail(&self, expected: &str, kind: EntryKind) -> Result<Option<Entry>> {
+        let entry = Entry::new(kind)?;
+        let writer = self.inner.writer.lock().await;
+        let matches = read_all(&self.inner.journal_path)?
+            .last()
+            .map(|entry| entry.id.as_str())
+            == (!expected.is_empty()).then_some(expected);
+        if !matches {
+            return Ok(None);
+        }
+        writer.append(&entry)?;
+        drop(writer);
+        let _ = self.inner.broadcast.send(entry.clone());
+        Ok(Some(entry))
     }
 
     /// Read the journal from disk, surfacing any I/O/parse error.
@@ -869,9 +1053,13 @@ impl SessionHandle {
         })
         .await?;
 
-        let mut sub = self.inner.kernel.subscribe();
-        self.inner
-            .kernel
+        // Capture the kernel generation for the whole cell. A reset/switch
+        // mid-cell swaps `inner.kernel`, but this run keeps talking to the
+        // process it started on — which then emits `Exited` (below) so we
+        // finalize promptly rather than waiting out the timeout.
+        let kernel = self.kernel();
+        let mut sub = kernel.subscribe();
+        kernel
             .send(KernelCommand::Run {
                 cell_id: cell_id.clone(),
                 code: code.clone(),
@@ -916,9 +1104,7 @@ impl SessionHandle {
                         // may or may not honor Cancel cleanly; that's
                         // a kernel concern, not ours.
                         warn!(cell_id = %cell_id, "cell_run timed out");
-                        let _ = self
-                            .inner
-                            .kernel
+                        let _ = kernel
                             .send(KernelCommand::Cancel {
                                 cell_id: cell_id.clone(),
                             })
@@ -1066,6 +1252,30 @@ impl SessionHandle {
                 }
                 KernelEnvelope::Error { data, .. } => {
                     error_text = Some(data);
+                }
+                KernelEnvelope::Exited => {
+                    // The kernel process is gone (reset/switch/crash). Same
+                    // finalization as the `Closed` arm: flush live bytes and
+                    // record an abort so the in-flight slot is freed at once
+                    // instead of waiting out the cell timeout.
+                    if let Some(chunk) = stdout_live.take() {
+                        self.emit_live(LiveEvent::CellStdout {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    if let Some(chunk) = stderr_live.take() {
+                        self.emit_live(LiveEvent::CellStderr {
+                            cell_id: cell_id.clone(),
+                            chunk,
+                        });
+                    }
+                    self.append(EntryKind::CellAborted {
+                        cell_id: cell_id.clone(),
+                        reason: "kernel exited".into(),
+                    })
+                    .await?;
+                    return Ok(None);
                 }
                 KernelEnvelope::Done {
                     status,

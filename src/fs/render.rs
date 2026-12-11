@@ -250,6 +250,8 @@ fn write_entry(out: &mut String, entry: &Entry) {
             model,
             input_tokens,
             output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
             duration_ms,
             stop_reason,
             tool_calls,
@@ -266,6 +268,12 @@ fn write_entry(out: &mut String, entry: &Entry) {
             }
             if let Some(t) = output_tokens {
                 let _ = write!(header, " output_tokens=\"{t}\"");
+            }
+            if let Some(t) = cache_creation_input_tokens {
+                let _ = write!(header, " cache_creation_input_tokens=\"{t}\"");
+            }
+            if let Some(t) = cache_read_input_tokens {
+                let _ = write!(header, " cache_read_input_tokens=\"{t}\"");
             }
             if let Some(s) = stop_reason {
                 let _ = write!(header, " stop_reason=\"{}\"", escape_attr(s));
@@ -679,6 +687,56 @@ fn write_entry(out: &mut String, entry: &Entry) {
                 resets_used
             );
         }
+        EntryKind::KernelRestarted {
+            reason,
+            old_pid,
+            new_pid,
+        } => {
+            let reason_str = match reason {
+                crate::fs::journal::KernelRestartReason::UserRequested => "user_requested",
+                crate::fs::journal::KernelRestartReason::SessionResumed => "session_resumed",
+            };
+            let mut tag = format!(
+                "<kernel_restarted id=\"{}\" reason=\"{}\"",
+                escape_attr(&entry.id),
+                reason_str
+            );
+            if let Some(p) = old_pid {
+                let _ = write!(tag, " old_pid=\"{p}\"");
+            }
+            let _ = write!(tag, " new_pid=\"{new_pid}\"");
+            tag.push_str(">\n");
+            out.push_str(&tag);
+            out.push_str(
+                "All in-memory Python state was lost. Variables, imports and functions \
+                 from earlier cells no longer exist; re-run the cells you need or \
+                 reload artifacts from disk.\n",
+            );
+            out.push_str("</kernel_restarted>\n");
+        }
+        EntryKind::ContextReduced { mode, summary, .. } => {
+            let mode = match mode {
+                crate::fs::journal::ContextReductionMode::Rollover => "rollover",
+                crate::fs::journal::ContextReductionMode::EmergencyCompaction => {
+                    "emergency_compaction"
+                }
+            };
+            let _ = writeln!(
+                out,
+                "<context_reduced id=\"{}\" mode=\"{}\">",
+                escape_attr(&entry.id),
+                mode
+            );
+            out.push_str(&escape_text(summary));
+            out.push_str("\n</context_reduced>\n");
+        }
+        EntryKind::SessionHandoff { summary, .. } => {
+            let _ = writeln!(out, "<session_handoff id=\"{}\">", escape_attr(&entry.id));
+            out.push_str(&escape_text(summary));
+            out.push_str("\n</session_handoff>\n");
+        }
+        EntryKind::RolloverPending { .. } => {}
+        EntryKind::RolloverCheckpoint { .. } => {}
     }
 }
 
@@ -1449,6 +1507,21 @@ mod tests {
     }
 
     #[test]
+    fn renders_kernel_restarted_with_state_loss_notice() {
+        let e = entry(EntryKind::KernelRestarted {
+            reason: crate::fs::journal::KernelRestartReason::SessionResumed,
+            old_pid: None,
+            new_pid: 4321,
+        });
+        let xml = render_entry(&e);
+        assert!(xml.contains("<kernel_restarted"), "{xml}");
+        assert!(xml.contains("reason=\"session_resumed\""), "{xml}");
+        assert!(xml.contains("new_pid=\"4321\""), "{xml}");
+        assert!(!xml.contains("old_pid="), "{xml}");
+        assert!(xml.contains("in-memory Python state was lost"), "{xml}");
+    }
+
+    #[test]
     fn escapes_special_chars_in_attrs() {
         let e = entry(EntryKind::FileAuthored {
             path: "src/<x>.py".into(),
@@ -1466,6 +1539,8 @@ mod tests {
             model: "m".into(),
             input_tokens: None,
             output_tokens: None,
+            cache_creation_input_tokens: Some(800),
+            cache_read_input_tokens: Some(11000),
             duration_ms: 1,
             stop_reason: None,
             tool_calls: Some(7),
@@ -1474,6 +1549,8 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains("tool_calls=\"7\""), "{xml}");
         assert!(xml.contains("tool_errors=\"3\""), "{xml}");
+        assert!(xml.contains("cache_creation_input_tokens=\"800\""), "{xml}");
+        assert!(xml.contains("cache_read_input_tokens=\"11000\""), "{xml}");
     }
 
     #[test]
@@ -1482,6 +1559,8 @@ mod tests {
             model: "m".into(),
             input_tokens: None,
             output_tokens: None,
+            cache_creation_input_tokens: None,
+            cache_read_input_tokens: None,
             duration_ms: 1,
             stop_reason: None,
             tool_calls: Some(7),
@@ -1490,5 +1569,7 @@ mod tests {
         let xml = render_entry(&e);
         assert!(xml.contains("tool_calls=\"7\""), "{xml}");
         assert!(!xml.contains("tool_errors="), "{xml}");
+        assert!(!xml.contains("cache_creation_input_tokens="), "{xml}");
+        assert!(!xml.contains("cache_read_input_tokens="), "{xml}");
     }
 }

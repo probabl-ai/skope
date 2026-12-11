@@ -81,8 +81,24 @@ impl EntryKind {
             EntryKind::TurnBudgetReset { .. } => "turn_budget_reset",
             EntryKind::TurnBudgetExhausted { .. } => "turn_budget_exhausted",
             EntryKind::BacklogRead { .. } => "backlog_read",
+            EntryKind::KernelRestarted { .. } => "kernel_restarted",
+            EntryKind::ContextReduced { .. } => "context_reduced",
+            EntryKind::SessionHandoff { .. } => "session_handoff",
+            EntryKind::RolloverPending { .. } => "rollover_pending",
+            EntryKind::RolloverCheckpoint { .. } => "rollover_checkpoint",
         }
     }
+}
+
+/// Why the session's kernel was replaced. See `design/25`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelRestartReason {
+    /// `Op::KernelReset` — the user asked for a fresh interpreter.
+    UserRequested,
+    /// A session switch resumed this session: its journal shows old cells
+    /// whose in-memory values no longer exist.
+    SessionResumed,
 }
 
 /// Sub-kind of `GitCommit` entries, distinguishing the trigger that
@@ -217,6 +233,16 @@ pub enum EntryKind {
         input_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_tokens: Option<u32>,
+        /// Prompt tokens written to the provider's cache this turn
+        /// (billed at the cache-write premium). `input_tokens` above is
+        /// the uncached remainder only. Omitted when zero so older
+        /// journals deserialize unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_creation_input_tokens: Option<u32>,
+        /// Prompt tokens served from the provider's cache this turn
+        /// (billed at the cache-read discount).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_input_tokens: Option<u32>,
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_reason: Option<String>,
@@ -429,6 +455,58 @@ pub enum EntryKind {
         /// Number of soft resets that happened before the final stop.
         resets_used: u32,
     },
+    /// The session's Python kernel was replaced by a fresh process. All
+    /// in-memory state is gone (design/14, design/25). A journal entry —
+    /// not a live event — so it replays on subscribe and the restart
+    /// banner sits durably between the stale cells and what runs next.
+    KernelRestarted {
+        reason: KernelRestartReason,
+        /// Absent when the previous kernel belonged to an earlier daemon
+        /// run (session resume).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_pid: Option<u32>,
+        new_pid: u32,
+    },
+    /// A validated context reduction. The journal remains append-only; the
+    /// artifact retains the exact source context and both model outputs.
+    ContextReduced {
+        mode: ContextReductionMode,
+        handoff_id: String,
+        boundary_entry_id: String,
+        artifact: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        successor_session_id: Option<String>,
+    },
+    /// Seed entry for a session created by a validated rollover.
+    SessionHandoff {
+        source_session_id: String,
+        handoff_id: String,
+        artifact: String,
+        summary: String,
+    },
+    /// Durable sticky marker set after a normal prompt crosses the rollover
+    /// threshold. It is intentionally not provider-visible context.
+    RolloverPending {
+        observed_tokens: u32,
+        effective_limit: u32,
+        #[serde(default)]
+        estimated: bool,
+    },
+    /// Exact provider-neutral context retained while a rollover is pending.
+    /// Newer checkpoints supersede older ones; the journal remains append-only.
+    RolloverCheckpoint {
+        boundary_entry_id: String,
+        source: String,
+    },
+}
+
+/// Context reduction mode recorded in journal entries and artifacts.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextReductionMode {
+    Rollover,
+    EmergencyCompaction,
 }
 
 /// Wire form of the user's decision on a permission prompt. Mirrors
@@ -782,6 +860,8 @@ mod tests {
                 model: "claude-opus-4-7".into(),
                 input_tokens: Some(123),
                 output_tokens: Some(45),
+                cache_creation_input_tokens: Some(800),
+                cache_read_input_tokens: Some(11000),
                 duration_ms: 678,
                 stop_reason: Some("end_turn".into()),
                 tool_calls: Some(2),
@@ -904,6 +984,19 @@ mod tests {
                 dropped: 1,
             })
             .unwrap(),
+            Entry::new(EntryKind::KernelRestarted {
+                reason: KernelRestartReason::UserRequested,
+                old_pid: Some(4242),
+                new_pid: 4321,
+            })
+            .unwrap(),
+            // Session resume: old_pid unknown, must stay off the wire.
+            Entry::new(EntryKind::KernelRestarted {
+                reason: KernelRestartReason::SessionResumed,
+                old_pid: None,
+                new_pid: 4321,
+            })
+            .unwrap(),
         ];
 
         for e in &entries {
@@ -940,6 +1033,21 @@ mod tests {
         );
         assert!(json.contains("\"kind\":"), "json: {json}");
         assert!(json.contains("\"id\":\"B1\""), "json: {json}");
+    }
+
+    #[test]
+    fn kernel_restarted_wire_shape() {
+        let e = Entry::new(EntryKind::KernelRestarted {
+            reason: KernelRestartReason::SessionResumed,
+            old_pid: None,
+            new_pid: 7,
+        })
+        .unwrap();
+        let json = serde_json::to_string(&e).unwrap();
+        assert!(json.contains("\"type\":\"kernel_restarted\""), "{json}");
+        assert!(json.contains("\"reason\":\"session_resumed\""), "{json}");
+        // Absent old_pid stays off the wire.
+        assert!(!json.contains("old_pid"), "{json}");
     }
 
     #[test]

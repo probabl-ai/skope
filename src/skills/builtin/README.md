@@ -54,5 +54,5 @@ iterates subdirectories, so the file is ignored at runtime. It is here
 as a crib sheet for authors, not as a skill.
 
 Users can disable the entire built-in layer with
-`{"skills": {"enable_builtins": false}}` in `~/.skope/config.json`. The
+`{"skills": {"enable_builtins": false}}` in the skope config file. The
 workspace and user layers continue to load.

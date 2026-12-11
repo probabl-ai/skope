@@ -2,7 +2,7 @@ name: release
 
 # Build the maturin "bin" wheels on tag push or manually. Build-only for now:
 # wheels land as workflow artifacts, nothing is published to PyPI (closed
-# source — publishing is a deliberate later step). See design/25-packaging.md.
+# source — publishing is a deliberate later step). See design/33-packaging.md.
 
 on:
   push:

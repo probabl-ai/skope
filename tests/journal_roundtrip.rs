@@ -62,6 +62,8 @@ fn agent_turn_tool_errors_roundtrips() {
                 model: "claude-opus-4-7".into(),
                 input_tokens: Some(100),
                 output_tokens: Some(20),
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
                 duration_ms: 999,
                 stop_reason: Some("end_of_stream".into()),
                 tool_calls: Some(14),

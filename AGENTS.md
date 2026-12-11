@@ -21,10 +21,10 @@ actually diverge from this one.
 - Stack and dependency versions live in `Cargo.toml`, `Cargo.lock`, and
   `package.json` — do not duplicate them in docs.
 - Do not add features that aren't in a design doc.
-- v0 targets **macOS and Linux dev**; CI runs on both and must stay green.
+- v0 targets **macOS, Linux, and Windows dev**; CI runs on all three and must stay green.
   Linux is the production target (sandbox hardening comes later — see
   `design/core-ideas.md`). Do not add Linux-only code paths to the hot path
-  without a macOS fallback.
+  without macOS and Windows fallbacks.
 - Rust toolchain is **stable**; do not require nightly features.
 
 ## Rust
@@ -60,7 +60,8 @@ actually diverge from this one.
 
 ## Protocol
 
-- One transport: **WebSocket**. Do not add HTTP/SSE/stdio variants.
+- The daemon exposes WebSocket for skope clients and stateless MCP Streamable
+  HTTP at `/mcp`. Do not add SSE, stdio MCP, or another daemon transport.
 - Message shapes are defined once on the Rust side and mirrored in TS;
   changes go through `design/03-transport.md` first.
 - Any client can issue any op; first response wins for approvals.
@@ -85,5 +86,8 @@ actually diverge from this one.
 
 - Conventional commits: `feat(daemon): ...`, `fix(kernel): ...`,
   `docs(design): ...`.
+- Pushes follow the same flow as commits: after committing, push in the
+  same style. Pushing directly to `master`/`main` is fine for now (no PR
+  required); this tightens once CI gating matters.
 - Do not commit `.skope/` from example workspaces; it is per-user state.
 - Never amend or force-push without explicit user request.

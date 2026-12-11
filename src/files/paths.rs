@@ -7,14 +7,12 @@
 //! Read paths have no allow-list (workspace-wide), but a small block-list
 //! hides VCS / build / dependency dirs and hidden dotfiles.
 //!
-//! Write paths must additionally pass `is_writable_path`, which checks the
-//! v0 allow-list documented in `design/05-autonomy-levels.md`.
+//! Write paths must additionally pass `is_writable_path`, the writable
+//! policy documented in `design/05-autonomy-levels.md`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-
-use crate::fs::session::SessionId;
 
 /// Canonicalize `candidate` (absolute or workspace-relative) and require
 /// that it stays inside `root`. Returns the canonical absolute path.
@@ -142,19 +140,24 @@ pub fn is_blocked_read(rel: &str) -> bool {
     BLOCKED_PREFIXES.iter().any(|p| rel.starts_with(p))
 }
 
-/// Check the v0 hardcoded writable allow-list. Workspace-relative paths.
+/// Whether the agent may write to this workspace-relative path.
 ///
-/// The session-scratch entry (`sessions/<session>/`) was removed when
-/// skope's internal state moved under `.skope/`: that path no longer
-/// exists at the workspace root, and the agent has no business writing
-/// inside its own state dir. `experiments/` is the scratch home.
-pub fn is_writable_path(rel: &str, _session: &SessionId) -> bool {
-    // Each entry is either a literal file or a directory prefix.
-    if rel == "data/README.md" || rel == "pyproject.toml" || rel == ".gitignore" {
-        return true;
+/// `allow == None` is the default: the whole workspace is writable except
+/// the block-list dirs ([`is_blocked_read`] — `.skope/`, `.git/`,
+/// `target/`, …), so skope can't clobber its own state, VCS, or build
+/// output. `allow == Some(list)` clamps writes further: the path must
+/// also match an entry, each a literal file or a `dir/` prefix.
+///
+/// Out-of-workspace paths are already refused by [`canonicalize_within`]
+/// before this is reached.
+pub fn is_writable_path(rel: &str, allow: Option<&[String]>) -> bool {
+    if is_blocked_read(rel) {
+        return false;
     }
-    const WRITABLE_PREFIXES: &[&str] = &["src/", "experiments/", "tests/"];
-    WRITABLE_PREFIXES.iter().any(|p| rel.starts_with(p))
+    match allow {
+        None => true,
+        Some(list) => list.iter().any(|p| rel == p || rel.starts_with(p.as_str())),
+    }
 }
 
 #[cfg(test)]
@@ -225,25 +228,29 @@ mod tests {
     }
 
     #[test]
-    fn is_writable_matches_allow_list() {
-        let session = SessionId::parse("2026-05-24-143012-bright-fox").unwrap();
-        assert!(is_writable_path("src/main.rs", &session));
-        assert!(is_writable_path("experiments/baseline.py", &session));
-        assert!(is_writable_path("tests/x.rs", &session));
-        assert!(is_writable_path("data/README.md", &session));
-        assert!(is_writable_path("pyproject.toml", &session));
-        assert!(is_writable_path(".gitignore", &session));
-        assert!(!is_writable_path("data/secret.csv", &session));
-        assert!(!is_writable_path("foo.txt", &session));
-        // The old sessions/<session>/ scratch allowance is gone:
-        // skope state lives under .skope/ and is off-limits to writes.
-        assert!(!is_writable_path(
-            "sessions/2026-05-24-143012-bright-fox/scratch.py",
-            &session
-        ));
-        assert!(!is_writable_path(
-            ".skope/sessions/2026-05-24-143012-bright-fox/scratch.py",
-            &session
-        ));
+    fn writable_workspace_wide_by_default() {
+        // `None` = the whole workspace is writable, including layouts the
+        // old hardcoded list refused (notebooks/, data/, top-level files).
+        assert!(is_writable_path("src/main.rs", None));
+        assert!(is_writable_path("notebooks/explore.ipynb", None));
+        assert!(is_writable_path("data/raw.csv", None));
+        assert!(is_writable_path("report.md", None));
+        assert!(is_writable_path(".gitignore", None));
+        // …but never skope's own state, VCS, or build output.
+        assert!(!is_writable_path(".skope/sessions/x/journal.jsonl", None));
+        assert!(!is_writable_path(".git/HEAD", None));
+        assert!(!is_writable_path("target/debug/foo", None));
+    }
+
+    #[test]
+    fn writable_allow_list_clamps() {
+        let allow = vec!["src/".to_string(), "pyproject.toml".to_string()];
+        let allow = Some(allow.as_slice());
+        assert!(is_writable_path("src/main.rs", allow));
+        assert!(is_writable_path("pyproject.toml", allow));
+        assert!(!is_writable_path("notebooks/explore.ipynb", allow));
+        assert!(!is_writable_path("report.md", allow));
+        // The block-list still wins even if an entry would match.
+        assert!(!is_writable_path(".git/HEAD", Some(&[".git/".to_string()])));
     }
 }

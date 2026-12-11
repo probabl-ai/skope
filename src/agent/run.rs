@@ -24,6 +24,7 @@ use crate::agent::context::{
 use crate::agent::doom::{DoomCheck, DoomLoopDetector};
 use crate::agent::env_block::render_env_block;
 use crate::agent::provider::{Message, MessageBlock, Provider, ProviderError, ProviderEvent, Role};
+use crate::agent::reducer::{self, ContextUsage, SourceContext};
 use crate::agent::tools::{dispatch as dispatch_tool, registry};
 use crate::config::SkopeConfig;
 use crate::core::session::LiveEvent;
@@ -116,27 +117,37 @@ fn doom_key_for_outcome(
     (format!("{doom_key}::{tag}"), tag)
 }
 
-fn observe_capture(
-    ev: &ProviderEvent,
-    text: &mut String,
-    tools: &mut Vec<serde_json::Value>,
-    input_tokens: &mut Option<u32>,
-    output_tokens: &mut Option<u32>,
-    stop_reason: &mut Option<String>,
-) {
+/// Per-attempt accumulators for the provider debug events.
+#[derive(Debug, Default)]
+struct AttemptCapture {
+    text: String,
+    tools: Vec<serde_json::Value>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_creation: Option<u32>,
+    cache_read: Option<u32>,
+    stop_reason: Option<String>,
+}
+
+fn observe_capture(ev: &ProviderEvent, cap: &mut AttemptCapture) {
     match ev {
-        ProviderEvent::TextDelta { delta } => text.push_str(delta),
+        ProviderEvent::TextDelta { delta } => cap.text.push_str(delta),
         ProviderEvent::ToolUse { id, name, input } => {
-            tools.push(serde_json::json!({"id": id, "name": name, "input": input}));
+            cap.tools
+                .push(serde_json::json!({"id": id, "name": name, "input": input}));
         }
         ProviderEvent::Done {
-            stop_reason: sr,
-            input_tokens: it,
-            output_tokens: ot,
+            stop_reason,
+            input_tokens,
+            output_tokens,
+            cache_creation_input_tokens,
+            cache_read_input_tokens,
         } => {
-            *input_tokens = *it;
-            *output_tokens = *ot;
-            *stop_reason = Some(sr.clone());
+            cap.input_tokens = *input_tokens;
+            cap.output_tokens = *output_tokens;
+            cap.cache_creation = *cache_creation_input_tokens;
+            cap.cache_read = *cache_read_input_tokens;
+            cap.stop_reason = Some(stop_reason.clone());
         }
     }
 }
@@ -203,6 +214,8 @@ async fn run_agent_inner(
     let mut tool_errors: u32 = 0;
     let mut total_input: u32 = 0;
     let mut total_output: u32 = 0;
+    let mut total_cache_creation: u32 = 0;
+    let mut total_cache_read: u32 = 0;
     let mut last_stop_reason: Option<String> = None;
     let mut cancelled = false;
     // Traces are deliberately preserved across soft resets — a reset
@@ -267,8 +280,20 @@ async fn run_agent_inner(
             });
             break;
         }
-        iterations += 1;
-
+        let emergency_usage = state.context_usage().filter(|usage| {
+            reducer::at_threshold(
+                *usage,
+                reducer::COMPACTION_NUMERATOR,
+                reducer::COMPACTION_DENOMINATOR,
+            )
+        });
+        // Freeze before reading the journal so no external mutation can land
+        // between the snapshot and the applied compaction marker.
+        if emergency_usage.is_some() && !state.try_begin_handoff() {
+            return Err(anyhow::anyhow!(
+                "cannot compact context while a cell is running; retry after it finishes"
+            ));
+        }
         let entries = state.read_all();
         // Collapse earlier read/glob/grep traces that are immediately
         // superseded by a later identical call. The newer trace is
@@ -304,6 +329,72 @@ async fn run_agent_inner(
         // model has something to respond to. Cheap; never wrong.
         ensure_user_last(&mut messages);
 
+        // Emergency compaction is the only mid-run context action. It runs
+        // before a normal provider call and keeps this session/kernel/slot.
+        if let Some(usage) = emergency_usage {
+            // A compaction snapshots a complete journal boundary. Freeze
+            // external mutations until the applied marker is durable.
+            let source = SourceContext {
+                system: state.system_prompt().to_string(),
+                messages,
+                tools: tools.clone(),
+                plan_injected: true,
+            };
+            let reduced = reducer::reduce(
+                &state,
+                cfg.provider.clone(),
+                source,
+                crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                usage,
+                cancel.clone(),
+                None,
+                entries
+                    .last()
+                    .map(|entry| entry.id.clone())
+                    .unwrap_or_default(),
+            )
+            .await;
+            let reduced = match reduced {
+                Ok(reduced) => reduced,
+                Err(error) => {
+                    state.end_handoff();
+                    return Err(error);
+                }
+            };
+            let boundary_entry_id = reduced.boundary_entry_id.clone();
+            let applied = state
+                .append_if_tail(
+                    &boundary_entry_id,
+                    EntryKind::ContextReduced {
+                        mode: crate::fs::journal::ContextReductionMode::EmergencyCompaction,
+                        handoff_id: reduced.handoff_id,
+                        boundary_entry_id: reduced.boundary_entry_id,
+                        artifact: reduced.artifact,
+                        summary: reduced.final_summary,
+                        successor_session_id: None,
+                    },
+                )
+                .await;
+            state.end_handoff();
+            if applied?.is_none() {
+                return Err(anyhow::anyhow!(
+                    "journal changed during context compaction; reduction was not applied"
+                ));
+            }
+            // The next loop rebuilds provider context from the new boundary.
+            state.mark_rollover_pending(usage);
+            // This high-water mark has been handled. The next normal request
+            // records the new compacted prompt occupancy.
+            state.record_context_usage(ContextUsage {
+                observed_tokens: 0,
+                effective_limit: usage.effective_limit,
+                estimated: true,
+            });
+            continue;
+        }
+
+        iterations += 1;
+
         // Stream one provider turn (with retry on transient errors).
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(64);
         let provider = cfg.provider.clone();
@@ -330,6 +421,7 @@ async fn run_agent_inner(
 
         let mut text_buf = String::new();
         let mut tool_uses: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut request_usage: Option<u32> = None;
 
         loop {
             tokio::select! {
@@ -360,10 +452,19 @@ async fn run_agent_inner(
                             stop_reason,
                             input_tokens,
                             output_tokens,
+                            cache_creation_input_tokens,
+                            cache_read_input_tokens,
                         } => {
                             if let Some(t) = input_tokens { total_input = total_input.saturating_add(t); }
                             if let Some(t) = output_tokens { total_output = total_output.saturating_add(t); }
+                            if let Some(t) = cache_creation_input_tokens { total_cache_creation = total_cache_creation.saturating_add(t); }
+                            if let Some(t) = cache_read_input_tokens { total_cache_read = total_cache_read.saturating_add(t); }
                             last_stop_reason = Some(stop_reason);
+                            request_usage = reducer::reported_prompt_usage(
+                                input_tokens,
+                                cache_creation_input_tokens,
+                                cache_read_input_tokens,
+                            );
                         }
                     }
                 }
@@ -413,6 +514,51 @@ async fn run_agent_inner(
                     .await?;
                 break;
             }
+        }
+
+        let usage = ContextUsage {
+            observed_tokens: request_usage.unwrap_or_else(|| {
+                reducer::estimate_messages(state.system_prompt(), &messages, tools.len())
+            }),
+            effective_limit: reducer::effective_limit(cfg.provider.model()),
+            estimated: request_usage.is_none(),
+        };
+        if reducer::at_threshold(
+            usage,
+            reducer::ROLLOVER_NUMERATOR,
+            reducer::ROLLOVER_DENOMINATOR,
+        ) && !state.rollover_pending()
+        {
+            // Persist C at the same boundary as the sticky marker. Later
+            // checkpoints refresh it as this task adds tool-result traces.
+            let source = SourceContext {
+                system: state.system_prompt().to_string(),
+                messages: messages.clone(),
+                tools: tools.clone(),
+                plan_injected: true,
+            };
+            let source = serde_json::to_string(&source)?;
+            let boundary_entry_id = state
+                .read_all()
+                .last()
+                .map(|entry| entry.id.clone())
+                .unwrap_or_default();
+            state.mark_rollover_pending(usage);
+            state
+                .append(EntryKind::RolloverPending {
+                    observed_tokens: usage.observed_tokens,
+                    effective_limit: usage.effective_limit,
+                    estimated: usage.estimated,
+                })
+                .await?;
+            state
+                .append(EntryKind::RolloverCheckpoint {
+                    boundary_entry_id,
+                    source,
+                })
+                .await?;
+        } else {
+            state.record_context_usage(usage);
         }
 
         // Persist any text the assistant produced.
@@ -543,6 +689,7 @@ async fn run_agent_inner(
                         tool_input: tool_input.clone(),
                         tool_result_xml: o.content.clone(),
                         is_error: o.is_error,
+                        superseded: false,
                     });
                 }
             }
@@ -556,6 +703,8 @@ async fn run_agent_inner(
             model: cfg.provider.model().to_string(),
             input_tokens: (total_input > 0).then_some(total_input),
             output_tokens: (total_output > 0).then_some(total_output),
+            cache_creation_input_tokens: (total_cache_creation > 0).then_some(total_cache_creation),
+            cache_read_input_tokens: (total_cache_read > 0).then_some(total_cache_read),
             duration_ms,
             stop_reason: if cancelled {
                 Some("cancelled".into())
@@ -566,6 +715,43 @@ async fn run_agent_inner(
             tool_errors: (tool_errors > 0).then_some(tool_errors),
         })
         .await?;
+
+    // Refresh the durable C checkpoint after the task has written all of its
+    // journal entries. This is the only point transient tool traces still
+    // exist, so a later rollover can replay their full payload after restart.
+    if state.rollover_pending() {
+        let entries = state.read_all();
+        let mut messages = build_messages(&entries, &traces);
+        messages = inject_env_block(messages, &env_block);
+        let (skills, warnings) = crate::skills::discover_for_session(
+            state.workspace(),
+            state.config().skills.enable_builtins(),
+        );
+        crate::skills::log_warnings_once(&warnings);
+        messages = inject_skill_summaries(messages, &skills);
+        if let Ok((plan, warnings)) = state.plan_store().current() {
+            messages = inject_plan(messages, &plan, &warnings);
+        }
+        ensure_user_first(&mut messages);
+        ensure_user_last(&mut messages);
+        let source = SourceContext {
+            system: state.system_prompt().to_string(),
+            messages,
+            tools: tools.clone(),
+            plan_injected: true,
+        };
+        let source = serde_json::to_string(&source)?;
+        let boundary_entry_id = entries
+            .last()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        state
+            .append(EntryKind::RolloverCheckpoint {
+                boundary_entry_id,
+                source,
+            })
+            .await?;
+    }
 
     Ok(())
 }
@@ -587,8 +773,8 @@ async fn stream_with_retry(
     debug_state: crate::core::SessionHandle,
     turn: u32,
 ) -> Result<(), ProviderError> {
-    // Register cancellation interest up front. `notify_waiters` only
-    // wakes futures that are already registered, so a cancel landing
+    // Register cancellation interest up front. `notify_one` retains a permit,
+    // but enabling this future ensures a cancel landing
     // during the backoff sleep (where nothing used to listen) would
     // otherwise be lost and the retry loop would keep calling the
     // provider.
@@ -628,11 +814,7 @@ async fn stream_with_retry(
             }
         });
 
-        let mut attempt_text = String::new();
-        let mut attempt_tools: Vec<serde_json::Value> = Vec::new();
-        let mut attempt_input: Option<u32> = None;
-        let mut attempt_output: Option<u32> = None;
-        let mut attempt_stop: Option<String> = None;
+        let mut cap = AttemptCapture::default();
         let mut caller_dropped = false;
 
         // Drive the stream task and tee events to both the caller and the
@@ -643,10 +825,7 @@ async fn stream_with_retry(
                 joined = &mut stream_task => {
                     // Drain any remaining capture events before exiting.
                     while let Ok(ev) = capture_rx.try_recv() {
-                        observe_capture(
-                            &ev, &mut attempt_text, &mut attempt_tools,
-                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
-                        );
+                        observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
                         }
@@ -658,10 +837,7 @@ async fn stream_with_retry(
                 }
                 ev = capture_rx.recv() => {
                     if let Some(ev) = ev {
-                        observe_capture(
-                            &ev, &mut attempt_text, &mut attempt_tools,
-                            &mut attempt_input, &mut attempt_output, &mut attempt_stop,
-                        );
+                        observe_capture(&ev, &mut cap);
                         if !caller_dropped && out.send(ev).await.is_err() {
                             caller_dropped = true;
                         }
@@ -679,11 +855,13 @@ async fn stream_with_retry(
             turn,
             attempt,
             duration_ms,
-            text: attempt_text,
-            tool_uses: serde_json::Value::Array(attempt_tools),
-            input_tokens: attempt_input,
-            output_tokens: attempt_output,
-            stop_reason: attempt_stop,
+            text: cap.text,
+            tool_uses: serde_json::Value::Array(cap.tools),
+            input_tokens: cap.input_tokens,
+            output_tokens: cap.output_tokens,
+            cache_creation_input_tokens: cap.cache_creation,
+            cache_read_input_tokens: cap.cache_read,
+            stop_reason: cap.stop_reason,
             error: error_text,
         });
 

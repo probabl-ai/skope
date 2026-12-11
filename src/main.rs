@@ -1,3 +1,4 @@
+use std::io::Read as _;
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -12,8 +13,8 @@ use skope::agent::{AnthropicProvider, ChatGptProvider, OpenAiProvider, Provider}
 use skope::config::{self, ProviderKind, SkopeConfig};
 use skope::core::{self, ProviderStatus};
 use skope::fs::daemon::{acquire, bootstrap, LockFile};
-use skope::fs::session::{SessionId, WorkspacePaths};
-use skope::kernel::{find_python, PythonPath};
+use skope::fs::session::WorkspacePaths;
+use skope::kernel::PythonPath;
 use skope::permissions::Autonomy;
 use skope::tui::{self, SpawnOptions, TuiArgs};
 
@@ -27,22 +28,17 @@ struct Cli {
 
 const HELP_FOOTER: &str = "\
 Configuration:
-  ~/.skope/config.json     Per-provider `model` + `base_url`, and an
-                           optional `default_provider` for auto-spawned
-                           daemons.
-  ~/.skope/auth/           Per-provider credentials (mode 0600).
-                           Run `skope login chatgpt` to populate
-                           chatgpt.json via OAuth.
+  macOS/Linux: ${XDG_CONFIG_HOME:-~/.config}/skope/config.json
+  Windows:     %APPDATA%\\skope\\config.json
+  Run `skope login` to connect Probabl, Anthropic, OpenAI Subscription,
+  OpenAI, or a custom compatible endpoint.
 
 Env vars:
-  ANTHROPIC_API_KEY      OPENAI_API_KEY
-  ANTHROPIC_BASE_URL     OPENAI_BASE_URL     (also OPENAI_API_BASE)
+  PROBABL_API_KEY        ANTHROPIC_API_KEY      OPENAI_API_KEY
+  PROBABL_BASE_URL       ANTHROPIC_BASE_URL     OPENAI_BASE_URL
   CHATGPT_BASE_URL       CHATGPT_AUTH_BASE_URL
-  SKOPE_HOME             Override the ~/.skope directory.
+  SKOPE_HOME             Override the platform config directory.
   SKOPE_LOG              Tracing filter (e.g. `debug`).
-
-Setting resolution order (each setting independently):
-  CLI flag  >  env var  >  ~/.skope/config.json  >  built-in default
 ";
 
 #[derive(Debug, Subcommand)]
@@ -60,16 +56,28 @@ enum Command {
 
 #[derive(Debug, clap::Args)]
 struct LoginArgs {
-    #[command(subcommand)]
-    which: LoginCommand,
-}
+    /// Provider to connect. Omit in an interactive terminal to open the wizard.
+    provider: Option<String>,
 
-#[derive(Debug, Subcommand)]
-enum LoginCommand {
-    /// OAuth against your ChatGPT/Codex subscription. Saves tokens to
-    /// `~/.skope/auth/chatgpt.json` so `--provider chatgpt` can use
-    /// them.
-    Chatgpt,
+    /// Read an API key from stdin.
+    #[arg(long, conflicts_with = "api_key_env")]
+    api_key_stdin: bool,
+
+    /// Read an API key from this environment variable.
+    #[arg(long, value_name = "NAME")]
+    api_key_env: Option<String>,
+
+    /// Custom provider wire protocol (`openai` or `anthropic`).
+    #[arg(long)]
+    protocol: Option<String>,
+
+    /// Custom provider API base URL.
+    #[arg(long)]
+    base_url: Option<String>,
+
+    /// Custom provider model id.
+    #[arg(long)]
+    model: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -91,32 +99,8 @@ struct TuiCliArgs {
     #[arg(long)]
     no_spawn: bool,
 
-    // --- forwarded to the auto-spawned daemon (no effect when
-    //     attaching to an existing one) ---
-    /// Reuse an existing session by id for the auto-spawned daemon.
-    #[arg(long)]
-    session: Option<String>,
-
-    /// Python interpreter for the auto-spawned daemon.
-    #[arg(long)]
-    python: Option<PathBuf>,
-
-    /// HTTP/WebSocket bind address for the auto-spawned daemon.
-    #[arg(long)]
-    http: Option<std::net::SocketAddr>,
-
-    /// LLM model id for the auto-spawned daemon.
-    #[arg(long)]
-    model: Option<String>,
-
-    /// LLM provider for the auto-spawned daemon.
-    /// One of `anthropic`, `openai`, `chatgpt`.
-    #[arg(long)]
-    provider: Option<String>,
-
-    /// Override the chosen provider's API base URL.
-    #[arg(long)]
-    base_url: Option<String>,
+    #[command(flatten)]
+    spawn: SpawnCliArgs,
 
     /// Initial autonomy level (`L2` or `L3`) for the auto-spawned daemon.
     #[arg(long)]
@@ -125,6 +109,36 @@ struct TuiCliArgs {
     /// Enable debug logging in the auto-spawned daemon.
     #[arg(long)]
     debug: bool,
+}
+
+/// Settings shared by clients that may auto-spawn a daemon.
+#[derive(Debug, clap::Args)]
+struct SpawnCliArgs {
+    /// Reuse an existing session by id for the auto-spawned daemon.
+    #[arg(long)]
+    session: Option<String>,
+
+    /// Python interpreter for the auto-spawned daemon.
+    #[arg(long)]
+    python: Option<PathBuf>,
+
+    /// Exact HTTP/WebSocket bind address for the auto-spawned daemon.
+    /// Defaults to 127.0.0.1:0 (an OS-selected port).
+    #[arg(long)]
+    http: Option<std::net::SocketAddr>,
+
+    /// LLM model id for the auto-spawned daemon.
+    #[arg(long)]
+    model: Option<String>,
+
+    /// LLM provider for the auto-spawned daemon.
+    /// One of `probabl`, `anthropic`, `openai-subscription`, `openai`, `custom`.
+    #[arg(long)]
+    provider: Option<String>,
+
+    /// Override the chosen provider's API base URL.
+    #[arg(long)]
+    base_url: Option<String>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -143,27 +157,23 @@ struct DaemonArgs {
     #[arg(long, default_value = "127.0.0.1:8765")]
     http: std::net::SocketAddr,
 
-    /// Explicit path to a Python interpreter. Defaults to `python3` (or
-    /// `python`) discovered on PATH.
+    /// Explicit path to a Python interpreter. By default the workspace uses
+    /// pixi when configured, otherwise uv.
     #[arg(long)]
     python: Option<PathBuf>,
 
     /// LLM model id. Defaults to the per-provider built-in
-    /// (anthropic → claude-opus-4-8, openai → gpt-5.5, chatgpt → gpt-5.5)
-    /// unless overridden by `~/.skope/config.json`.
+    /// unless overridden by the platform config file.
     #[arg(long)]
     model: Option<String>,
 
-    /// LLM provider. One of `anthropic`, `openai`, `chatgpt`. Defaults
-    /// to `~/.skope/config.json`'s `default_provider`, or auto-detects
-    /// in the order anthropic → openai → chatgpt based on which
-    /// credentials are present. If none, the agent is disabled and only
-    /// manual cell_run remains available.
+    /// LLM provider. Defaults to the configured default, or auto-detects
+    /// when exactly one credential is available.
     #[arg(long)]
     provider: Option<String>,
 
     /// Override the chosen provider's API base URL. Falls through to
-    /// {ANTHROPIC,OPENAI,CHATGPT}_BASE_URL env var, then config file,
+    /// the provider BASE_URL env var, then config file,
     /// then the built-in default.
     #[arg(long)]
     base_url: Option<String>,
@@ -171,7 +181,7 @@ struct DaemonArgs {
     /// Initial autonomy level: `L2` (default, prompt on dangerous) or
     /// `L3` (yolo, auto inside the allow-list). Toggleable at runtime
     /// via the UI. Falls through to `autonomy` in
-    /// `~/.skope/config.json`, then the built-in default `L2`.
+    /// the platform config file, then the built-in default `L2`.
     #[arg(long)]
     autonomy: Option<String>,
 
@@ -211,16 +221,175 @@ fn main() -> Result<()> {
 }
 
 fn run_login(args: LoginArgs) -> Result<()> {
+    let mode = skope::invocation::detect();
+    match run_login_inner(args, mode) {
+        Ok(()) => Ok(()),
+        Err(error) if mode == skope::invocation::Mode::Machine => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "ok": false,
+                    "error": {"code": "login_failed", "message": error.to_string()}
+                })
+            );
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn run_login_inner(args: LoginArgs, mode: skope::invocation::Mode) -> Result<()> {
+    let provider = match args.provider.as_deref() {
+        Some(provider) => provider.to_string(),
+        None if mode == skope::invocation::Mode::Interactive => prompt_provider()?,
+        None => bail!("provider is required in a non-interactive shell"),
+    };
+    let kind = ProviderKind::parse(&provider).map_err(|error| anyhow!(error))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("build tokio runtime")?;
-    match args.which {
-        LoginCommand::Chatgpt => {
-            let cfg = SkopeConfig::load().unwrap_or_default();
-            let auth_base_url = config::resolve_chatgpt_auth_base_url(None, &cfg);
-            runtime.block_on(chatgpt_auth::run_login_flow(&auth_base_url))
+
+    if kind == ProviderKind::ChatGpt {
+        if mode == skope::invocation::Mode::Machine {
+            bail!("OpenAI Subscription login requires an interactive browser flow");
         }
+        let cfg = SkopeConfig::load()?;
+        let auth_base_url = config::resolve_chatgpt_auth_base_url(None, &cfg);
+        runtime.block_on(chatgpt_auth::run_login_flow(&auth_base_url))?;
+        config::save_login_config(kind, None)?;
+        eprintln!("OpenAI Subscription connected and set as default.");
+        return Ok(());
+    }
+
+    let custom = if kind == ProviderKind::Custom {
+        let protocol = required_login_value(args.protocol.clone(), "protocol", mode)?;
+        if !matches!(protocol.as_str(), "openai" | "anthropic") {
+            bail!("custom protocol must be `openai` or `anthropic`");
+        }
+        let base_url = required_login_value(args.base_url.clone(), "base URL", mode)?;
+        let model = required_login_value(args.model.clone(), "model", mode)?;
+        Some((protocol, base_url, model))
+    } else {
+        None
+    };
+
+    let api_key = read_login_api_key(&args, kind, mode)?;
+    skope::auth::save_api_key(kind, &api_key)?;
+    config::save_login_config(
+        kind,
+        custom.as_ref().map(|(protocol, base_url, model)| {
+            (protocol.as_str(), base_url.as_str(), model.as_str())
+        }),
+    )?;
+
+    if mode == skope::invocation::Mode::Machine {
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "provider": login_provider_id(kind),
+                "configured": true,
+                "default": true,
+            })
+        );
+    } else {
+        eprintln!("{} connected and set as default.", provider_label(kind));
+    }
+    Ok(())
+}
+
+fn prompt_provider() -> Result<String> {
+    eprintln!("Choose provider:\n");
+    eprintln!("  1. Probabl");
+    eprintln!("  2. Anthropic");
+    eprintln!("  3. OpenAI Subscription");
+    eprintln!("  4. OpenAI");
+    eprintln!("  5. Custom\n");
+    eprint!("Select provider: ");
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .context("read provider selection")?;
+    match input.trim() {
+        "1" => Ok("probabl".into()),
+        "2" => Ok("anthropic".into()),
+        "3" => Ok("openai-subscription".into()),
+        "4" => Ok("openai".into()),
+        "5" => Ok("custom".into()),
+        _ => bail!("invalid provider selection"),
+    }
+}
+
+fn required_login_value(
+    value: Option<String>,
+    label: &str,
+    mode: skope::invocation::Mode,
+) -> Result<String> {
+    if let Some(value) = value.filter(|value| !value.is_empty()) {
+        return Ok(value);
+    }
+    if mode == skope::invocation::Mode::Machine {
+        bail!("custom provider requires {label}");
+    }
+    eprint!("{label}: ");
+    let mut value = String::new();
+    std::io::stdin()
+        .read_line(&mut value)
+        .with_context(|| format!("read {label}"))?;
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        bail!("{label} is required");
+    }
+    Ok(value)
+}
+
+fn read_login_api_key(
+    args: &LoginArgs,
+    kind: ProviderKind,
+    mode: skope::invocation::Mode,
+) -> Result<String> {
+    if args.api_key_stdin {
+        let mut value = String::new();
+        std::io::stdin()
+            .read_to_string(&mut value)
+            .context("read API key from stdin")?;
+        return Ok(value);
+    }
+    if let Some(name) = &args.api_key_env {
+        return std::env::var(name)
+            .with_context(|| format!("environment variable `{name}` is not set"));
+    }
+    if let Some(name) = kind.api_key_env() {
+        if let Ok(value) = std::env::var(name) {
+            if !value.is_empty() {
+                return Ok(value);
+            }
+        }
+    }
+    if mode == skope::invocation::Mode::Machine {
+        bail!(
+            "API key must be supplied through the provider environment variable, --api-key-env, or --api-key-stdin"
+        );
+    }
+    rpassword::prompt_password("API key: ").context("read API key")
+}
+
+fn login_provider_id(kind: ProviderKind) -> &'static str {
+    if kind == ProviderKind::ChatGpt {
+        "openai-subscription"
+    } else {
+        kind.id()
+    }
+}
+
+fn provider_label(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::Probabl => "Probabl",
+        ProviderKind::Anthropic => "Anthropic",
+        ProviderKind::ChatGpt => "OpenAI Subscription",
+        ProviderKind::OpenAi => "OpenAI",
+        ProviderKind::Custom => "Custom",
     }
 }
 
@@ -234,18 +403,25 @@ fn run_tui(args: TuiCliArgs) -> Result<()> {
         addr: args.addr,
         no_color: args.no_color,
         no_spawn: args.no_spawn,
-        spawn: SpawnOptions {
-            session: args.session,
-            python: args.python,
-            http: args.http,
-            model: args.model,
-            provider: args.provider,
-            base_url: args.base_url,
-            autonomy: args.autonomy,
-            debug: args.debug,
-            binary: None,
-        },
+        spawn: args.spawn.into_options(args.autonomy, args.debug),
     }))
+}
+
+impl SpawnCliArgs {
+    fn into_options(self, autonomy: Option<String>, debug: bool) -> SpawnOptions {
+        SpawnOptions {
+            session: self.session,
+            python: self.python,
+            http: self.http,
+            model: self.model,
+            provider: self.provider,
+            base_url: self.base_url,
+            autonomy,
+            debug,
+            config_home: None,
+            binary: None,
+        }
+    }
 }
 
 fn init_tracing(debug: bool) {
@@ -262,24 +438,20 @@ fn init_tracing_at(default: &str) {
 
 fn run_daemon(args: DaemonArgs) -> Result<()> {
     let workspace_root = match args.workspace {
-        Some(p) => p,
+        Some(p) => std::path::absolute(p).context("resolve workspace path")?,
         None => std::env::current_dir().context("get current dir")?,
     };
     let paths = WorkspacePaths::new(workspace_root);
     info!(workspace = %paths.root().display(), "bootstrapping workspace");
+    let cfg = SkopeConfig::load().context("load skope config")?;
     bootstrap(&paths)?;
 
-    let session = match args.session {
-        Some(raw) => SessionId::parse(&raw)
-            .context("invalid --session id (expected YYYY-MM-DD-HHMMSS-<slug>)")?,
-        None => SessionId::new_now()?,
-    };
-    // Ensure the per-session directory exists.
-    std::fs::create_dir_all(paths.session_dir(&session))
-        .with_context(|| format!("create session dir for {session}"))?;
+    let session = skope::fs::session::resolve_session(&paths, args.session.as_deref())
+        .context("resolve daemon session")?;
     info!(session = %session, "session ready");
 
-    let sock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    let daemon_lock = acquire(&paths, session.as_str()).context("acquire daemon lock")?;
+    let sock = daemon_lock.sock().to_path_buf();
     info!(sock = %sock.display(), "lock acquired");
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -289,14 +461,9 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
 
     let python = match args.python {
         Some(p) => PythonPath(p),
-        None => find_python().context("locate python interpreter")?,
+        None => skope::environment::resolve(paths.root()).context("prepare Python environment")?,
     };
     info!(python = %python.as_path().display(), "python interpreter");
-
-    let cfg = SkopeConfig::load().unwrap_or_else(|e| {
-        warn!(error = %e, "ignoring malformed ~/.skope/config.json; using defaults");
-        SkopeConfig::default()
-    });
     let (provider, provider_status) = pick_provider(
         args.provider.as_deref(),
         args.model.as_deref(),
@@ -322,7 +489,7 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
     let result = runtime.block_on(async move {
         let shutdown = async {
-            if let Err(e) = tokio::signal::ctrl_c().await {
+            if let Err(e) = shutdown_signal().await {
                 error!(error = %e, "failed to install ctrl_c handler");
             }
         };
@@ -348,6 +515,20 @@ fn run_daemon(args: DaemonArgs) -> Result<()> {
     }
     info!("daemon stopped");
     result
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    tokio::signal::ctrl_c().await
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() -> std::io::Result<()> {
+    let mut ctrl_break = tokio::signal::windows::ctrl_break()?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = ctrl_break.recv() => Ok(()),
+    }
 }
 
 /// Choose and construct a `Provider` per the resolution cascade:
@@ -385,9 +566,11 @@ fn pick_provider(
     let base_url = config::resolve_base_url(kind, cli_base_url, cfg);
 
     let built = match kind {
+        ProviderKind::Probabl => build_openai_compatible(kind, &model, &base_url),
         ProviderKind::Anthropic => build_anthropic(&model, &base_url),
-        ProviderKind::OpenAi => build_openai(&model, &base_url),
+        ProviderKind::OpenAi => build_openai_compatible(kind, &model, &base_url),
         ProviderKind::ChatGpt => build_chatgpt(&model, &base_url, cfg),
+        ProviderKind::Custom => build_custom(&model, &base_url, cfg),
     };
 
     match built {
@@ -418,67 +601,64 @@ fn pick_provider(
     }
 }
 
-/// Auto-detect in priority order: Anthropic env → OpenAI env/file →
-/// ChatGPT file. Returns the first provider with usable credentials, or
-/// `None` if nothing is configured anywhere.
+/// Auto-select only when exactly one credential is available.
 fn detect_available_provider() -> Option<ProviderKind> {
-    if env_nonempty("ANTHROPIC_API_KEY") {
-        return Some(ProviderKind::Anthropic);
-    }
-    if env_nonempty("OPENAI_API_KEY") || config::auth_file(ProviderKind::OpenAi).exists() {
-        return Some(ProviderKind::OpenAi);
-    }
-    if config::auth_file(ProviderKind::ChatGpt).exists() {
-        return Some(ProviderKind::ChatGpt);
-    }
-    None
-}
-
-fn env_nonempty(name: &str) -> bool {
-    std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false)
+    let mut available = [
+        ProviderKind::Probabl,
+        ProviderKind::Anthropic,
+        ProviderKind::OpenAi,
+        ProviderKind::ChatGpt,
+        ProviderKind::Custom,
+    ]
+    .into_iter()
+    .filter(|kind| match kind {
+        ProviderKind::ChatGpt => config::auth_file(*kind).is_file(),
+        _ => skope::auth::available(*kind),
+    });
+    let first = available.next()?;
+    available.next().is_none().then_some(first)
 }
 
 fn build_anthropic(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|k| !k.is_empty())
-        .ok_or_else(|| anyhow!("ANTHROPIC_API_KEY is not set"))?;
+    let key = skope::auth::api_key(ProviderKind::Anthropic)?;
     Ok(Arc::new(
         AnthropicProvider::new(key, model.to_string(), base_url.to_string())
             .context("build Anthropic provider")?,
     ))
 }
 
-fn build_openai(model: &str, base_url: &str) -> Result<Arc<dyn Provider>> {
-    let key = openai_api_key()?;
+fn build_openai_compatible(
+    kind: ProviderKind,
+    model: &str,
+    base_url: &str,
+) -> Result<Arc<dyn Provider>> {
+    let key = skope::auth::api_key(kind)?;
     Ok(Arc::new(
         OpenAiProvider::new(key, model.to_string(), base_url.to_string())
-            .context("build OpenAI provider")?,
+            .with_context(|| format!("build {} provider", kind.id()))?,
     ))
 }
 
-fn openai_api_key() -> Result<String> {
-    if let Ok(k) = std::env::var("OPENAI_API_KEY") {
-        if !k.is_empty() {
-            return Ok(k);
-        }
+fn build_custom(model: &str, base_url: &str, cfg: &SkopeConfig) -> Result<Arc<dyn Provider>> {
+    if model.is_empty() || base_url.is_empty() {
+        bail!("custom provider requires `model` and `base_url`; run `skope login custom`");
     }
-    let path = config::auth_file(ProviderKind::OpenAi);
-    if path.exists() {
-        let raw =
-            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let v: serde_json::Value =
-            serde_json::from_str(&raw).with_context(|| format!("parse {}", path.display()))?;
-        if let Some(k) = v.get("api_key").and_then(|s| s.as_str()) {
-            if !k.is_empty() {
-                return Ok(k.to_string());
-            }
-        }
+    let protocol = cfg
+        .provider(ProviderKind::Custom)
+        .and_then(|provider| provider.protocol.as_deref())
+        .context("custom provider requires `protocol`; run `skope login custom`")?;
+    let key = skope::auth::api_key(ProviderKind::Custom)?;
+    match protocol {
+        "openai" => Ok(Arc::new(
+            OpenAiProvider::new(key, model.to_string(), base_url.to_string())
+                .context("build custom OpenAI provider")?,
+        )),
+        "anthropic" => Ok(Arc::new(
+            AnthropicProvider::new(key, model.to_string(), base_url.to_string())
+                .context("build custom Anthropic provider")?,
+        )),
+        other => bail!("unknown custom provider protocol `{other}`"),
     }
-    bail!(
-        "OPENAI_API_KEY is not set and {} has no `api_key`",
-        path.display()
-    );
 }
 
 fn build_chatgpt(model: &str, base_url: &str, cfg: &SkopeConfig) -> Result<Arc<dyn Provider>> {

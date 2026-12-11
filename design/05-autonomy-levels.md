@@ -15,15 +15,15 @@ The model can also force a prompt at L2 by setting `require_approval: true` on a
 
 ## What each level means
 
-**L2 — default.** Cells run automatically; file reads, creates, edits, and moves are auto-allowed inside the writable allow-list; deletes always prompt; out-of-allow-list writes are hard-denied. The user is asked only on dangerous actions. Every change is shown as a card in the activity log; revert via snapshots if something looks wrong. This is the everyday driving level — autonomous but observable.
+**L2 — default.** Cells run automatically; file reads, creates, edits, and moves are auto-allowed inside the writable scope; deletes always prompt; writes outside the scope are hard-denied. The user is asked only on dangerous actions. Every change is shown as a card in the activity log; revert via snapshots if something looks wrong. This is the everyday driving level — autonomous but observable.
 
-**L3 — yolo.** Anything goes within the path allow-list, including deletes. Out-of-allow-list writes still hard-denied. Doom-loop detector only logs, doesn't pause. For experienced users on throwaway projects.
+**L3 — yolo.** Anything goes within the writable scope, including deletes. Writes outside the scope still hard-denied. Doom-loop detector only logs, doesn't pause. For experienced users on throwaway projects.
 
 ## Always-gated, even at L3
 
 Two commitments are never auto-approved:
 
-1. **Writes outside the path allow-list.** Anything outside the writable list is `deny` at both L2 and L3. The user can grow the list via "allow always" rules persisted to `daemon/permissions.json`.
+1. **Writes outside the writable scope.** Anything outside the workspace (or, when a `writable` list is configured, outside it) is `deny` at both L2 and L3. The user can grow the reach via "allow always" rules persisted to `daemon/permissions.json`.
 2. **Tool calls with `require_approval: true`.** The model can mark any write call as needing approval; the gate honors it at every level.
 
 ## How the level surfaces in the protocol
@@ -44,24 +44,27 @@ At L2 and L3 the user can't catch every change in real time. The daemon snapshot
 - Workspace files touched by the step
 - The journal entry that initiated the step
 
-## Path allow-list
+## Writable scope
 
-Default writable paths (used at both levels):
+By default the **whole workspace is writable** at both levels, except the
+block-list dirs shared with reads (`.skope/`, `.git/`, `.venv/`,
+`target/`, `node_modules/`, `dist/`, `build/`, …) — so the agent can't
+clobber skope's own state, VCS, or build output. Paths outside the
+workspace root are always refused (canonicalization catches `..`
+escapes). This matches the mental model of pointing skope at a project
+and letting it work.
 
+To clamp writes to specific subtrees, set `writable` in
+the skope config file to a list of literal files or `dir/` prefixes:
+
+```json
+{ "writable": ["src/", "notebooks/", "pyproject.toml"] }
 ```
-src/**
-experiments/**
-tests/**
-data/README.md
-pyproject.toml      # for `uv add` only, via package manager
-.gitignore
-```
 
-Outside this list, even L3 hard-denies. `experiments/` is the agent's
-scratch home; the old `sessions/<session-id>/**` allow-list entry was
-removed when skope state moved under `.skope/` (the agent has no
-business writing inside its own state dir). Configurable via
-`.skope/daemon/config.toml` in a follow-up; v0 is hardcoded.
+With a list set, a write must match an entry *and* clear the block-list;
+anything else is a hard `deny` at both L2 and L3 (no prompt, no
+override). `experiments/` is a conventional scratch home but no longer
+special-cased.
 
 ## Fine-grained overrides
 

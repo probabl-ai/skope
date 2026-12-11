@@ -77,10 +77,17 @@ pub enum ProviderEvent {
     },
     /// End of a single assistant turn. `stop_reason` is provider-specific
     /// ("end_turn", "tool_use", "max_tokens", "stop_sequence", ...).
+    ///
+    /// The cache counters split the prompt-side accounting: `input_tokens`
+    /// is the uncached remainder billed at full price, the cache fields
+    /// are what was written to / served from the provider's prompt cache.
+    /// Providers without explicit cache reporting leave them `None`.
     Done {
         stop_reason: String,
         input_tokens: Option<u32>,
         output_tokens: Option<u32>,
+        cache_creation_input_tokens: Option<u32>,
+        cache_read_input_tokens: Option<u32>,
     },
 }
 

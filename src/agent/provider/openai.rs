@@ -245,6 +245,8 @@ impl Provider for OpenAiProvider {
                                 stop_reason: stop_reason.clone().unwrap_or_else(|| "stop".into()),
                                 input_tokens,
                                 output_tokens,
+                                cache_creation_input_tokens: None,
+                                cache_read_input_tokens: None,
                             })
                             .await;
                         done_sent = true;
@@ -270,6 +272,8 @@ impl Provider for OpenAiProvider {
                     stop_reason: stop_reason.unwrap_or_else(|| "end_of_stream".into()),
                     input_tokens,
                     output_tokens,
+                    cache_creation_input_tokens: None,
+                    cache_read_input_tokens: None,
                 })
                 .await;
         }

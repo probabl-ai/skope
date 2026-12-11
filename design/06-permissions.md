@@ -44,8 +44,9 @@ out-of-allow-list path deny                     deny
 ```
 
 `allow*` means allowed only when the scope path is in the writable
-allow-list. Paths outside the list are a hard `deny` at every level —
-never a prompt.
+scope (the whole workspace by default, or the configured `writable`
+list). Paths outside it are a hard `deny` at every level — never a
+prompt.
 
 ## Decisions a prompt can return
 
@@ -84,17 +85,14 @@ journal records what happened.
 Restart loads these; deleting the file resets approvals. v0 stores only
 "allow always" rules — no persisted denials, no skill-specific scopes.
 
-## Path allow-list
+## Writable scope
 
-Hard-coded in v0; configurable in a follow-up:
+The whole workspace is writable by default, minus the block-list dirs
+below. Set `writable` in the skope config file to a list of literal
+files or `dir/` prefixes to clamp writes to specific subtrees:
 
-```
-src/**
-experiments/**
-tests/**
-data/README.md
-pyproject.toml
-.gitignore
+```json
+{ "writable": ["src/", "notebooks/", "pyproject.toml"] }
 ```
 
 Reads are not restricted by path (apart from a small block-list for
