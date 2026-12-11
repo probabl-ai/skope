@@ -128,10 +128,31 @@ Long agent sessions roll over automatically between top-level tasks. Skope
 keeps the prior session journal and writes the validated handoff artifact under
 `.skope/sessions/<session-id>/handoffs/`.
 
+## Desktop app (experimental)
+
+A native window that starts the daemon for a folder you pick and shows the web
+UI. Needs `skope` installed. Build from source (see
+[`design/34-desktop-app.md`](design/34-desktop-app.md)):
+
+```sh
+cd desktop && cargo run            # folder picker
+cd desktop && cargo run -- ~/work  # or pass the workspace
+```
+
+For a double-clickable `skope.app` with the `skope` binary bundled inside
+(unsigned, local use; still needs `uv`):
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+just desktop-app
+open desktop/target/release/bundle/macos/skope.app
+```
+
 ## Layout
 
 - `src/` — Rust source (single crate at root for v0)
 - `web/` — embedded static UI (`index.html`, `app.js`, `style.css`)
+- `desktop/` — Tauri desktop shell (separate crate)
 - `design/` — short design docs (read these before changing behavior)
 - `AGENTS.md` — contribution rules (read first)
 - `justfile` — repo recipes

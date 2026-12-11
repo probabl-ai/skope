@@ -19,3 +19,8 @@
 *.swp
 .idea/
 .vscode/
+
+# Desktop shell build output
+/desktop/target
+/desktop/gen
+/desktop/binaries
