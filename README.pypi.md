@@ -36,4 +36,4 @@ with `--python /path/to/python`.
 
 ## License
 
-Proprietary. © Probabl. All rights reserved.
+Ask :probabl. for licensing. © Probabl.
