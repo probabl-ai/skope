@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "skope",
+  "version": "0.1.1",
+  "identifier": "ai.probabl.skope",
+  "build": { "frontendDist": "./ui" },
+  "app": {
+    "windows": [
+      { "label": "main", "title": "skope", "width": 1280, "height": 820 }
+    ],
+    "security": { "csp": null }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.png"] }
+}
