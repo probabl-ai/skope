@@ -81,9 +81,9 @@ CI publishes nothing. `0.0.1` (macOS arm64 wheel only) was uploaded to PyPI
 by hand with `uv publish`; automated publishing is the separate step below.
 
 - **macOS** `universal2` wheel (arm64 + x86_64).
-- **Linux** `manylinux` wheels for `x86_64` and `aarch64`. Cross-compile risk is
-  low: reqwest uses rustls (no OpenSSL) and maturin-action's images carry the C
-  cross-toolchains that the vendored `libgit2`/`zlib` builds need.
+- **Linux** `manylinux` wheels for `x86_64` and `aarch64`. `aarch64` builds
+  natively on an arm runner: cross-compiling `ring` with the manylinux
+  cross-gcc fails with "ARM assembler must define __ARM_ARCH".
 
 ### Enabling publishing later
 
