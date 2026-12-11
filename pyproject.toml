@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "skope"
-description = "Not a notebook. A journal 📰. Agent driven."
-readme = "README.md"
+description = "A Python session you share with an AI agent: persistent kernel, approval gate, append-only journal."
+readme = "README.pypi.md"
 license = { text = "ask :probabl." }
 requires-python = ">=3.8"
 # Version is sourced from Cargo.toml [package].version by maturin.

@@ -5,9 +5,9 @@ the tooling they already have:
 
 ```sh
 uv tool install skope     # or: pipx install skope / pip install skope
-skope tui                  # on PATH
+skope daemon               # on PATH
 
-uvx skope tui              # zero-install trial
+uvx skope daemon           # zero-install trial
 ```
 
 ## Closed source: wheel-only, no sdist
@@ -62,7 +62,7 @@ the executable in the wheel's `*.data/scripts/` dir, so `pip`/`uv`/`pipx` put
 - `uv tool install` / `pipx` put only the `skope` shim on PATH. When skope looks
   up `python3` it resolves to the user's **active** environment (their venv,
   their packages) — what a notebook user wants.
-- `uv run skope tui` activates the project venv first, so cells run against the
+- `uv run skope daemon` activates the project venv first, so cells run against the
   project's deps automatically.
 - `--python /path/to/python` overrides explicitly.
 - With no venv active, `python3` is the bare system Python: the kernel still
@@ -77,8 +77,8 @@ only overlap is dogfooding skope inside this repo; treat that as a dev edge case
 
 `.github/workflows/release.yml` builds wheels with `PyO3/maturin-action` on tag
 push (`v*`) or manual dispatch, and uploads them as **workflow artifacts**.
-Nothing is published anywhere — publishing to PyPI is a deliberate, separate
-step for later.
+CI publishes nothing. `0.0.1` (macOS arm64 wheel only) was uploaded to PyPI
+by hand with `uv publish`; automated publishing is the separate step below.
 
 - **macOS** `universal2` wheel (arm64 + x86_64).
 - **Linux** `manylinux` wheels for `x86_64` and `aarch64`. Cross-compile risk is
