@@ -10,7 +10,7 @@ license = { text = "ask :probabl." }
 requires-python = ">=3.8"
 # Version is sourced from Cargo.toml [package].version by maturin.
 dynamic = ["version"]
-keywords = ["agent", "notebook", "data-science", "sandbox"]
+keywords = ["agent", "data-science", "journal", "mcp"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

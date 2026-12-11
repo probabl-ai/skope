@@ -1,6 +1,6 @@
 [package]
 name = "skope"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A Python session you share with an AI agent: persistent kernel, approval gate, append-only journal."
 # Closed source — no SPDX license; Python wheel metadata declares Proprietary
