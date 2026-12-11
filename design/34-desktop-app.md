@@ -32,14 +32,23 @@ In:
   "starting" page (`desktop/ui/index.html`).
 - Stop the daemon when the app exits.
 - Find the `skope` binary from `SKOPE_BIN`, else next to the app executable,
-  else `PATH`.
+  else the search path. The search path is `~/.local/bin`, `~/.cargo/bin`,
+  `/opt/homebrew/bin` and `/usr/local/bin`, then the inherited `PATH`. The
+  daemon gets the same `PATH` so it can find `uv`. This matters because an app
+  started from Finder or the Dock inherits only a minimal `PATH`.
+- A macOS `skope.app` bundle, unsigned, built locally with the Tauri CLI:
+  `cd desktop && cargo tauri build --bundles app` (output in
+  `desktop/target/release/bundle/macos/`). Install the CLI with
+  `cargo install tauri-cli --version "^2" --locked`.
 
 Out:
 
 - Bundling `skope` into the app as a Tauri sidecar. v0 needs `skope` already
   installed (`uv tool install skope`). A bundled build follows once the
   installer story is settled.
-- Installers, code signing, notarization, auto-update.
+- Installers (dmg, msi, deb), code signing, notarization, auto-update. The
+  local `.app` is unsigned: fine on the machine that built it, but Gatekeeper
+  blocks it once downloaded.
 - Reusing an already running daemon for the workspace. v0 always starts its own
   and relies on the daemon's per-workspace lock to refuse a second one.
 - Tray icon, global hotkeys, multiple windows, native menus beyond defaults.

@@ -139,6 +139,14 @@ cd desktop && cargo run            # folder picker
 cd desktop && cargo run -- ~/work  # or pass the workspace
 ```
 
+For a double-clickable `skope.app` (unsigned, local use):
+
+```sh
+cargo install tauri-cli --version "^2" --locked
+cd desktop && cargo tauri build --bundles app
+open target/release/bundle/macos/skope.app
+```
+
 ## Layout
 
 - `src/` — Rust source (single crate at root for v0)

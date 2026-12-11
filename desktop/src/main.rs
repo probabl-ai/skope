@@ -66,6 +66,7 @@ fn launch(handle: &AppHandle) -> Result<()> {
         .arg("--http")
         .arg(format!("127.0.0.1:{port}"))
         .current_dir(&workspace)
+        .env("PATH", search_path()?)
         .stdin(Stdio::null())
         .spawn()
         .with_context(|| format!("start `{}`", skope.display()))?;
@@ -98,7 +99,33 @@ fn pick_workspace(handle: &AppHandle) -> Result<PathBuf> {
     picked.into_path().context("read the selected folder")
 }
 
-/// `SKOPE_BIN`, else next to this executable, else `PATH`.
+/// Where `uv tool install`, Homebrew and cargo put executables. An app started
+/// from Finder or the Dock gets only a minimal `PATH`, so these are added
+/// explicitly, ahead of whatever `PATH` the app inherited.
+fn tool_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut dirs: Vec<PathBuf> = home
+        .map(PathBuf::from)
+        .into_iter()
+        .flat_map(|home| [home.join(".local/bin"), home.join(".cargo/bin")])
+        .collect();
+    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from));
+    dirs
+}
+
+fn search_dirs() -> Vec<PathBuf> {
+    let inherited = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .unwrap_or_default();
+    tool_dirs().into_iter().chain(inherited).collect()
+}
+
+/// `PATH` for the daemon, so it can find `uv` and friends.
+fn search_path() -> Result<std::ffi::OsString> {
+    std::env::join_paths(search_dirs()).context("build PATH for the daemon")
+}
+
+/// `SKOPE_BIN`, else next to this executable, else the search path.
 fn find_skope() -> Result<PathBuf> {
     let name = if cfg!(windows) { "skope.exe" } else { "skope" };
     if let Some(path) = std::env::var_os("SKOPE_BIN") {
@@ -107,13 +134,9 @@ fn find_skope() -> Result<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join(name)));
-    let on_path = std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
-        .map(|dir| dir.join(name));
     beside
         .into_iter()
-        .chain(on_path)
+        .chain(search_dirs().into_iter().map(|dir| dir.join(name)))
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| {
             anyhow!(
@@ -206,6 +229,13 @@ mod tests {
         std::env::set_var("SKOPE_BIN", &path);
         assert_eq!(find_skope().unwrap(), path);
         std::env::remove_var("SKOPE_BIN");
+    }
+
+    #[test]
+    fn search_path_lists_tool_dirs_before_inherited_path() {
+        let dirs = search_dirs();
+        let tool = tool_dirs();
+        assert_eq!(&dirs[..tool.len()], tool.as_slice());
     }
 
     #[cfg(unix)]
